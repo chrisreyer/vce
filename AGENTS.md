@@ -35,6 +35,9 @@ No unsafe code is permitted in the workspace (`unsafe_code = deny`). All public 
 ```text
 crates/engine/     the generic Engine: object identity, metadata, filesystem,
                    detached namespaces, generic authorization, events
+crates/os/         the OS layer: Unix/Linux/macOS/Windows foundations, users,
+                   groups, credentials, authorization policy, environment,
+                   boot filesystem layouts
 ```
 
 ## Naming
@@ -50,4 +53,5 @@ workspace.
 - Follow DRY structurally, not just cosmetically.
 - Engine state mutations commit atomically, then synchronously dispatch their event chain (spec §12). Listeners may re-enter the Engine.
 - Time is virtual: a `VirtualClock` frozen until explicitly advanced. Determinism is a feature.
+- Host identity exemption: the virtual machine's default user name and host name mirror the host machine (`HostIdentity::from_host`). This is cosmetic identity only — the rule against host dependence (spec §48) concerns host state; identity names do not make the virtual environment host-dependent. Deterministic scenarios pass an explicit identity (`Linux::with_identity` etc.).
 - This is a long-lived project: public APIs are documented, tested, and changed deliberately.

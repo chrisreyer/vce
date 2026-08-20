@@ -1,0 +1,15 @@
+[package]
+name = "os"
+version = "0.1.0"
+description = "The OS layer of the Virtual Computing Engine (VCE): gives Engine state operating-system meaning"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+engine = { path = "../engine" }
+sha2 = "0.10"
+thiserror = "2"
+
+[lints]
+workspace = true
