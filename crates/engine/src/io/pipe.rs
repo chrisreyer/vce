@@ -23,10 +23,10 @@ pub(crate) struct PipeState {
 /// An in-memory pipe for virtual command coordination (spec §28).
 ///
 /// The producer writes through the [`Output`] half; the consumer reads
-/// through the [`Input`] half. Both halves share one buffer, so everything
-/// the producer writes before the consumer starts reading is available to
-/// the consumer — the model the Shell runtime relies on for sequential
-/// pipeline execution.
+/// through the corresponding `Input` half. Both halves share one buffer,
+/// so everything the producer writes before the consumer starts reading
+/// is available to the consumer — the model the Shell runtime relies on
+/// for sequential pipeline execution.
 #[derive(Clone, Debug)]
 pub struct Pipe {
     state: Arc<Mutex<PipeState>>,

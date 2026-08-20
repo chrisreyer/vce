@@ -1,0 +1,11 @@
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "VCE Shell layer: command language, builtins, execution coordination"
+
+[dependencies]
+engine = { path = "../engine" }
+os = { path = "../os" }
+terminal = { path = "../terminal" }
