@@ -48,6 +48,7 @@ pub mod host;
 pub mod linux;
 pub mod macos;
 pub mod operating_system;
+pub mod runtime;
 pub mod security;
 pub mod unix;
 pub mod windows;
@@ -56,6 +57,9 @@ pub use crate::environment::Environment;
 pub use crate::error::OsError;
 pub use crate::host::HostIdentity;
 pub use crate::operating_system::OperatingSystem;
+pub use crate::runtime::{
+    Command, CommandContext, CommandRuntime, ExitStatus, ProcessState, ResolvedExecutable,
+};
 pub use crate::security::credentials::Credentials;
 pub use crate::unix::mode::{AccessClass, FileMode, Permission};
 pub use crate::unix::unix_os::UnixOs;

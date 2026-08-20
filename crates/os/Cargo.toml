@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 engine = { path = "../engine" }
 sha2 = "0.10"
+terminal = { path = "../terminal" }
 thiserror = "2"
 
 [lints]

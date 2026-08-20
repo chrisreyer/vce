@@ -23,7 +23,7 @@ pub trait Terminal {
     fn next_key(&mut self) -> Option<KeyEvent>;
 
     /// Queues key events as if typed by the user.
-    fn push_keys(&mut self, keys: impl IntoIterator<Item = KeyEvent>);
+    fn push_keys(&mut self, keys: &[KeyEvent]);
 
     /// Writes bytes, interpreting ANSI/VT control sequences.
     fn write(&mut self, bytes: &[u8]);
@@ -255,8 +255,8 @@ impl Terminal for TerminalModel {
         self.keys.pop()
     }
 
-    fn push_keys(&mut self, keys: impl IntoIterator<Item = KeyEvent>) {
-        self.keys.push(keys);
+    fn push_keys(&mut self, keys: &[KeyEvent]) {
+        self.keys.push(keys.iter().cloned());
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn keys_are_queued_and_popped() {
         let mut model = TerminalModel::new(Size::new(2, 20));
-        model.push_keys([KeyEvent::character('a'), KeyEvent::special(Key::ArrowUp)]);
+        model.push_keys(&[KeyEvent::character('a'), KeyEvent::special(Key::ArrowUp)]);
         assert_eq!(model.next_key(), Some(KeyEvent::character('a')));
         assert_eq!(model.next_key(), Some(KeyEvent::special(Key::ArrowUp)));
         assert_eq!(model.next_key(), None);

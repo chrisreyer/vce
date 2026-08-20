@@ -264,6 +264,21 @@ impl Engine {
             .size())
     }
 
+    /// Checks whether an actor may perform an operation on an object.
+    ///
+    /// This is the authorization-only form of the guarded helpers: it never
+    /// mutates state, so callers can decide whether an operation is allowed
+    /// before attempting it (for example, whether a session may execute a
+    /// command object).
+    pub fn check(
+        &self,
+        actor: Option<ActorId>,
+        operation: Operation,
+        object: ObjectId,
+    ) -> Result<(), Error> {
+        self.authorize(actor, operation, object)
+    }
+
     /// Resolves a path from the filesystem root.
     ///
     /// Only the final object is authorization-checked; the traversal itself

@@ -75,6 +75,7 @@ version = "0.1.0"
 dependencies = [
  "engine",
  "sha2",
+ "terminal",
  "thiserror",
 ]
 

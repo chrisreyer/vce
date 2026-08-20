@@ -61,4 +61,21 @@ pub enum OsError {
     /// The credentials cannot be elevated to the requested identity.
     #[error("cannot elevate to uid {0}")]
     InvalidElevation(u32),
+
+    /// A path argument was malformed or unsafe.
+    #[error("invalid path argument `{0}`")]
+    InvalidPathArgument(String),
+
+    /// A command invocation lacked a required positional argument.
+    #[error("{command}: missing argument {index}")]
+    MissingArgument {
+        /// The command that reported the error.
+        command: String,
+        /// The zero-based argument index.
+        index: usize,
+    },
+
+    /// A file could not be executed.
+    #[error("cannot execute `{0}`")]
+    CannotExecute(String),
 }
