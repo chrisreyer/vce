@@ -31,8 +31,14 @@ pub enum Operation {
     Copy,
     /// Deleting an object.
     Delete,
-    /// Changing metadata (owner, authorization, extensions, timestamps).
+    /// Changing metadata (authorization, extensions, timestamps).
     ChangeMetadata,
+    /// Changing the object's owning principal.
+    ///
+    /// Kept distinct from [`Operation::ChangeMetadata`] so that policies can
+    /// enforce stricter rules on ownership changes (for example, allowing only
+    /// the root user to change an owner, as real operating systems do).
+    ChangeOwner,
     /// Executing a file. The OS assigns meaning; the Engine checks it.
     Execute,
 }

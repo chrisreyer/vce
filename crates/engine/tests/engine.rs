@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use engine::{
-    AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Engine, Error, EventType,
-    MetadataPatch, MetadataValue, Name, Timestamp, VirtualPath,
+    AuthorizationData, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult,
+    CreateOptions, Engine, Error, EventType, MetadataPatch, MetadataValue, Name, Timestamp,
+    VirtualPath,
 };
 
 fn new_engine() -> Arc<Engine> {
@@ -398,6 +399,64 @@ fn denied_operations_fail_without_mutating_state() {
         assert!(matches!(result, Err(Error::NotAuthorized { .. })));
     }
     assert_eq!(events.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn change_owner_is_a_distinct_operation() {
+    struct NoOwnerChanges;
+    impl AuthorizationPolicy for NoOwnerChanges {
+        fn authorize(&self, request: &AuthorizationRequest<'_>) -> AuthorizationResult {
+            match request.operation {
+                engine::Operation::ChangeOwner => AuthorizationResult::Denied {
+                    reason: Some("owner changes forbidden".to_owned()),
+                },
+                _ => AuthorizationResult::Allowed,
+            }
+        }
+    }
+
+    let engine = Arc::new(Engine::with_virtual_clock(Box::new(NoOwnerChanges)));
+    let root = engine.root();
+    let file = engine.create_file(None, root, name("f"), None).unwrap();
+
+    let owner_change = engine.set_owner(None, file, Some(engine::ActorId::new(7)));
+    assert!(matches!(owner_change, Err(Error::NotAuthorized { .. })));
+
+    let metadata_change = engine.touch(None, file);
+    assert!(metadata_change.is_ok());
+}
+
+#[test]
+fn create_with_options_sets_owner_and_authorization_atomically() {
+    let engine = new_engine();
+    let root = engine.root();
+    let options = CreateOptions {
+        owner: Some(engine::ActorId::new(501)),
+        authorization: {
+            let mut data = AuthorizationData::new();
+            data.insert("mode", "755");
+            data
+        },
+    };
+    let file = engine
+        .create_file_with_options(None, root, name("f"), Some(b"x".to_vec()), options)
+        .unwrap();
+
+    let metadata = engine.metadata(None, file).unwrap();
+    assert_eq!(metadata.owner(), Some(engine::ActorId::new(501)));
+    assert_eq!(metadata.authorization().get("mode"), Some("755"));
+}
+
+#[test]
+fn create_with_options_is_authorization_checked_like_create() {
+    let engine = Arc::new(Engine::with_virtual_clock(Box::new(DenyAll)));
+    let result = engine.create_directory_with_options(
+        None,
+        engine.root(),
+        name("d"),
+        CreateOptions::default(),
+    );
+    assert!(matches!(result, Err(Error::NotAuthorized { .. })));
 }
 
 #[test]

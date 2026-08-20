@@ -28,14 +28,15 @@
 //!
 //! | Engine operation                | Checked operation      | Target object          |
 //! |---------------------------------|------------------------|------------------------|
-//! | `create_file`, `create_directory` | [`Operation::Create`] | the destination directory |
+//! | `create_file`, `create_directory`, `create_file_with_options`, `create_directory_with_options` | [`Operation::Create`] | the destination directory |
 //! | `create_detached_namespace`     | [`Operation::Create`] | the root (pseudo-parent) |
 //! | `read`, `lookup`, `metadata`, `list`, `children`, `parent`, `size` | [`Operation::Read`] | the object itself |
 //! | `write`                         | [`Operation::Write`]  | the object itself      |
 //! | `move_object`, `detach_object`, `attach_object` | [`Operation::Move`] | the object itself |
 //! | `copy_object`                   | [`Operation::Copy`]   | the object itself      |
 //! | `delete`                        | [`Operation::Delete`] | the object itself      |
-//! | `set_owner`, `set_authorization`, `update_metadata`, `touch` | [`Operation::ChangeMetadata`] | the object itself |
+//! | `set_owner`                     | [`Operation::ChangeOwner`] | the object itself |
+//! | `set_authorization`, `update_metadata`, `touch` | [`Operation::ChangeMetadata`] | the object itself |
 //!
 //! The default policy is [`PermissivePolicy`]; the OS layer installs a real
 //! one.
@@ -83,6 +84,19 @@ impl EventChain {
             events: Vec::new(),
         }
     }
+}
+
+/// Initial owner and authorization data for a newly created object.
+///
+/// Creation is a single atomic mutation: the object appears with its owner
+/// and authorization data already set, so no intermediate state exists in
+/// which the object is owned by nobody.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreateOptions {
+    /// The owning principal, if any.
+    pub owner: Option<ActorId>,
+    /// The opaque authorization data.
+    pub authorization: AuthorizationData,
 }
 
 /// The virtual computing Engine: state, events, authorization, and time.
@@ -239,7 +253,8 @@ impl Engine {
         Ok(entries)
     }
 
-    /// The effective size of an object (see [`crate::filesystem::store::ObjectData::size`]).
+    /// The effective size of an object (see `ObjectData` in the filesystem
+    /// store).
     pub fn size(&self, actor: Option<ActorId>, object: ObjectId) -> Result<u64, Error> {
         self.authorize(actor, Operation::Read, object)?;
         let store = self.store.lock().expect("store lock poisoned");
@@ -312,7 +327,7 @@ impl Engine {
         name: Name,
         content: Option<Vec<u8>>,
     ) -> Result<ObjectId, Error> {
-        self.create(actor, parent, name, ObjectKind::File { content })
+        self.create_file_with_options(actor, parent, name, content, CreateOptions::default())
     }
 
     /// Creates a directory in a directory.
@@ -322,7 +337,34 @@ impl Engine {
         parent: ObjectId,
         name: Name,
     ) -> Result<ObjectId, Error> {
-        self.create(actor, parent, name, ObjectKind::Directory)
+        self.create_directory_with_options(actor, parent, name, CreateOptions::default())
+    }
+
+    /// Creates a file with initial owner and authorization data.
+    ///
+    /// The object appears with the given metadata already applied, within the
+    /// same atomic mutation as the creation itself. This is how the OS layer
+    /// creates objects that are owned and secured from the moment they exist.
+    pub fn create_file_with_options(
+        &self,
+        actor: Option<ActorId>,
+        parent: ObjectId,
+        name: Name,
+        content: Option<Vec<u8>>,
+        options: CreateOptions,
+    ) -> Result<ObjectId, Error> {
+        self.create(actor, parent, name, ObjectKind::File { content }, options)
+    }
+
+    /// Creates a directory with initial owner and authorization data.
+    pub fn create_directory_with_options(
+        &self,
+        actor: Option<ActorId>,
+        parent: ObjectId,
+        name: Name,
+        options: CreateOptions,
+    ) -> Result<ObjectId, Error> {
+        self.create(actor, parent, name, ObjectKind::Directory, options)
     }
 
     /// Creates a detached namespace outside the filesystem tree (spec §7).
@@ -559,13 +601,16 @@ impl Engine {
     }
 
     /// Sets an object's owner. `None` clears ownership.
+    ///
+    /// Changing the owner is a distinct operation from other metadata changes
+    /// ([`Operation::ChangeOwner`]) so that policies may restrict it further.
     pub fn set_owner(
         &self,
         actor: Option<ActorId>,
         object: ObjectId,
         owner: Option<ActorId>,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
+        self.authorize(actor, Operation::ChangeOwner, object)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
@@ -676,12 +721,16 @@ impl Engine {
         parent: ObjectId,
         name: Name,
         kind: ObjectKind,
+        options: CreateOptions,
     ) -> Result<ObjectId, Error> {
         self.authorize(actor, Operation::Create, parent)?;
         let now = self.now();
         let (id, event) = {
             let mut store = self.store.lock().expect("store lock poisoned");
             let id = store.create(parent, name, kind, now)?;
+            let data = store.get_mut(id).expect("created object exists");
+            data.metadata.set_owner(options.owner);
+            data.metadata.set_authorization(options.authorization);
             let event = ObjectEvent {
                 source_parent: Some(parent),
                 ..ObjectEvent::new(EventType::ObjectCreated, id, actor, now)

@@ -6,7 +6,7 @@
 
 use crate::core::object_id::Id;
 
-/// Marker type distinguishing [`ActorId`](crate::security::actor::ActorId) from
+/// Marker type distinguishing [`ActorId`] from
 /// other [`Id`] types.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ActorIdMarker;

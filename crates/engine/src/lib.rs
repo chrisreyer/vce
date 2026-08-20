@@ -36,7 +36,7 @@ pub use crate::core::metadata::{Metadata, MetadataPatch, MetadataValue, Name};
 pub use crate::core::object::ObjectKind;
 pub use crate::core::object_id::{Id, ObjectId};
 pub use crate::core::time::{Clock, HostClock, Timestamp, VirtualClock};
-pub use crate::engine::Engine;
+pub use crate::engine::{CreateOptions, Engine};
 pub use crate::error::Error;
 pub use crate::events::event::{EventData, ObjectEvent};
 pub use crate::events::event_bus::EventBus;
