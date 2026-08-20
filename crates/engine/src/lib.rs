@@ -16,6 +16,7 @@
 //! - [`filesystem`] — the generic filesystem tree, paths, detached namespaces.
 //! - [`security`] — principals/actors, generic authorization mechanisms.
 //! - [`events`] — the synchronous event system and event bus.
+//! - [`io`] — generic input/output primitives (streams and pipes).
 //! - [`engine`] — the [`Engine`] facade combining everything.
 //!
 //! # Event model
@@ -30,6 +31,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod filesystem;
+pub mod io;
 pub mod security;
 
 pub use crate::core::metadata::{Metadata, MetadataPatch, MetadataValue, Name};
@@ -44,6 +46,10 @@ pub use crate::events::event_type::EventType;
 pub use crate::events::subscription::SubscriptionId;
 pub use crate::filesystem::detached_namespace::DetachedNamespace;
 pub use crate::filesystem::path::VirtualPath;
+pub use crate::io::{
+    BytesInput, BytesOutput, EmptyInput, Input, InputError, Output, OutputError, Pipe, SinkOutput,
+    StringInput,
+};
 pub use crate::security::actor::ActorId;
 pub use crate::security::authorization::{
     AuthorizationData, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Operation,
