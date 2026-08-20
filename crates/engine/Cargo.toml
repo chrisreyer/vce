@@ -1,0 +1,13 @@
+[package]
+name = "engine"
+version = "0.1.0"
+description = "The generic state substrate of the Virtual Computing Engine (VCE)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[lints]
+workspace = true
