@@ -351,6 +351,9 @@ impl<'os> PowerShell<'os> {
             "get-alias" => Some(self.builtin_get_alias(argv, stdout, stderr)),
             "set-alias" => Some(self.builtin_set_alias(argv, stdout, stderr)),
             "get-history" => Some(self.builtin_history(stdout)),
+            "get-localuser" => Some(self.builtin_get_localuser(argv, stdout, stderr)),
+            "get-localgroup" => Some(self.builtin_get_localgroup(argv, stdout, stderr)),
+            "get-service" => Some(self.builtin_get_service(argv, stdout, stderr)),
             "get-item" => Some(self.builtin_get_item(argv, stdout, stderr)),
             "remove-item" => Some(self.builtin_remove_item(argv, stdout, stderr)),
             "exit" => Some(ExitStatus::SUCCESS),
@@ -443,6 +446,150 @@ impl<'os> PowerShell<'os> {
     /// application; the shell records the lines it executes).
     fn builtin_history(&self, stdout: &mut dyn Output) -> ExitStatus {
         let _ = stdout;
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-LocalUser`: lists the local user accounts.
+    fn builtin_get_localuser(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let users = self.os.users().users();
+        if let Some(target) = argv.get(1) {
+            let Some(user) = users
+                .iter()
+                .find(|user| user.name().eq_ignore_ascii_case(target))
+            else {
+                let _ = stderr.write(
+                    format!("Get-LocalUser: Cannot find an object with identity: '{target}'.\n")
+                        .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            };
+            let _ = stdout.write(
+                format!(
+                    "Name        Enabled Description\n----        ------- -----------\n{}          {}     \n",
+                    user.name(),
+                    if user.enabled() { "True" } else { "False" }
+                )
+                .as_bytes(),
+            );
+            return ExitStatus::SUCCESS;
+        }
+        let _ = stdout
+            .write(b"Name            Enabled Description\n----            ------- -----------\n");
+        for user in users {
+            let _ = stdout.write(
+                format!(
+                    "{}            {}     \n",
+                    user.name(),
+                    if user.enabled() { "True" } else { "False" }
+                )
+                .as_bytes(),
+            );
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-LocalGroup`: lists the local groups.
+    fn builtin_get_localgroup(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        if let Some(target) = argv.get(1) {
+            let Some(group) = self
+                .os
+                .groups()
+                .iter()
+                .find(|group| group.name.eq_ignore_ascii_case(target))
+            else {
+                let _ = stderr.write(
+                    format!("Get-LocalGroup: Cannot find an object with identity: '{target}'.\n")
+                        .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            };
+            let _ = stdout.write(
+                format!(
+                    "Name          Description\n----          -----------\n{}          \n",
+                    group.name
+                )
+                .as_bytes(),
+            );
+            return ExitStatus::SUCCESS;
+        }
+        let _ = stdout.write(b"Name          Description\n----          -----------\n");
+        for group in self.os.groups() {
+            let _ = stdout.write(format!("{}          \n", group.name).as_bytes());
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-Service`: lists the service state.
+    fn builtin_get_service(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let Ok(services) = self.os.namespace("services") else {
+            return ExitStatus::FAILURE;
+        };
+        let actor = Some(self.actor);
+        if let Some(target) = argv.get(1) {
+            let mut found = false;
+            for (entry, object) in self.os.engine().list(actor, services).unwrap_or_default() {
+                if entry.as_str().eq_ignore_ascii_case(target) {
+                    let state = self
+                        .os
+                        .engine()
+                        .read(actor, object)
+                        .ok()
+                        .flatten()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_else(|| "Unknown".to_owned());
+                    let _ = stdout.write(
+                        format!(
+                            "Status   Name               DisplayName\n------   ----               -----------\n{:<7} {:<18} {}\n",
+                            state, entry.as_str(), entry.as_str()
+                        )
+                        .as_bytes(),
+                    );
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let _ = stderr.write(
+                    format!(
+                        "Get-Service : Cannot find any service with service name '{target}'.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+            return ExitStatus::SUCCESS;
+        }
+        let _ = stdout.write(
+            b"Status   Name               DisplayName\n------   ----               -----------\n",
+        );
+        for (entry, object) in self.os.engine().list(actor, services).unwrap_or_default() {
+            let state = self
+                .os
+                .engine()
+                .read(actor, object)
+                .ok()
+                .flatten()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|| "Unknown".to_owned());
+            let _ = stdout.write(
+                format!("{:<7} {:<18} {}\n", state, entry.as_str(), entry.as_str()).as_bytes(),
+            );
+        }
         ExitStatus::SUCCESS
     }
 

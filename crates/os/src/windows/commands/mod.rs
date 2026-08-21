@@ -1,5 +1,7 @@
 //! Windows-specific commands (spec §18).
 
+pub mod console;
+
 use engine::ObjectId;
 
 use crate::OperatingSystem;
@@ -25,6 +27,11 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
         ("netstat", std::sync::Arc::new(Stub::new("netstat"))),
         ("tasklist", std::sync::Arc::new(Stub::new("tasklist"))),
         ("taskkill", std::sync::Arc::new(Stub::new("taskkill"))),
+        ("net", std::sync::Arc::new(console::Net)),
+        ("sc", std::sync::Arc::new(console::Sc)),
+        ("whoami", std::sync::Arc::new(console::Whoami)),
+        ("hostname", std::sync::Arc::new(console::Hostname)),
+        ("ver", std::sync::Arc::new(console::Ver)),
     ];
 
     let mut bindings = Vec::new();

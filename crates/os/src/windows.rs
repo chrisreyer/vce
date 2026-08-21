@@ -71,6 +71,9 @@ const HOSTS: &str = "# Copyright (c) 1993-2009 Microsoft Corp.\n\
 pub struct WindowsUser {
     name: String,
     rid: u32,
+    /// Whether the account is enabled (built-in accounts such as
+    /// `Administrator` are disabled by default, like real Windows).
+    enabled: bool,
 }
 
 impl WindowsUser {
@@ -79,7 +82,19 @@ impl WindowsUser {
         Self {
             name: name.into(),
             rid,
+            enabled: true,
         }
+    }
+
+    /// Marks the account enabled or disabled (builder form).
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Whether the account is enabled.
+    pub fn enabled(&self) -> bool {
+        self.enabled
     }
 
     /// The account name.
@@ -189,6 +204,15 @@ impl AuthorizationPolicy for WindowsAuthorizationPolicy {
     }
 }
 
+/// A local group (for example `Administrators`), with its members.
+#[derive(Clone, Debug)]
+pub struct WindowsGroup {
+    /// The group name.
+    pub name: String,
+    /// The member account names.
+    pub members: Vec<String>,
+}
+
 /// The Windows operating system.
 pub struct Windows {
     engine: Engine,
@@ -196,6 +220,10 @@ pub struct Windows {
     environment: Environment,
     commands: Arc<Mutex<BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>>>,
     boot_time: Timestamp,
+    /// The local groups (spec §18: OS state commands observe).
+    groups: Vec<WindowsGroup>,
+    /// The cached detached namespaces.
+    namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
 }
 
 impl Windows {
@@ -213,7 +241,7 @@ impl Windows {
     /// in which case only the built-in accounts exist.
     pub fn with_identity(identity: &HostIdentity, boot_time: Timestamp) -> Result<Self, OsError> {
         let users = Arc::new(WindowsUserDatabase::new());
-        users.add(WindowsUser::new("Administrator", ADMINISTRATOR_RID))?;
+        users.add(WindowsUser::new("Administrator", ADMINISTRATOR_RID).with_enabled(false))?;
 
         let standard_user = if identity.is_reserved_username() {
             None
@@ -231,13 +259,71 @@ impl Windows {
         environment.set(crate::environment::PATH_KEY, PATH);
         environment.set(COMPUTERNAME_KEY, identity.hostname());
 
+        // The standard local groups, with the standard user and the
+        // built-in accounts as members.
+        let all_users: Vec<String> = users
+            .users()
+            .iter()
+            .map(|user| user.name().to_owned())
+            .collect();
+        let groups = vec![
+            WindowsGroup {
+                name: "Administrators".to_owned(),
+                members: all_users.clone(),
+            },
+            WindowsGroup {
+                name: "Users".to_owned(),
+                members: all_users.clone(),
+            },
+            WindowsGroup {
+                name: "Guests".to_owned(),
+                members: Vec::new(),
+            },
+        ];
         let windows = Self {
             engine,
             users,
             environment,
             commands: Arc::new(Mutex::new(BTreeMap::new())),
             boot_time,
+            groups,
+            namespaces: Mutex::new(BTreeMap::new()),
         };
+        // The service state model: the standard Windows services, as
+        // Engine objects in a detached namespace (spec §46: OS state
+        // commands such as `sc` observe).
+        if let Ok(services) = windows.namespace("services") {
+            let admin = engine::ActorId::new(500);
+            for (name, state) in [
+                ("PlugPlay", "running"),
+                ("Power", "running"),
+                ("RpcSs", "running"),
+                ("DcomLaunch", "running"),
+                ("EventLog", "running"),
+                ("LanmanWorkstation", "running"),
+                ("LanmanServer", "running"),
+                ("Dhcp", "running"),
+                ("Dnscache", "running"),
+                ("Spooler", "stopped"),
+                ("W32Time", "stopped"),
+                ("TermService", "running"),
+            ] {
+                let _ = windows.engine.create_file_with_options(
+                    Some(admin),
+                    services,
+                    engine::Name::new(name).expect("valid service name"),
+                    Some(state.as_bytes().to_vec()),
+                    engine::CreateOptions {
+                        owner: Some(admin),
+                        authorization: crate::unix::attrs::UnixAttrs {
+                            mode: crate::unix::mode::FileMode::FILE_644,
+                            gid: crate::unix::group::GroupId::ROOT,
+                        }
+                        .to_authorization(),
+                    },
+                );
+            }
+        }
         windows.bootstrap_filesystem(standard_user.as_deref())?;
         // Install Windows-specific commands (spec §18).
         if let Ok(bindings) = crate::windows::commands::install(&windows) {
@@ -255,6 +341,27 @@ impl Windows {
     /// The boot time of this OS (virtual time at initialization).
     pub fn boot_time(&self) -> Timestamp {
         self.boot_time
+    }
+
+    /// The local groups.
+    pub fn groups(&self) -> &[WindowsGroup] {
+        &self.groups
+    }
+
+    /// Returns (creating if needed) a detached namespace by name.
+    pub fn namespace(&self, name: &str) -> Result<engine::ObjectId, OsError> {
+        let mut namespaces = self.namespaces.lock().expect("namespace lock poisoned");
+        if let Some(id) = namespaces.get(name) {
+            return Ok(*id);
+        }
+        let namespace_name = engine::Name::new(name).expect("valid namespace name");
+        let namespace = self
+            .engine
+            .create_detached_namespace(Some(engine::ActorId::new(500)), namespace_name)
+            .map_err(OsError::Engine)?;
+        let id = namespace.id();
+        namespaces.insert(name.to_owned(), id);
+        Ok(id)
     }
 
     /// Resolves a command name for a session: names with a path separator
