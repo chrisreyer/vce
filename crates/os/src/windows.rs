@@ -14,11 +14,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use engine::{
-    ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Engine, Name,
-    ObjectId, Timestamp, VirtualClock,
+    ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Engine, Timestamp,
+    VirtualClock,
 };
 
 use super::{Environment, HostIdentity, OperatingSystem, OsError};
+
+pub mod command;
+pub mod commands;
 
 /// The RID of the built-in `Administrator` account.
 const ADMINISTRATOR_RID: u32 = 500;
@@ -28,7 +31,11 @@ const FIRST_STANDARD_USER_RID: u32 = 1001;
 
 /// The environment variable holding the executable search path (see
 /// [`crate::environment::PATH_KEY`]).
-const PATH: &str = "C:/Windows/System32:C:/Windows";
+///
+/// Paths use the engine's internal `/` convention (drive-letter
+/// presentation is a later concern), so entries resolve against the virtual
+/// filesystem directly.
+const PATH: &str = "/Windows/System32;/Windows";
 
 /// The environment variable holding the computer (machine) name.
 const COMPUTERNAME_KEY: &str = "COMPUTERNAME";
@@ -38,10 +45,23 @@ const LAYOUT: &[&str] = &[
     "/",
     "/Windows",
     "/Windows/System32",
+    "/Windows/System32/drivers",
+    "/Windows/System32/drivers/etc",
+    "/Windows/Temp",
     "/Program Files",
+    "/Program Files (x86)",
+    "/ProgramData",
     "/Users",
     "/Users/Administrator",
+    "/Users/Public",
 ];
+
+/// The `C:\Windows\System32\drivers\etc\hosts` content of a clean install.
+const HOSTS: &str = "# Copyright (c) 1993-2009 Microsoft Corp.\n\
+#\n\
+# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\n\
+127.0.0.1       localhost\n\
+::1             localhost\n";
 
 /// A Windows user account.
 ///
@@ -174,6 +194,8 @@ pub struct Windows {
     engine: Engine,
     users: Arc<WindowsUserDatabase>,
     environment: Environment,
+    commands: Arc<Mutex<BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>>>,
+    boot_time: Timestamp,
 }
 
 impl Windows {
@@ -213,50 +235,111 @@ impl Windows {
             engine,
             users,
             environment,
+            commands: Arc::new(Mutex::new(BTreeMap::new())),
+            boot_time,
         };
         windows.bootstrap_filesystem(standard_user.as_deref())?;
+        // Install Windows-specific commands (spec §18).
+        if let Ok(bindings) = crate::windows::commands::install(&windows) {
+            let mut commands = windows
+                .commands
+                .lock()
+                .expect("windows commands lock poisoned");
+            for (object, command) in bindings {
+                commands.insert(object, command);
+            }
+        }
         Ok(windows)
+    }
+
+    /// The boot time of this OS (virtual time at initialization).
+    pub fn boot_time(&self) -> Timestamp {
+        self.boot_time
+    }
+
+    /// Resolves a command name for a session: names with a path separator
+    /// are used directly, otherwise each `PATH` entry is tried. Returns the
+    /// executable object and its behavior when bound.
+    pub fn resolve(
+        &self,
+        name: &str,
+        actor: ActorId,
+        cwd: &engine::VirtualPath,
+        environment: &Environment,
+    ) -> Option<(
+        engine::ObjectId,
+        std::sync::Arc<dyn command::WindowsCommand>,
+    )> {
+        let resolve_in = |directory: &engine::VirtualPath| -> Option<engine::ObjectId> {
+            let candidate = directory.join(&engine::Name::new(name).ok()?);
+            self.engine.lookup(Some(actor), &candidate).ok()
+        };
+        let object = if name.contains('/') {
+            let path = if name.starts_with('/') {
+                name.parse::<engine::VirtualPath>().ok()?
+            } else {
+                let mut path = cwd.clone();
+                for component in name.split('/') {
+                    match component {
+                        "" | "." => {}
+                        ".." => {
+                            path = path.parent()?;
+                        }
+                        _ => path = path.join(&engine::Name::new(component).ok()?),
+                    }
+                }
+                path
+            };
+            self.engine.lookup(Some(actor), &path).ok()
+        } else {
+            environment.path_entries().iter().find_map(resolve_in)
+        };
+        let object = object?;
+        let binding = self
+            .commands
+            .lock()
+            .expect("windows commands lock poisoned")
+            .get(&object)
+            .cloned()?;
+        Some((object, binding))
     }
 
     /// Creates the `C:\` layout as the Administrator.
     fn bootstrap_filesystem(&self, standard_user: Option<&str>) -> Result<(), OsError> {
         let actor = Some(ActorId::new(ADMINISTRATOR_RID as u64));
-        for path in LAYOUT.iter().copied().chain(
-            standard_user
-                .map(|user| format!("/Users/{user}"))
-                .as_deref(),
-        ) {
-            self.ensure_directory_chain(actor, path)?;
+        let options = engine::CreateOptions::default();
+        let mut paths: Vec<String> = LAYOUT.iter().map(|path| path.to_string()).collect();
+        if let Some(user) = standard_user {
+            // The well-known user-profile folders of a clean install.
+            for folder in [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Music",
+                "Pictures",
+                "Videos",
+            ] {
+                paths.push(format!("/Users/{user}/{folder}"));
+            }
         }
+        for path in paths {
+            let virtual_path: engine::VirtualPath = path.parse()?;
+            crate::fs_util::ensure_directory_chain(&self.engine, actor, &virtual_path, &options)?;
+        }
+        // The hosts file.
+        let hosts_path: engine::VirtualPath = "/Windows/System32/drivers/etc/hosts".parse()?;
+        let hosts_parent = hosts_path.parent().expect("hosts has parent");
+        let hosts_parent = self
+            .engine
+            .lookup(actor, &hosts_parent)
+            .expect("drivers/etc exists");
+        self.engine.create_file(
+            actor,
+            hosts_parent,
+            engine::Name::new("hosts")?,
+            Some(HOSTS.as_bytes().to_vec()),
+        )?;
         Ok(())
-    }
-
-    /// Ensures every directory along `path` exists, creating missing ones.
-    fn ensure_directory_chain(
-        &self,
-        actor: Option<ActorId>,
-        path: &str,
-    ) -> Result<ObjectId, OsError> {
-        let mut current = self.engine.root();
-        for segment in path
-            .strip_prefix('/')
-            .unwrap_or(path)
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-        {
-            let name = Name::new(segment)?;
-            let children = self.engine.children(actor, current)?;
-            let existing = children.into_iter().find(|child| {
-                self.engine
-                    .metadata(actor, *child)
-                    .is_ok_and(|metadata| metadata.name().as_str() == segment)
-            });
-            current = match existing {
-                Some(child) => child,
-                None => self.engine.create_directory(actor, current, name)?,
-            };
-        }
-        Ok(current)
     }
 
     /// The user database.
@@ -267,6 +350,17 @@ impl Windows {
     /// The base environment.
     pub fn environment(&self) -> &Environment {
         &self.environment
+    }
+
+    /// The installed command bindings (object id to behavior).
+    pub fn command_bindings(
+        &self,
+    ) -> std::collections::BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>
+    {
+        self.commands
+            .lock()
+            .expect("windows commands lock poisoned")
+            .clone()
     }
 
     /// Opens a session for a named account.

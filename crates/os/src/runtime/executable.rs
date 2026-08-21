@@ -68,6 +68,16 @@ pub enum ResolvedExecutable {
     },
 }
 
+impl ResolvedExecutable {
+    /// The filesystem object behind the resolution.
+    pub fn object_id(&self) -> ObjectId {
+        match self {
+            ResolvedExecutable::Bound(executable) => executable.object,
+            ResolvedExecutable::Script { object, .. } => *object,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

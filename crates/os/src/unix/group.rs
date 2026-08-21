@@ -63,6 +63,13 @@ impl UnixGroup {
     pub fn members(&self) -> &[UserId] {
         &self.members
     }
+
+    /// Adds a member, keeping the member list sorted and deduplicated.
+    pub(crate) fn add_member(&mut self, uid: UserId) {
+        self.members.push(uid);
+        self.members.sort_unstable();
+        self.members.dedup();
+    }
 }
 
 #[cfg(test)]

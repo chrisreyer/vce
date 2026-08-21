@@ -20,7 +20,7 @@ use crate::OsError;
 pub const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
 
 /// The default mode for directories created implicitly during bootstrap.
-pub const DEFAULT_DIRECTORY_MODE: FileMode = FileMode::new(0o755);
+pub const DEFAULT_DIRECTORY_MODE: FileMode = FileMode::DIR_755;
 
 /// The kind of a layout entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,26 +182,7 @@ fn ensure_directory_chain(engine: &Engine, path: VirtualPath) -> Result<ObjectId
         }
         .to_authorization(),
     };
-    let mut current = engine.root();
-    for segment in path.segments() {
-        let name = Name::new(segment)?;
-        let children = engine.children(Some(root_actor), current)?;
-        let next = children.into_iter().find(|child| {
-            engine
-                .metadata(Some(root_actor), *child)
-                .is_ok_and(|metadata| metadata.name().as_str() == segment)
-        });
-        current = match next {
-            Some(child) => child,
-            None => engine.create_directory_with_options(
-                Some(root_actor),
-                current,
-                name,
-                defaults.clone(),
-            )?,
-        };
-    }
-    Ok(current)
+    crate::fs_util::ensure_directory_chain(engine, Some(root_actor), &path, &defaults)
 }
 
 /// Renders the `/etc/passwd` view of the user database.
@@ -268,6 +249,29 @@ pub fn render_shadow(users: &UnixUserDatabase, boot_time: engine::Timestamp) -> 
         })
         .collect();
     lines.join("\n") + "\n"
+}
+
+/// Re-renders the `/etc/passwd`, `/etc/group`, and `/etc/shadow` views after
+/// the user or group databases change (for example `useradd` or `usermod`).
+///
+/// The databases remain authoritative; the files are rendered views of them.
+pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
+    let engine = os.engine();
+    let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+    let passwd = render_passwd(os.users());
+    let group_file = render_group(os.groups(), os.users());
+    let shadow = render_shadow(os.users(), os.boot_time());
+    for (path_str, content) in [
+        ("/etc/passwd", passwd),
+        ("/etc/group", group_file),
+        ("/etc/shadow", shadow),
+    ] {
+        let path: engine::VirtualPath = path_str.parse().expect("valid path");
+        if let Ok(object) = engine.lookup(actor, &path) {
+            engine.write(actor, object, content.into_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

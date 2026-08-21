@@ -78,4 +78,8 @@ pub enum OsError {
     /// A file could not be executed.
     #[error("cannot execute `{0}`")]
     CannotExecute(String),
+
+    /// The session is not authorized to execute the object.
+    #[error("execute permission denied for object {0}")]
+    ExecuteDenied(ObjectId),
 }

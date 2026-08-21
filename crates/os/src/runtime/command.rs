@@ -9,6 +9,7 @@ use crate::error::OsError;
 use crate::security::credentials::Credentials;
 use crate::unix::unix_os::UnixOs;
 
+use super::executor::Launcher;
 use super::exit_status::ExitStatus;
 
 /// A command's execution result: the exit status, or a runtime error.
@@ -27,7 +28,7 @@ pub trait Command: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Executes the command with the given arguments and I/O.
-    fn execute(&self, context: &mut CommandContext<'_, '_>) -> CommandResult;
+    fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> CommandResult;
 }
 
 /// Everything a command invocation can access (spec §16, §20).
@@ -37,10 +38,13 @@ pub trait Command: Send + Sync {
 /// `argv[0]`), the environment, the three standard streams, and — when the
 /// invocation owns a terminal — the terminal itself.
 ///
-/// The OS reference carries its own lifetime (`'os`); the remaining
-/// references share `'a`, so callers can pass short-lived streams and
-/// terminals without tying them to the runtime's lifetime.
-pub struct CommandContext<'os, 'a> {
+/// The OS reference carries its own lifetime (`'os`); the session
+/// references (credentials, streams) share `'a`, so callers can pass
+/// short-lived streams without tying them to the runtime's lifetime; the
+/// terminal borrows with `'t` to allow independent borrowing of standard
+/// streams and the terminal; the launcher reference carries `'l`, which
+/// borrows the runtime mutably only for the duration of the invocation.
+pub struct CommandContext<'os, 'a, 't, 'l> {
     /// The Unix OS the command runs on.
     pub os: &'os UnixOs,
     /// The session's credentials (subject to authorization).
@@ -58,19 +62,51 @@ pub struct CommandContext<'os, 'a> {
     /// Standard error.
     pub stderr: &'a mut dyn Output,
     /// The terminal, when the invocation owns one.
-    pub terminal: Option<&'a mut dyn terminal::Terminal>,
+    pub terminal: Option<&'t mut dyn terminal::Terminal>,
+    /// A launcher for starting further invocations, when the command may
+    /// re-enter execution (spec §27). Commands such as `sudo` use it to run
+    /// a target command with the session's standard streams; ordinary
+    /// commands receive `None`.
+    pub launcher: Option<&'l mut dyn Launcher>,
 }
 
-impl CommandContext<'_, '_> {
+impl CommandContext<'_, '_, '_, '_> {
     /// Resolves a path argument: absolute paths are used directly, relative
-    /// paths are joined onto the working directory.
+    /// paths are joined onto the working directory, honoring `.` and `..`
+    /// components. An empty argument is an error, like the real tools.
     pub fn resolve_path(&self, argument: &str) -> Result<VirtualPath, OsError> {
-        if let Ok(absolute) = argument.parse::<VirtualPath>() {
-            return Ok(absolute);
+        if argument.is_empty() {
+            return Err(OsError::InvalidPathArgument(argument.to_owned()));
         }
-        let name = engine::Name::new(argument)
-            .map_err(|_| OsError::InvalidPathArgument(argument.to_owned()))?;
-        Ok(self.cwd.join(&name))
+        crate::runtime::resolution::resolve_path_name(argument, self.cwd)
+    }
+
+    /// Resolves a command-name style path argument: absolute paths, `./x`,
+    /// `../x`, and multi-component relative paths, resolved against the
+    /// working directory.
+    pub fn resolve_path_name(&self, name: &str) -> Result<VirtualPath, OsError> {
+        if name.starts_with('/') {
+            return name
+                .parse::<VirtualPath>()
+                .map_err(|_| OsError::InvalidPathArgument(name.to_owned()));
+        }
+        let mut path = self.cwd.clone();
+        for component in name.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    if let Some(parent) = path.parent() {
+                        path = parent;
+                    }
+                }
+                _ => {
+                    let segment = engine::Name::new(component)
+                        .map_err(|_| OsError::InvalidPathArgument(name.to_owned()))?;
+                    path = path.join(&segment);
+                }
+            }
+        }
+        Ok(path)
     }
 
     /// Returns the argument at `index`, or a usage error.
@@ -90,7 +126,7 @@ impl CommandContext<'_, '_> {
     }
 }
 
-impl fmt::Debug for CommandContext<'_, '_> {
+impl fmt::Debug for CommandContext<'_, '_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandContext")
             .field("os", &self.os.name())

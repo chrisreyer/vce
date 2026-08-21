@@ -19,6 +19,21 @@
 pub struct FileMode(u16);
 
 impl FileMode {
+    /// The conventional directory mode `rwxr-xr-x` (0755).
+    pub const DIR_755: Self = Self(0o755);
+    /// The conventional file mode `rw-r--r--` (0644).
+    pub const FILE_644: Self = Self(0o644);
+    /// The private file mode `rw-------` (0600), used for `/etc/shadow` and similar.
+    pub const FILE_600: Self = Self(0o600);
+    /// The private directory mode `rwx------` (0700), used for `/root`.
+    pub const DIR_700: Self = Self(0o700);
+    /// The procfs directory mode `r-xr-xr-x` (0555).
+    pub const DIR_555: Self = Self(0o555);
+    /// The sudoers file mode `r--r-----` (0440).
+    pub const FILE_440: Self = Self(0o440);
+    /// The sticky world-writable directory mode `rwxrwxrwt` (01777), used for `/tmp`.
+    pub const DIR_1777: Self = Self(0o1777);
+
     /// The owner read bit.
     pub const OWNER_READ: u16 = 0o400;
     /// The owner write bit.
@@ -102,6 +117,39 @@ impl FileMode {
     /// The rwx bits for a class, as a 3-bit value.
     pub const fn class_bits(self, class: AccessClass) -> u8 {
         ((self.0 >> class.shift()) & 0o7) as u8
+    }
+
+    /// The mode as a symbolic `rwx` string (for example `rwxr-xr-x`).
+    ///
+    /// The nine permission bits are rendered in owner/group/other order. The
+    /// setuid, setgid, and sticky bits replace the corresponding execute
+    /// character with `s`/`S`, `s`/`S`, and `t`/`T` as on real Unix.
+    pub fn to_symbolic(self) -> String {
+        let mut rendered = String::with_capacity(9);
+        for class in [AccessClass::Owner, AccessClass::Group, AccessClass::Other] {
+            let bits = self.class_bits(class);
+            rendered.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+            rendered.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+            let execute = bits & 0o1 != 0;
+            let special = match class {
+                AccessClass::Owner => self.is_setuid(),
+                AccessClass::Group => self.is_setgid(),
+                AccessClass::Other => self.is_sticky(),
+            };
+            rendered.push(match (execute, special) {
+                (true, true) => match class {
+                    AccessClass::Other => 't',
+                    AccessClass::Owner | AccessClass::Group => 's',
+                },
+                (true, false) => 'x',
+                (false, true) => match class {
+                    AccessClass::Other => 'T',
+                    AccessClass::Owner | AccessClass::Group => 'S',
+                },
+                (false, false) => '-',
+            });
+        }
+        rendered
     }
 }
 

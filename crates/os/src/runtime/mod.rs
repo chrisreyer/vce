@@ -22,6 +22,6 @@ mod resolution;
 
 pub use command::{Command, CommandContext};
 pub use executable::{Executable, ResolvedExecutable, Shebang};
-pub use executor::{CommandRuntime, Job, ProcessState};
+pub use executor::{CommandRuntime, Job, Launcher, ProcessState};
 pub use exit_status::ExitStatus;
-pub use resolution::CommandResolution;
+pub use resolution::{CommandResolution, resolve_path_name};

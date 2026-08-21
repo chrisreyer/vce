@@ -11,9 +11,13 @@
 //! mutations through the actor derived from the caller's credentials, so the
 //! policy is enforced on every operation.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-use engine::{CreateOptions, Engine, Name, ObjectId, Timestamp, VirtualClock, VirtualPath};
+use engine::{
+    CreateOptions, Engine, EventType, Name, ObjectId, Timestamp, VirtualClock, VirtualPath,
+};
 
 use super::attrs::UnixAttrs;
 use super::bootstrap::{Entry, materialize};
@@ -24,6 +28,8 @@ use super::user::UserId;
 use super::user_database::UnixUserDatabase;
 use crate::OsError;
 use crate::environment::Environment;
+use crate::firewall::FirewallState;
+use crate::network::NetworkState;
 use crate::security::credentials::Credentials;
 
 /// The environment variable holding the home directory.
@@ -45,6 +51,30 @@ pub struct UnixOs {
     users: Arc<UnixUserDatabase>,
     groups: Arc<UnixGroupDatabase>,
     environment: Environment,
+    boot_time: Timestamp,
+    commands: Arc<Mutex<BTreeMap<ObjectId, Arc<dyn crate::runtime::Command>>>>,
+    namespaces: Mutex<BTreeMap<String, ObjectId>>,
+    next_pid: AtomicU32,
+    privileged_group: &'static str,
+    /// The machine architecture (`arm64`, `x86_64`, ...) this OS presents.
+    machine: &'static str,
+    /// The OS version presented by this OS (for example `26.5`).
+    version: &'static str,
+}
+
+/// The virtual host name, read from `/etc/hostname` as root.
+pub fn hostname(os: &UnixOs) -> String {
+    let path = "/etc/hostname".parse::<VirtualPath>().unwrap();
+    if let Ok(object) = os
+        .engine
+        .lookup(Some(super::user::UserId::ROOT.actor_id()), &path)
+        && let Ok(Some(bytes)) = os
+            .engine
+            .read(Some(super::user::UserId::ROOT.actor_id()), object)
+    {
+        return String::from_utf8_lossy(&bytes).trim().to_owned();
+    }
+    "vce".to_owned()
 }
 
 impl UnixOs {
@@ -53,25 +83,50 @@ impl UnixOs {
     /// The Engine is created with the Unix authorization policy sharing the
     /// given databases, and the virtual clock is seeded at `boot_time`, so
     /// every object created by the subsequent bootstrap carries realistic
-    /// timestamps.
+    /// timestamps. `privileged_group` is the group whose members may elevate
+    /// to root (`sudo` on Linux, `admin` on macOS).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &'static str,
         users: UnixUserDatabase,
         groups: UnixGroupDatabase,
         environment: Environment,
         boot_time: Timestamp,
+        privileged_group: &'static str,
+        machine: &'static str,
+        version: &'static str,
     ) -> Result<Self, OsError> {
         let users = Arc::new(users);
         let groups = Arc::new(groups);
         let policy = UnixAuthorizationPolicy::new(Arc::clone(&users), Arc::clone(&groups));
         let engine = Engine::new(Box::new(policy), Box::new(VirtualClock::new()));
         engine.set_time(boot_time);
+        let commands = Arc::new(Mutex::new(BTreeMap::new()));
+        // Executable behavior dies with its object: when a bound executable is
+        // deleted (for example `rm /bin/ls` or `apt remove`), its binding is
+        // dropped from the table so no stale behavior survives (spec §21).
+        {
+            let commands_for_cleanup = Arc::clone(&commands);
+            engine.subscribe(EventType::ObjectDeleted, move |event| {
+                commands_for_cleanup
+                    .lock()
+                    .expect("command map lock poisoned")
+                    .remove(&event.object);
+            });
+        }
         Ok(Self {
             name,
             engine,
             users,
             groups,
             environment,
+            boot_time,
+            commands,
+            namespaces: Mutex::new(BTreeMap::new()),
+            next_pid: AtomicU32::new(1),
+            privileged_group,
+            machine,
+            version,
         })
     }
 
@@ -98,6 +153,84 @@ impl UnixOs {
     /// The base environment (without per-user variables).
     pub fn environment(&self) -> &Environment {
         &self.environment
+    }
+
+    /// The boot time of this OS (virtual time at initialization).
+    pub fn boot_time(&self) -> Timestamp {
+        self.boot_time
+    }
+
+    /// The group whose members may elevate to root (spec §10.1).
+    pub fn privileged_group(&self) -> &'static str {
+        self.privileged_group
+    }
+
+    /// The machine architecture this OS presents (`arm64`, `x86_64`).
+    pub fn machine(&self) -> &'static str {
+        self.machine
+    }
+
+    /// The OS version this OS presents (for example `26.5` on macOS).
+    pub fn version(&self) -> &'static str {
+        self.version
+    }
+
+    /// The OS-visible detached namespace with the given name, creating it on
+    /// first access (spec §7).
+    ///
+    /// Namespaces are created as root and are world-readable (0755), so every
+    /// user can observe the OS state they hold (`ps`, `ufw status`, ...);
+    /// individual objects inside a namespace carry their own ownership and
+    /// permissions. The handle is stable for the OS's lifetime, so multiple
+    /// sessions and runtimes share one namespace per OS.
+    pub fn namespace(&self, name: &str) -> Result<ObjectId, OsError> {
+        let mut namespaces = self.namespaces.lock().expect("namespaces lock poisoned");
+        if let Some(id) = namespaces.get(name) {
+            return Ok(*id);
+        }
+        let root_actor = UserId::ROOT.actor_id();
+        let id = self
+            .engine
+            .create_detached_namespace(Some(root_actor), Name::new(name)?)?
+            .id();
+        self.engine
+            .set_owner(Some(root_actor), id, Some(root_actor))?;
+        self.engine.set_authorization(
+            Some(root_actor),
+            id,
+            UnixAttrs {
+                mode: FileMode::DIR_755,
+                gid: super::group::GroupId::ROOT,
+            }
+            .to_authorization(),
+        )?;
+        namespaces.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    /// The virtual network state of this OS (spec §40).
+    pub fn network(&self) -> Result<NetworkState<'_>, OsError> {
+        let namespace = self.namespace("network")?;
+        Ok(NetworkState::new(&self.engine, namespace))
+    }
+
+    /// The virtual firewall state of this OS (spec §41).
+    pub fn firewall(&self) -> Result<FirewallState<'_>, OsError> {
+        let namespace = self.namespace("firewall")?;
+        Ok(FirewallState::new(&self.engine, namespace))
+    }
+
+    /// Allocates a process id for this OS.
+    ///
+    /// Pid space is per-OS so that `ps` output is consistent across sessions
+    /// and runtimes (spec §17).
+    pub fn allocate_pid(&self) -> u32 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The next process id that will be allocated.
+    pub fn next_pid_value(&self) -> u32 {
+        self.next_pid.load(Ordering::Relaxed)
     }
 
     /// Materializes the boot filesystem layout (spec §15: filesystem
@@ -197,18 +330,17 @@ impl UnixOs {
     ) -> Result<(), OsError> {
         let mut attrs = UnixAttrs::read_from(&self.engine, object)?;
         attrs.mode = mode;
-        self.engine.set_authorization(
-            Some(credentials.actor()),
-            object,
-            attrs.to_authorization(),
-        )?;
+        self.engine
+            .set_permissions(Some(credentials.actor()), object, attrs.to_authorization())?;
         Ok(())
     }
 
     /// Changes an object's owner and/or group (`chown` semantics).
     ///
     /// `None` leaves the corresponding attribute unchanged. Changing the
-    /// owner requires root by policy (spec §10).
+    /// owner requires root by policy (spec §10). The mutation is atomic:
+    /// owner and group are updated under one lock and their events are
+    /// dispatched as a single chain (spec §12).
     pub fn chown(
         &self,
         credentials: &Credentials,
@@ -216,25 +348,108 @@ impl UnixOs {
         owner: Option<UserId>,
         group: Option<super::group::GroupId>,
     ) -> Result<(), OsError> {
-        if let Some(uid) = owner {
+        if owner.is_none() && group.is_none() {
+            return Ok(());
+        }
+        // Fast path: only owner
+        if let Some(uid) = owner
+            && group.is_none()
+        {
             self.engine
                 .set_owner(Some(credentials.actor()), object, Some(uid.actor_id()))?;
+            return Ok(());
         }
-        if let Some(gid) = group {
+        // Fast path: only group
+        if let Some(gid) = group
+            && owner.is_none()
+        {
             let mut attrs = UnixAttrs::read_from(&self.engine, object)?;
             attrs.gid = gid;
-            self.engine.set_authorization(
-                Some(credentials.actor()),
-                object,
-                attrs.to_authorization(),
-            )?;
+            self.engine
+                .set_group(Some(credentials.actor()), object, attrs.to_authorization())?;
+            return Ok(());
         }
+        // Both owner and group: atomic
+        let owner_actor = owner.map(|uid| uid.actor_id());
+        let authorization = if let Some(gid) = group {
+            let mut attrs = UnixAttrs::read_from(&self.engine, object)?;
+            attrs.gid = gid;
+            Some(attrs.to_authorization())
+        } else {
+            None
+        };
+        self.engine.set_owner_and_authorization(
+            Some(credentials.actor()),
+            object,
+            Some(owner_actor),
+            authorization,
+            EventType::GroupChanged,
+        )?;
         Ok(())
     }
 
     /// Reads an object's Unix attributes (as root).
     pub fn attrs(&self, object: ObjectId) -> Result<UnixAttrs, OsError> {
         UnixAttrs::read_from(&self.engine, object)
+    }
+
+    /// Installs the shared Unix commands as executable files (spec §18, §20).
+    ///
+    /// Each command is materialized as a file in `/bin` with mode `0755`.
+    /// The bindings are cached inside the OS so a [`crate::runtime::CommandRuntime`]
+    /// can register them without re-creating files. Subsequent calls are
+    /// idempotent: existing files are returned.
+    pub fn install_default_commands(&self) -> Result<(), OsError> {
+        let bindings = crate::unix::commands::install(self, crate::unix::user::UserId::ROOT)?;
+        self.commands
+            .lock()
+            .expect("command map lock poisoned")
+            .extend(bindings);
+        Ok(())
+    }
+
+    /// The installed command bindings (object id to behavior).
+    pub fn command_bindings(
+        &self,
+    ) -> std::collections::BTreeMap<ObjectId, std::sync::Arc<dyn crate::runtime::Command>> {
+        self.commands
+            .lock()
+            .expect("command map lock poisoned")
+            .clone()
+    }
+
+    /// The shared handle to the command bindings (for runtimes to share).
+    pub(crate) fn commands_handle(
+        &self,
+    ) -> Arc<
+        std::sync::Mutex<
+            std::collections::BTreeMap<ObjectId, std::sync::Arc<dyn crate::runtime::Command>>,
+        >,
+    > {
+        Arc::clone(&self.commands)
+    }
+
+    /// Extends the installed command bindings with additional commands.
+    pub fn extend_commands(
+        &self,
+        bindings: std::collections::BTreeMap<ObjectId, std::sync::Arc<dyn crate::runtime::Command>>,
+    ) {
+        self.commands
+            .lock()
+            .expect("command map lock poisoned")
+            .extend(bindings);
+    }
+
+    /// Registers a single binding directly (used by package managers at runtime).
+    pub fn register_command(
+        &self,
+        object: ObjectId,
+        command: std::sync::Arc<dyn crate::runtime::Command>,
+    ) {
+        self.commands
+            .lock()
+            .expect("command map lock poisoned")
+            .insert(object, command);
     }
 
     /// Builds the create options for a session: the effective user as the

@@ -20,8 +20,13 @@ use super::unix::user::{UnixUser, UserId};
 use super::unix::{UnixGroupDatabase, UnixUserDatabase};
 use super::{Environment, OperatingSystem, OsError};
 
+pub mod commands;
+
 /// The login shell of all default accounts.
 const SHELL: &str = "/bin/bash";
+
+/// The group whose members may elevate via `sudo`.
+const PRIVILEGED_GROUP: &str = "sudo";
 
 /// The uid and gid of the standard user account.
 const STANDARD_USER_UID: u32 = 1000;
@@ -46,6 +51,29 @@ BUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\n";
 
 /// The `/etc/sudoers` content for the default accounts.
 const SUDOERS: &str = "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n";
+
+/// The `/etc/hosts` content of a clean install.
+const HOSTS: &str = "127.0.0.1\tlocalhost\n127.0.1.1\tdemo\n\n\
+# The following lines are desirable for IPv6 capable hosts\n\
+::1     ip6-localhost ip6-loopback\n\
+fe00::0 ip6-localnet\n\
+ff00::0 ip6-mcastprefix\n\
+ff02::1 ip6-allnodes\n\
+ff02::2 ip6-allrouters\n";
+
+/// The `/etc/resolv.conf` content of a clean install.
+const RESOLV_CONF: &str = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n";
+
+/// The `/etc/fstab` content of a clean install.
+const FSTAB: &str = "# <file system> <mount point>   <type>  <options>       <dump>  <pass>\n\
+/dev/root / ext4 errors=remount-ro 0 1\n\
+/dev/sda1 swap swap defaults 0 0\n";
+
+/// The `/etc/apt/sources.list` content of the default flavor.
+const APT_SOURCES: &str = "# See man sources.list(5) for more information.\n\
+deb http://archive.ubuntu.com/ubuntu/ noble main restricted universe multiverse\n\
+deb http://archive.ubuntu.com/ubuntu/ noble-updates main restricted universe multiverse\n\
+deb http://security.ubuntu.com/ubuntu/ noble-security main restricted universe multiverse\n";
 
 /// The executable search path.
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -115,7 +143,16 @@ impl Linux {
         environment.set("TERM", "xterm-256color");
         environment.set("LANG", "C.UTF-8");
 
-        let unix = UnixOs::new("Linux", users, groups, environment, boot_time)?;
+        let unix = UnixOs::new(
+            "Linux",
+            users,
+            groups,
+            environment,
+            boot_time,
+            PRIVILEGED_GROUP,
+            "x86_64",
+            "24.04",
+        )?;
 
         let passwd = render_passwd(unix.users());
         let group_file = render_group(unix.groups(), unix.users());
@@ -128,6 +165,18 @@ impl Linux {
             identity.hostname(),
             standard_user.as_deref(),
         ))?;
+        unix.network()?
+            .init_loopback(Some(crate::unix::user::UserId::ROOT.actor_id()))?;
+        // Audit logging over the Engine event stream (spec §44): every
+        // mutation lands in the virtual log file, observable by commands.
+        crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
+        // Install shared Unix executables (spec §18, §21). Failures are fatal
+        // at boot: a system without `ls` is not a usable Linux.
+        unix.install_default_commands()?;
+        // Install Linux-specific commands (spec §18: apt, useradd, systemctl, ufw, ...).
+        let linux_bindings =
+            crate::linux::commands::install(&unix, crate::unix::user::UserId::ROOT)?;
+        unix.extend_commands(linux_bindings);
         Ok(Self { unix })
     }
 
@@ -156,67 +205,98 @@ fn linux_layout(
     standard_user: Option<&str>,
 ) -> Vec<Entry> {
     let mut entries = vec![
-        Entry::directory("/", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/bin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/sbin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/lib", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/lib64", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/bin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/sbin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/lib", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/local", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/local/bin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/local/sbin", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/usr/share", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/etc", FileMode::new(0o755), "root", "root"),
-        Entry::generated_file("/etc/passwd", FileMode::new(0o644), "root", "root", passwd),
-        Entry::generated_file(
-            "/etc/group",
-            FileMode::new(0o644),
-            "root",
-            "root",
-            group_file,
-        ),
-        Entry::generated_file("/etc/shadow", FileMode::new(0o600), "root", "root", shadow),
-        Entry::file(
-            "/etc/sudoers",
-            FileMode::new(0o440),
-            "root",
-            "root",
-            SUDOERS,
-        ),
+        Entry::directory("/", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/bin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/sbin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/lib", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/lib64", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/bin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/sbin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/lib", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/local", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/local/bin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/local/sbin", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/usr/share", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/etc", FileMode::DIR_755, "root", "root"),
+        Entry::generated_file("/etc/passwd", FileMode::FILE_644, "root", "root", passwd),
+        Entry::generated_file("/etc/group", FileMode::FILE_644, "root", "root", group_file),
+        Entry::generated_file("/etc/shadow", FileMode::FILE_600, "root", "root", shadow),
+        Entry::file("/etc/sudoers", FileMode::FILE_440, "root", "root", SUDOERS),
         Entry::generated_file(
             "/etc/hostname",
-            FileMode::new(0o644),
+            FileMode::FILE_644,
             "root",
             "root",
             hostname.to_owned(),
         ),
+        Entry::file("/etc/hosts", FileMode::FILE_644, "root", "root", HOSTS),
+        Entry::file(
+            "/etc/resolv.conf",
+            FileMode::FILE_644,
+            "root",
+            "root",
+            RESOLV_CONF,
+        ),
+        Entry::file("/etc/fstab", FileMode::FILE_644, "root", "root", FSTAB),
+        Entry::file(
+            "/etc/apt/sources.list",
+            FileMode::FILE_644,
+            "root",
+            "root",
+            APT_SOURCES,
+        ),
         Entry::file(
             "/etc/os-release",
-            FileMode::new(0o644),
+            FileMode::FILE_644,
             "root",
             "root",
             OS_RELEASE,
         ),
-        Entry::directory("/home", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/root", FileMode::new(0o700), "root", "root"),
-        Entry::directory("/tmp", FileMode::new(0o1777), "root", "root"),
-        Entry::directory("/var", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/var/log", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/var/tmp", FileMode::new(0o1777), "root", "root"),
-        Entry::directory("/var/lib", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/dev", FileMode::new(0o755), "root", "root"),
-        Entry::directory("/proc", FileMode::new(0o555), "root", "root"),
+        Entry::directory("/home", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/root", FileMode::DIR_700, "root", "root"),
+        Entry::directory("/tmp", FileMode::DIR_1777, "root", "root"),
+        Entry::directory("/var", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/var/log", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/var/tmp", FileMode::DIR_1777, "root", "root"),
+        Entry::directory("/var/lib", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/var/cache", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/var/spool", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/dev", FileMode::DIR_755, "root", "root"),
+        Entry::file("/dev/null", FileMode::new(0o666), "root", "root", ""),
+        Entry::directory("/proc", FileMode::DIR_555, "root", "root"),
+        Entry::directory("/sys", FileMode::DIR_555, "root", "root"),
+        Entry::directory("/run", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/mnt", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/media", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/opt", FileMode::DIR_755, "root", "root"),
+        Entry::directory("/srv", FileMode::DIR_755, "root", "root"),
     ];
     if let Some(user) = standard_user {
         entries.push(Entry::directory(
             &format!("/home/{user}"),
-            FileMode::new(0o755),
+            FileMode::DIR_755,
             user,
             user,
         ));
+        // The XDG user folders of a fresh Ubuntu install.
+        for folder in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Public",
+            "Templates",
+            "Videos",
+        ] {
+            entries.push(Entry::directory(
+                &format!("/home/{user}/{folder}"),
+                FileMode::DIR_755,
+                user,
+                user,
+            ));
+        }
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries

@@ -42,13 +42,19 @@
 //!   deliberate exemption to the default-host-dependence rule (spec §48):
 //!   only identity *names* come from the host, never state.
 
+pub mod applications;
+pub mod audit;
 pub mod environment;
 pub mod error;
+pub mod firewall;
+pub mod fs_util;
 pub mod host;
 pub mod linux;
 pub mod macos;
+pub mod network;
 pub mod operating_system;
 pub mod runtime;
+pub mod script;
 pub mod security;
 pub mod unix;
 pub mod windows;

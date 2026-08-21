@@ -80,6 +80,19 @@ impl UnixGroupDatabase {
             .collect()
     }
 
+    /// Adds a user to a group's member list. Idempotent; fails if the group
+    /// is unknown.
+    pub fn add_member(&self, gid: GroupId, uid: UserId) -> Result<(), OsError> {
+        let mut groups = self.groups.lock().expect("group database lock poisoned");
+        let group = groups
+            .get_mut(&gid)
+            .ok_or_else(|| OsError::UnknownGroupId(gid.get()))?;
+        if !group.members().contains(&uid) {
+            group.add_member(uid);
+        }
+        Ok(())
+    }
+
     /// The number of groups.
     pub fn len(&self) -> usize {
         self.groups

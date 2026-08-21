@@ -52,8 +52,10 @@ impl HostIdentity {
     /// Consulted in order, with sanitization and fallbacks:
     ///
     /// - username: `USER`, then `USERNAME` (Windows), then the fallback.
-    /// - host name: `HOSTNAME`, then `COMPUTERNAME` (Windows), then the
-    ///   `hostname` command, then the fallback.
+    /// - host name: `HOSTNAME`, then `COMPUTERNAME` (Windows), then the fallback.
+    ///
+    /// This deliberately does not spawn the `hostname` command to avoid host
+    /// dependence beyond environment variables (spec §48).
     pub fn from_host() -> Self {
         let username = USERNAME_ENV_KEYS
             .iter()
@@ -63,7 +65,6 @@ impl HostIdentity {
         let hostname = HOSTNAME_ENV_KEYS
             .iter()
             .find_map(|key| std::env::var(key).ok())
-            .or_else(hostname_command)
             .map(|value| sanitize_hostname(&value))
             .unwrap_or_else(|| FALLBACK_HOSTNAME.to_owned());
         Self { username, hostname }
@@ -87,15 +88,6 @@ impl HostIdentity {
     pub fn is_reserved_username(&self) -> bool {
         self.username == "root" || self.username == "administrator"
     }
-}
-
-/// Runs the `hostname` command, returning its trimmed output.
-fn hostname_command() -> Option<String> {
-    let output = std::process::Command::new("hostname").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Normalizes a host username: lowercase, keeping `a-z0-9_-` only, and

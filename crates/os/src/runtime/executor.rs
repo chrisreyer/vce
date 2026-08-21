@@ -11,15 +11,13 @@ use engine::{
 use crate::environment::Environment;
 use crate::error::OsError;
 use crate::security::credentials::Credentials;
+use crate::unix::attrs::UnixAttrs;
 use crate::unix::unix_os::UnixOs;
 
 use super::command::{Command, CommandContext};
 use super::executable::{Executable, ResolvedExecutable};
 use super::exit_status::ExitStatus;
 use super::resolution::CommandResolution;
-
-/// The name of the detached namespace holding process state.
-const PROCESS_NAMESPACE: &str = "processes";
 
 /// The metadata extension keys of a process object (spec §17).
 mod process_metadata {
@@ -64,6 +62,55 @@ impl ProcessState {
     }
 }
 
+/// Lets a command launch further invocations (spec §27).
+///
+/// The runtime implements this trait and passes itself to commands that may
+/// re-enter execution (for example `sudo`, or the Shell when a script's
+/// shebang names an interpreter). The command is responsible for any policy
+/// checks (for example password authentication or sudo membership) before
+/// delegating to the launcher.
+///
+/// The launcher re-resolves `argv[0]` and runs the resulting executable with
+/// the given session identity and standard streams. The terminal is not
+/// routed through the launcher: terminal ownership is the runtime's concern
+/// (spec §16), and the Shell routes streams and terminals (spec §27).
+pub trait Launcher {
+    /// Launches an invocation and returns its exit status.
+    ///
+    /// `argv[0]` is re-resolved through the given credentials, environment,
+    /// and working directory.
+    #[allow(clippy::too_many_arguments)]
+    fn launch<'a>(
+        &mut self,
+        argv: &'a [String],
+        credentials: &'a Credentials,
+        cwd: &'a VirtualPath,
+        environment: &'a Environment,
+        stdin: &'a mut dyn Input,
+        stdout: &'a mut dyn Output,
+        stderr: &'a mut dyn Output,
+    ) -> Result<ExitStatus, OsError>;
+
+    /// Returns `true` when the launcher is available to this command.
+    fn available(&self) -> bool;
+
+    /// The OS-visible process namespace (spec §17, §38).
+    ///
+    /// Commands such as `ps` read it, and `kill` modifies it. The namespace
+    /// handle is the runtime's: it is created at runtime construction and is
+    /// stable for the runtime's lifetime.
+    fn processes(&self) -> DetachedNamespace;
+
+    /// Registers an executable object with its behavior.
+    ///
+    /// Package managers and `cp` use this to ensure newly created files are
+    /// executable (spec §21, §22, §42).
+    fn register(&mut self, object: ObjectId, command: std::sync::Arc<dyn crate::runtime::Command>);
+
+    /// Returns the behavior bound to an object, if any.
+    fn binding(&self, object: ObjectId) -> Option<std::sync::Arc<dyn crate::runtime::Command>>;
+}
+
 /// A recorded job: the runtime's table of launched invocations.
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -83,39 +130,40 @@ pub struct Job {
 
 /// Coordinates command execution for a session (spec §16).
 ///
-/// The runtime owns the process namespace (spec §17), the behavior bindings
-/// of executable objects (spec §21), the pid counter, and the job table.
-/// Execution is sequential and deterministic: each invocation runs to
-/// completion synchronously; background jobs likewise complete in virtual
-/// time and remain queryable via the job table. The runtime also records
-/// every invocation as a process object, so commands such as `ps` can
-/// observe it (spec §39).
+/// The runtime owns the behavior bindings of executable objects (spec §21),
+/// and the job table. The process namespace (spec §17) is owned by the OS
+/// and shared by every runtime, so `ps` and `kill` observe one consistent
+/// process table; pids are allocated per-OS for the same reason. Execution
+/// is sequential and deterministic: each invocation runs to completion
+/// synchronously; background jobs likewise complete in virtual time and
+/// remain queryable via the job table. The runtime also records every
+/// invocation as a process object, so commands such as `ps` can observe it
+/// (spec §39).
 pub struct CommandRuntime<'os> {
     os: &'os UnixOs,
     processes: DetachedNamespace,
-    bindings: BTreeMap<ObjectId, Arc<dyn Command>>,
-    next_pid: u32,
+    bindings: std::sync::Arc<std::sync::Mutex<BTreeMap<ObjectId, Arc<dyn Command>>>>,
     jobs: BTreeMap<u32, Job>,
 }
 
 impl<'os> CommandRuntime<'os> {
-    /// Creates a runtime over an OS, creating the process namespace as
-    /// root.
+    /// Creates a runtime over an OS.
+    ///
+    /// The process namespace is the OS's own, created once and shared by all
+    /// runtimes (spec §17).
     pub fn new(os: &'os UnixOs) -> Result<Self, OsError> {
-        let processes = os
-            .engine()
-            .create_detached_namespace(Some(Self::root_actor()), Name::new(PROCESS_NAMESPACE)?)?;
+        let processes = DetachedNamespace::new(os.namespace("processes")?);
+        let bindings = os.commands_handle();
         Ok(Self {
             os,
             processes,
-            bindings: BTreeMap::new(),
-            next_pid: 1,
+            bindings,
             jobs: BTreeMap::new(),
         })
     }
 
     /// The root actor, used for OS-internal bookkeeping (process state is
-    /// world-readable and created on behalf of no single session).
+    /// created on behalf of no single session).
     fn root_actor() -> engine::ActorId {
         crate::unix::user::UserId::ROOT.actor_id()
     }
@@ -127,7 +175,10 @@ impl<'os> CommandRuntime<'os> {
 
     /// Binds an executable object to its command behavior.
     pub fn register(&mut self, object: ObjectId, command: Arc<dyn Command>) {
-        self.bindings.insert(object, command);
+        self.bindings
+            .lock()
+            .expect("bindings lock poisoned")
+            .insert(object, command);
     }
 
     /// Registers many bindings at once.
@@ -135,8 +186,9 @@ impl<'os> CommandRuntime<'os> {
         &mut self,
         bindings: impl IntoIterator<Item = (ObjectId, Arc<dyn Command>)>,
     ) {
+        let mut map = self.bindings.lock().expect("bindings lock poisoned");
         for (object, command) in bindings {
-            self.register(object, command);
+            map.insert(object, command);
         }
     }
 
@@ -150,9 +202,31 @@ impl<'os> CommandRuntime<'os> {
         &self.jobs
     }
 
+    /// Records a completed background job for an invocation that does not go
+    /// through the launcher (for example a backgrounded shell builtin).
+    ///
+    /// Background invocations complete immediately in virtual time, so the
+    /// job is recorded as done with a success status — the same outcome
+    /// [`CommandRuntime::execute_background`] produces for executables.
+    pub fn record_background_job(&mut self, command_line: String, executable: String) -> u32 {
+        let pid = self.os.allocate_pid();
+        self.jobs.insert(
+            pid,
+            Job {
+                pid,
+                state: ProcessState::Completed,
+                exit_status: Some(ExitStatus::SUCCESS),
+                background: true,
+                command_line,
+                executable,
+            },
+        );
+        pid
+    }
+
     /// The next pid that will be assigned.
     pub fn next_pid(&self) -> u32 {
-        self.next_pid
+        self.os.next_pid_value()
     }
 
     /// Resolves a command name for a session.
@@ -163,7 +237,13 @@ impl<'os> CommandRuntime<'os> {
         cwd: &VirtualPath,
         environment: &Environment,
     ) -> Result<CommandResolution, OsError> {
-        let bindings = |object: ObjectId| self.bindings.get(&object).cloned();
+        let bindings = |object: ObjectId| {
+            self.bindings
+                .lock()
+                .expect("bindings lock poisoned")
+                .get(&object)
+                .cloned()
+        };
         super::resolution::CommandResolver::new(self.os.engine(), &bindings).resolve(
             name,
             credentials,
@@ -175,9 +255,11 @@ impl<'os> CommandRuntime<'os> {
     /// Executes a resolved executable as a foreground job.
     ///
     /// The invocation runs synchronously. Its process object and job record
-    /// are created and finalized, and the exit status is returned.
+    /// are created and finalized, and the exit status is returned. The
+    /// terminal reference is returned alongside the status so the caller
+    /// (the Shell) can hand it to the next command in a compound line.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute<'a>(
+    pub fn execute<'a, 't>(
         &mut self,
         resolution: &ResolvedExecutable,
         argv: &'a [String],
@@ -187,12 +269,42 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'a mut dyn terminal::Terminal>,
-    ) -> Result<ExitStatus, OsError> {
+        terminal: Option<&'t mut dyn terminal::Terminal>,
+    ) -> (
+        Result<ExitStatus, OsError>,
+        Option<&'t mut dyn terminal::Terminal>,
+    ) {
         let executable = match resolution {
             ResolvedExecutable::Bound(executable) => executable,
-            ResolvedExecutable::Script { .. } => {
-                return Err(OsError::CannotExecute(argv[0].clone()));
+            ResolvedExecutable::Script { object: _, shebang } => {
+                // Shebang resolution (spec §23): execute via interpreter.
+                let mut interpreter_argv = vec![shebang.interpreter.clone()];
+                if let Some(argument) = &shebang.argument {
+                    interpreter_argv.push(argument.clone());
+                }
+                // The script itself is argv[0]; preserve original args.
+                interpreter_argv.push(argv[0].clone());
+                interpreter_argv.extend_from_slice(&argv[1..]);
+                // Resolve and launch the interpreter.
+                let interp_name = shebang.interpreter.clone();
+                let interp_resolution = self.resolve(&interp_name, credentials, cwd, environment);
+                let CommandResolution::Found(interp_resolved) = (match interp_resolution {
+                    Ok(resolution) => resolution,
+                    Err(error) => return (Err(error), terminal),
+                }) else {
+                    return (Err(OsError::CannotExecute(interp_name)), terminal);
+                };
+                return self.execute(
+                    &interp_resolved,
+                    &interpreter_argv,
+                    credentials,
+                    cwd,
+                    environment,
+                    stdin,
+                    stdout,
+                    stderr,
+                    terminal,
+                );
             }
         };
         self.run(
@@ -213,9 +325,10 @@ impl<'os> CommandRuntime<'os> {
     ///
     /// Background invocations run to completion immediately in virtual
     /// time (execution is sequential); they are recorded with
-    /// `background = true` so `jobs`/`wait`/`fg` behave consistently.
+    /// `background = true` so `jobs`/`wait`/`fg` behave consistently. The
+    /// terminal reference is returned alongside the status.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_background<'a>(
+    pub fn execute_background<'a, 't>(
         &mut self,
         resolution: &ResolvedExecutable,
         argv: &'a [String],
@@ -225,12 +338,39 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'a mut dyn terminal::Terminal>,
-    ) -> Result<ExitStatus, OsError> {
+        terminal: Option<&'t mut dyn terminal::Terminal>,
+    ) -> (
+        Result<ExitStatus, OsError>,
+        Option<&'t mut dyn terminal::Terminal>,
+    ) {
         let executable = match resolution {
             ResolvedExecutable::Bound(executable) => executable,
-            ResolvedExecutable::Script { .. } => {
-                return Err(OsError::CannotExecute(argv[0].clone()));
+            ResolvedExecutable::Script { object: _, shebang } => {
+                let mut interpreter_argv = vec![shebang.interpreter.clone()];
+                if let Some(argument) = &shebang.argument {
+                    interpreter_argv.push(argument.clone());
+                }
+                interpreter_argv.push(argv[0].clone());
+                interpreter_argv.extend_from_slice(&argv[1..]);
+                let interp_name = shebang.interpreter.clone();
+                let interp_resolution = self.resolve(&interp_name, credentials, cwd, environment);
+                let CommandResolution::Found(interp_resolved) = (match interp_resolution {
+                    Ok(resolution) => resolution,
+                    Err(error) => return (Err(error), terminal),
+                }) else {
+                    return (Err(OsError::CannotExecute(interp_name)), terminal);
+                };
+                return self.execute_background(
+                    &interp_resolved,
+                    &interpreter_argv,
+                    credentials,
+                    cwd,
+                    environment,
+                    stdin,
+                    stdout,
+                    stderr,
+                    terminal,
+                );
             }
         };
         self.run(
@@ -249,7 +389,7 @@ impl<'os> CommandRuntime<'os> {
 
     /// The shared launch path.
     #[allow(clippy::too_many_arguments)]
-    fn run<'a>(
+    fn run<'a, 't>(
         &mut self,
         executable: &Executable,
         argv: &'a [String],
@@ -259,18 +399,30 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'a mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn terminal::Terminal>,
         background: bool,
-    ) -> Result<ExitStatus, OsError> {
-        self.os.engine().check(
-            Some(credentials.actor()),
-            Operation::Execute,
-            executable.object,
-        )?;
-        let pid = self.next_pid;
-        self.next_pid += 1;
+    ) -> (
+        Result<ExitStatus, OsError>,
+        Option<&'t mut dyn terminal::Terminal>,
+    ) {
+        if self
+            .os
+            .engine()
+            .check(
+                Some(credentials.actor()),
+                Operation::Execute,
+                executable.object,
+            )
+            .is_err()
+        {
+            return (Err(OsError::ExecuteDenied(executable.object)), terminal);
+        }
+        let pid = self.os.allocate_pid();
         let command_line = argv.join(" ");
-        let process = self.create_process_object(pid, credentials, executable, argv, cwd)?;
+        let process = match self.create_process_object(pid, credentials, executable, argv, cwd) {
+            Ok(process) => process,
+            Err(error) => return (Err(error), terminal),
+        };
         self.jobs.insert(
             pid,
             Job {
@@ -292,8 +444,10 @@ impl<'os> CommandRuntime<'os> {
             stdout,
             stderr,
             terminal,
+            launcher: Some(self),
         };
         let result = executable.behavior.execute(&mut context);
+        let terminal = context.terminal;
         let (state, exit_status) = match result {
             Ok(status) => (ProcessState::Completed, Some(status)),
             Err(error) => {
@@ -302,12 +456,14 @@ impl<'os> CommandRuntime<'os> {
                 (ProcessState::Completed, Some(ExitStatus::FAILURE))
             }
         };
-        self.finalize_process_object(process, state, exit_status)?;
+        if let Err(error) = self.finalize_process_object(process, state, exit_status) {
+            return (Err(error), terminal);
+        }
         if let Some(job) = self.jobs.get_mut(&pid) {
             job.state = state;
             job.exit_status = exit_status;
         }
-        Ok(exit_status.unwrap_or(ExitStatus::FAILURE))
+        (Ok(exit_status.unwrap_or(ExitStatus::FAILURE)), terminal)
     }
 
     /// Creates the OS-visible process object for a launch.
@@ -360,7 +516,14 @@ impl<'os> CommandRuntime<'os> {
             Some(Self::root_actor()),
             parent,
             name,
-            engine::CreateOptions::default(),
+            engine::CreateOptions {
+                owner: Some(credentials.actor()),
+                authorization: UnixAttrs {
+                    mode: crate::unix::mode::FileMode::DIR_755,
+                    gid: credentials.effective_gid(),
+                }
+                .to_authorization(),
+            },
         )?;
         self.os
             .engine()
@@ -397,6 +560,61 @@ impl<'os> CommandRuntime<'os> {
     }
 }
 
+impl<'os> Launcher for CommandRuntime<'os> {
+    #[allow(clippy::too_many_arguments)]
+    fn launch<'a>(
+        &mut self,
+        argv: &'a [String],
+        credentials: &'a Credentials,
+        cwd: &'a VirtualPath,
+        environment: &'a Environment,
+        stdin: &'a mut dyn Input,
+        stdout: &'a mut dyn Output,
+        stderr: &'a mut dyn Output,
+    ) -> Result<ExitStatus, OsError> {
+        let name = argv.first().map(String::as_str).unwrap_or("");
+        let resolution = self.resolve(name, credentials, cwd, environment)?;
+        let CommandResolution::Found(resolved) = resolution else {
+            return Err(OsError::CannotExecute(name.to_owned()));
+        };
+        self.execute(
+            &resolved,
+            argv,
+            credentials,
+            cwd,
+            environment,
+            stdin,
+            stdout,
+            stderr,
+            None,
+        )
+        .0
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn processes(&self) -> DetachedNamespace {
+        self.processes
+    }
+
+    fn register(&mut self, object: ObjectId, command: std::sync::Arc<dyn crate::runtime::Command>) {
+        self.bindings
+            .lock()
+            .expect("bindings lock poisoned")
+            .insert(object, command);
+    }
+
+    fn binding(&self, object: ObjectId) -> Option<std::sync::Arc<dyn crate::runtime::Command>> {
+        self.bindings
+            .lock()
+            .expect("bindings lock poisoned")
+            .get(&object)
+            .cloned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,7 +631,10 @@ mod tests {
             "echo"
         }
 
-        fn execute(&self, context: &mut CommandContext<'_, '_>) -> Result<ExitStatus, OsError> {
+        fn execute(
+            &self,
+            context: &mut CommandContext<'_, '_, '_, '_>,
+        ) -> Result<ExitStatus, OsError> {
             let mut text = String::new();
             for argument in &context.argv[1..] {
                 if !text.is_empty() {
@@ -435,8 +656,42 @@ mod tests {
             "fail"
         }
 
-        fn execute(&self, _context: &mut CommandContext<'_, '_>) -> Result<ExitStatus, OsError> {
+        fn execute(
+            &self,
+            _context: &mut CommandContext<'_, '_, '_, '_>,
+        ) -> Result<ExitStatus, OsError> {
             Ok(ExitStatus::new(3))
+        }
+    }
+
+    /// A test command that re-launches another invocation through the
+    /// context's launcher, as `sudo` or a script interpreter would (spec
+    /// §27).
+    struct Reentry;
+
+    impl Command for Reentry {
+        fn name(&self) -> &'static str {
+            "reentry"
+        }
+
+        fn execute(
+            &self,
+            context: &mut CommandContext<'_, '_, '_, '_>,
+        ) -> Result<ExitStatus, OsError> {
+            let argv = ["echo".to_owned(), "from-child".to_owned()];
+            let launcher = context
+                .launcher
+                .as_mut()
+                .expect("reentry runs with a launcher");
+            launcher.launch(
+                &argv,
+                context.credentials,
+                context.cwd,
+                context.environment,
+                context.stdin,
+                context.stdout,
+                context.stderr,
+            )
         }
     }
 
@@ -491,16 +746,34 @@ mod tests {
             .engine()
             .lookup(Some(root.actor()), &"/bin".parse().unwrap())
             .unwrap();
-        let object = session
+        // Reuse existing executable if the default install already created it (e.g., `echo`).
+        let existing = session
             .os()
-            .create_file(
-                &root,
-                bin,
-                Name::new(name).unwrap(),
-                None,
-                FileMode::new(0o755),
-            )
-            .unwrap();
+            .engine()
+            .children(Some(root.actor()), bin)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|child| {
+                session
+                    .os()
+                    .engine()
+                    .metadata(Some(root.actor()), *child)
+                    .is_ok_and(|metadata| metadata.name().as_str() == name)
+            });
+        let object = if let Some(object) = existing {
+            object
+        } else {
+            session
+                .os()
+                .create_file(
+                    &root,
+                    bin,
+                    Name::new(name).unwrap(),
+                    None,
+                    FileMode::DIR_755,
+                )
+                .unwrap()
+        };
         runtime.register(object, command);
         name.to_owned()
     }
@@ -536,6 +809,7 @@ mod tests {
                 &mut stderr,
                 None,
             )
+            .0
             .unwrap();
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(stdout.into_bytes(), b"hello\n");
@@ -587,6 +861,7 @@ mod tests {
                 &mut stderr,
                 None,
             )
+            .0
             .unwrap();
         assert_eq!(status, ExitStatus::new(3));
         let job = runtime.jobs().get(&1).expect("pid 1 recorded");
@@ -602,5 +877,44 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(process_count, 1);
+    }
+
+    #[test]
+    fn commands_can_reenter_via_launcher() {
+        let session = Session::new();
+        let mut runtime = CommandRuntime::new(session.os()).unwrap();
+        register_command(&session, &mut runtime, "echo", Arc::new(Echo));
+        register_command(&session, &mut runtime, "reentry", Arc::new(Reentry));
+        let resolution = runtime
+            .resolve(
+                "reentry",
+                &session.credentials,
+                &session.cwd,
+                &session.environment,
+            )
+            .unwrap();
+        let CommandResolution::Found(ResolvedExecutable::Bound(executable)) = resolution else {
+            panic!("reentry should resolve");
+        };
+        let mut stdin = BytesInput::new(b"");
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        let status = runtime
+            .execute(
+                &ResolvedExecutable::Bound(executable),
+                &["reentry".to_owned()],
+                &session.credentials,
+                &session.cwd,
+                &session.environment,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+                None,
+            )
+            .0
+            .unwrap();
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(stdout.into_bytes(), b"from-child\n");
+        assert_eq!(runtime.jobs().len(), 2);
     }
 }

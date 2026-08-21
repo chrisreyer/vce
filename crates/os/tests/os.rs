@@ -469,7 +469,7 @@ fn windows_boots_with_layout_users_and_policy() {
     assert!(
         environment
             .get(os::environment::PATH_KEY)
-            .is_some_and(|value| value.contains("C:/Windows"))
+            .is_some_and(|value| value.contains("/Windows/System32"))
     );
     assert_eq!(environment.get("COMPUTERNAME"), Some("demo-host"));
 
@@ -485,4 +485,451 @@ fn windows_boots_with_layout_users_and_policy() {
     engine
         .create_directory(Some(admin), root, engine::Name::new("x").unwrap())
         .expect("the administrator can act");
+}
+
+// ----------------------------------------------------------------------
+// Commands against real state (spec §10.1, §40, §41, §42, §52)
+// ----------------------------------------------------------------------
+
+use os::runtime::{CommandRuntime, ExitStatus};
+use os::{Command, CommandContext};
+
+fn demo_launch(
+    linux: &Linux,
+    command: impl Fn(&mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError>,
+    argv: Vec<String>,
+    stdin_bytes: &[u8],
+) -> (String, String) {
+    let demo = demo_credentials(linux);
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(stdin_bytes.to_vec());
+    let mut argv = argv;
+    argv.insert(0, "cmd".to_owned());
+    let mut context = CommandContext {
+        os: linux.unix(),
+        credentials: &demo,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &linux.unix().environment_for(&demo),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    let _ = command(&mut context).unwrap();
+    (
+        String::from_utf8(stdout.into_bytes()).unwrap(),
+        String::from_utf8(stderr.into_bytes()).unwrap(),
+    )
+}
+
+#[test]
+fn usermod_appends_group_memberships() {
+    let linux = linux();
+    let unix = linux.unix();
+    let root = root_credentials(&linux);
+    let root_group = unix.groups().by_name("root").unwrap();
+    let _ = root_group;
+
+    // Create a new group for the test.
+    let gid = crate_group_id(&linux);
+    unix.groups()
+        .add(os::unix::UnixGroup::new("testgroup", gid, []))
+        .unwrap();
+
+    // usermod -a -G testgroup demo (as root).
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = [
+        "usermod".to_owned(),
+        "-a".to_owned(),
+        "-G".to_owned(),
+        "testgroup".to_owned(),
+        "demo".to_owned(),
+    ];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::usermod::UserMod
+        .execute(&mut context)
+        .unwrap();
+
+    let group = unix.groups().by_name("testgroup").unwrap();
+    assert!(group.members().contains(&UserId::new(1000)));
+
+    // /etc/group reflects the new membership.
+    let group_file = read_as_root(&linux, "/etc/group");
+    assert!(group_file.contains("testgroup:x:".to_string().as_str()));
+    assert!(
+        group_file
+            .lines()
+            .any(|line| line.starts_with("testgroup:x:") && line.ends_with(":demo"))
+    );
+}
+
+fn crate_group_id(linux: &Linux) -> os::unix::group::GroupId {
+    let unix = linux.unix();
+    let max = unix
+        .groups()
+        .groups()
+        .into_iter()
+        .map(|group| group.gid().get())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    os::unix::group::GroupId::new(max)
+}
+
+#[test]
+fn apt_install_and_remove_are_stateful() {
+    let linux = linux();
+    let unix = linux.unix();
+    let root = root_credentials(&linux);
+    let mut runtime = CommandRuntime::new(unix).unwrap();
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = ["apt".to_owned(), "install".to_owned(), "curl".to_owned()];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: Some(&mut runtime),
+    };
+    os::linux::commands::apt::apt()
+        .execute(&mut context)
+        .unwrap();
+    let curl = unix
+        .engine()
+        .lookup(Some(root.actor()), &"/usr/bin/curl".parse().unwrap())
+        .expect("curl file exists after install");
+
+    // apt list reports it installed (state-driven).
+    let mut list_stdout = engine::BytesOutput::new();
+    let mut list_stderr = engine::BytesOutput::new();
+    let mut list_stdin = engine::BytesInput::new(b"");
+    let list_argv = ["apt".to_owned(), "list".to_owned()];
+    let mut list_context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &list_argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut list_stdin,
+        stdout: &mut list_stdout,
+        stderr: &mut list_stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::apt::apt()
+        .execute(&mut list_context)
+        .unwrap();
+    assert!(
+        String::from_utf8(list_stdout.into_bytes())
+            .unwrap()
+            .contains("[installed] curl")
+    );
+
+    // Non-root cannot install or remove.
+    let mut demo_stdout = engine::BytesOutput::new();
+    let mut demo_stderr = engine::BytesOutput::new();
+    let mut demo_stdin = engine::BytesInput::new(b"");
+    let demo = demo_credentials(&linux);
+    let demo_argv = ["apt".to_owned(), "remove".to_owned(), "curl".to_owned()];
+    let mut demo_context = CommandContext {
+        os: unix,
+        credentials: &demo,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &demo_argv,
+        environment: &unix.environment_for(&demo),
+        stdin: &mut demo_stdin,
+        stdout: &mut demo_stdout,
+        stderr: &mut demo_stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::apt::apt()
+        .execute(&mut demo_context)
+        .unwrap();
+    assert!(
+        unix.engine().exists(curl),
+        "non-root apt remove must not remove files"
+    );
+
+    // Root removal deletes the file and the package record.
+    let mut rm_stdout = engine::BytesOutput::new();
+    let mut rm_stderr = engine::BytesOutput::new();
+    let mut rm_stdin = engine::BytesInput::new(b"");
+    let rm_argv = ["apt".to_owned(), "remove".to_owned(), "curl".to_owned()];
+    let mut rm_context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &rm_argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut rm_stdin,
+        stdout: &mut rm_stdout,
+        stderr: &mut rm_stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::apt::apt()
+        .execute(&mut rm_context)
+        .unwrap();
+    assert!(
+        !unix.engine().exists(curl),
+        "apt remove deletes package files"
+    );
+}
+
+#[test]
+fn network_and_firewall_state_is_observable_and_modifiable() {
+    let linux = linux();
+    let unix = linux.unix();
+    let root = root_credentials(&linux);
+
+    // Network state exists at boot with loopback.
+    let network = unix.network().unwrap();
+    let lo = network
+        .interface(Some(root.actor()), "lo")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lo.address, "127.0.0.1");
+
+    // ifconfig lists it.
+    let (out, _) = demo_launch(
+        &linux,
+        |context| os::linux::commands::ifconfig::Ifconfig.execute(context),
+        vec![],
+        b"",
+    );
+    assert!(out.contains("lo"));
+    assert!(out.contains("127.0.0.1"));
+
+    // Root can configure a new interface.
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = [
+        "ifconfig".to_owned(),
+        "eth0".to_owned(),
+        "192.168.1.5".to_owned(),
+        "netmask".to_owned(),
+        "255.255.255.0".to_owned(),
+    ];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::ifconfig::Ifconfig
+        .execute(&mut context)
+        .unwrap();
+    let eth0 = network
+        .interface(Some(root.actor()), "eth0")
+        .unwrap()
+        .unwrap();
+    assert_eq!(eth0.address, "192.168.1.5");
+
+    // ip addr shows it.
+    let (out, _) = demo_launch(
+        &linux,
+        |context| os::linux::commands::ip::Ip.execute(context),
+        vec!["addr".to_owned()],
+        b"",
+    );
+    assert!(out.contains("eth0"));
+
+    // ufw status is state-driven and root can add rules.
+    let (out, _) = demo_launch(
+        &linux,
+        |context| os::linux::commands::ufw::Ufw.execute(context),
+        vec!["status".to_owned()],
+        b"",
+    );
+    assert!(out.contains("Status: inactive"));
+
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = ["ufw".to_owned(), "allow".to_owned(), "80/tcp".to_owned()];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::ufw::Ufw.execute(&mut context).unwrap();
+    let rules = unix.firewall().unwrap().rules(Some(root.actor())).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].port, 80);
+    assert_eq!(rules[0].action, "ALLOW");
+}
+
+#[test]
+fn sudo_requires_password_and_elevates() {
+    let linux = linux();
+    let unix = linux.unix();
+    let demo = demo_credentials(&linux);
+    let mut runtime = CommandRuntime::new(unix).unwrap();
+
+    // Wrong password fails.
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"wrong\n");
+    let argv = ["sudo".to_owned(), "ls".to_owned(), "/".to_owned()];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &demo,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&demo),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: Some(&mut runtime),
+    };
+    let status = os::unix::commands::sudo::Sudo
+        .execute(&mut context)
+        .unwrap();
+    assert_eq!(status, ExitStatus::FAILURE);
+    assert!(
+        String::from_utf8(stderr.into_bytes())
+            .unwrap()
+            .contains("incorrect password")
+    );
+
+    // Correct password + sudo group membership succeeds and runs as root.
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"demo\n");
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &demo,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&demo),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: Some(&mut runtime),
+    };
+    let status = os::unix::commands::sudo::Sudo
+        .execute(&mut context)
+        .unwrap();
+    assert_eq!(status, ExitStatus::SUCCESS);
+    assert!(
+        String::from_utf8(stdout.into_bytes())
+            .unwrap()
+            .contains("bin")
+    );
+}
+
+#[test]
+fn which_requires_the_execute_bit() {
+    let linux = linux();
+    let unix = linux.unix();
+    let demo = demo_credentials(&linux);
+    let home = unix.resolve(&demo, &"/home/demo".parse().unwrap()).unwrap();
+    unix.create_file(
+        &demo,
+        home,
+        engine::Name::new("tool").unwrap(),
+        None,
+        os::FileMode::new(0o644),
+    )
+    .unwrap();
+
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = ["which".to_owned(), "./tool".to_owned()];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &demo,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&demo),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    let status = os::unix::commands::which::Which
+        .execute(&mut context)
+        .unwrap();
+    assert_eq!(
+        status,
+        ExitStatus::FAILURE,
+        "non-executable file is not found"
+    );
+
+    // Resolver also skips non-executable PATH candidates.
+    let runtime = CommandRuntime::new(unix).unwrap();
+    let resolution = runtime
+        .resolve(
+            "tool",
+            &demo,
+            &"/home/demo".parse().unwrap(),
+            &unix.environment_for(&demo),
+        )
+        .unwrap();
+    assert!(matches!(
+        resolution,
+        os::runtime::CommandResolution::NotFound
+    ));
+}
+
+#[test]
+fn macos_application_bundle_is_filesystem_state() {
+    let macos = macos();
+    let unix = macos.unix();
+    let root = demo_credentials_macos(&macos)
+        .elevate(os::unix::user::UserId::ROOT, os::unix::group::GroupId::ROOT)
+        .unwrap();
+    let registry = os::applications::ApplicationRegistry::new();
+    let apps = registry.list(unix.engine(), Some(root.actor())).unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name, "Firefox.app");
+    assert_eq!(apps[0].version, "17.2");
+    unix.engine()
+        .lookup(
+            Some(root.actor()),
+            &"/Applications/Firefox.app".parse().unwrap(),
+        )
+        .expect("the bundle exists in the filesystem");
 }

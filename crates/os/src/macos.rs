@@ -20,8 +20,13 @@ use super::unix::user::{UnixUser, UserId};
 use super::unix::{UnixGroupDatabase, UnixUserDatabase};
 use super::{Environment, OperatingSystem, OsError};
 
+pub mod commands;
+
 /// The login shell of all default accounts.
 const SHELL: &str = "/bin/zsh";
+
+/// The group whose members may elevate via `sudo`.
+const PRIVILEGED_GROUP: &str = "admin";
 
 /// The uid of the standard user account.
 const STANDARD_USER_UID: u32 = 501;
@@ -114,7 +119,16 @@ impl MacOS {
         environment.set("TERM", "xterm-256color");
         environment.set("LANG", "C.UTF-8");
 
-        let unix = UnixOs::new("macOS", users, groups, environment, boot_time)?;
+        let unix = UnixOs::new(
+            "macOS",
+            users,
+            groups,
+            environment,
+            boot_time,
+            PRIVILEGED_GROUP,
+            "arm64",
+            "26.5",
+        )?;
 
         let passwd = render_passwd(unix.users());
         let group_file = render_group(unix.groups(), unix.users());
@@ -127,6 +141,23 @@ impl MacOS {
             identity.hostname(),
             standard_user.as_deref(),
         ))?;
+        unix.network()?
+            .init_loopback(Some(crate::unix::user::UserId::ROOT.actor_id()))?;
+        // Audit logging over the Engine event stream (spec §44): every
+        // mutation lands in the virtual log file, observable by commands.
+        crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
+        // A real bundle in `/Applications` with realistic metadata (spec §9,
+        // §37): observable installation state without modeling the GUI.
+        crate::applications::ApplicationRegistry::new().install(
+            unix.engine(),
+            Some(crate::unix::user::UserId::ROOT.actor_id()),
+            "Firefox",
+            "17.2",
+        )?;
+        unix.install_default_commands()?;
+        let macos_bindings =
+            crate::macos::commands::install(&unix, crate::unix::user::UserId::ROOT)?;
+        unix.extend_commands(macos_bindings);
         Ok(Self { unix })
     }
 
@@ -155,66 +186,108 @@ fn macos_layout(
     standard_user: Option<&str>,
 ) -> Vec<Entry> {
     let mut entries = vec![
-        Entry::directory("/", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/Applications", FileMode::new(0o755), "root", "admin"),
-        Entry::directory("/System", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/System/Library", FileMode::new(0o755), "root", "wheel"),
+        Entry::directory("/", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/Applications", FileMode::DIR_755, "root", "admin"),
+        Entry::directory("/System", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/System/Library", FileMode::DIR_755, "root", "wheel"),
         Entry::directory(
             "/System/Library/CoreServices",
-            FileMode::new(0o755),
+            FileMode::DIR_755,
             "root",
             "wheel",
         ),
         Entry::file(
             "/System/Library/CoreServices/SystemVersion.plist",
-            FileMode::new(0o644),
+            FileMode::FILE_644,
             "root",
             "wheel",
             SYSTEM_VERSION_PLIST,
         ),
-        Entry::directory("/Library", FileMode::new(0o755), "root", "admin"),
-        Entry::directory("/Users", FileMode::new(0o755), "root", "admin"),
-        Entry::directory("/Users/Shared", FileMode::new(0o1777), "root", "wheel"),
-        Entry::directory("/Volumes", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/bin", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/sbin", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr/bin", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr/sbin", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr/lib", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr/local", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/usr/local/bin", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/etc", FileMode::new(0o755), "root", "wheel"),
-        Entry::generated_file("/etc/passwd", FileMode::new(0o644), "root", "wheel", passwd),
+        Entry::directory("/Library", FileMode::DIR_755, "root", "admin"),
+        Entry::directory("/Users", FileMode::DIR_755, "root", "admin"),
+        Entry::directory("/Users/Shared", FileMode::DIR_1777, "root", "wheel"),
+        Entry::directory("/Volumes", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/bin", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/sbin", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/bin", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/sbin", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/lib", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/local", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/local/bin", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/etc", FileMode::DIR_755, "root", "wheel"),
+        Entry::generated_file("/etc/passwd", FileMode::FILE_644, "root", "wheel", passwd),
         Entry::generated_file(
             "/etc/group",
-            FileMode::new(0o644),
+            FileMode::FILE_644,
             "root",
             "wheel",
             group_file,
         ),
-        Entry::generated_file("/etc/shadow", FileMode::new(0o600), "root", "wheel", shadow),
+        Entry::generated_file("/etc/shadow", FileMode::FILE_600, "root", "wheel", shadow),
         Entry::generated_file(
             "/etc/hostname",
-            FileMode::new(0o644),
+            FileMode::FILE_644,
             "root",
             "wheel",
             hostname.to_owned(),
         ),
-        Entry::directory("/tmp", FileMode::new(0o1777), "root", "wheel"),
-        Entry::directory("/var", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/var/log", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/var/tmp", FileMode::new(0o1777), "root", "wheel"),
-        Entry::directory("/private", FileMode::new(0o755), "root", "wheel"),
-        Entry::directory("/private/etc", FileMode::new(0o755), "root", "wheel"),
+        Entry::file(
+            "/etc/hosts",
+            FileMode::FILE_644,
+            "root",
+            "wheel",
+            "127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1\tlocalhost\n",
+        ),
+        Entry::file(
+            "/etc/resolv.conf",
+            FileMode::FILE_644,
+            "root",
+            "wheel",
+            "nameserver 127.0.0.1\n",
+        ),
+        Entry::directory("/tmp", FileMode::DIR_1777, "root", "wheel"),
+        Entry::file("/dev/null", FileMode::new(0o666), "root", "wheel", ""),
+        Entry::directory("/var", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/var/log", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/var/tmp", FileMode::DIR_1777, "root", "wheel"),
+        Entry::directory("/private", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/private/etc", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/usr/share", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory(
+            "/Library/Application Support",
+            FileMode::DIR_755,
+            "root",
+            "admin",
+        ),
+        Entry::directory("/System/Applications", FileMode::DIR_755, "root", "wheel"),
+        Entry::directory("/cores", FileMode::DIR_755, "root", "wheel"),
     ];
     if let Some(user) = standard_user {
         entries.push(Entry::directory(
             &format!("/Users/{user}"),
-            FileMode::new(0o755),
+            FileMode::DIR_755,
             user,
             "staff",
         ));
+        // The standard macOS user home: the well-known folder set, so `ls`
+        // in the home shows what a real macOS home shows.
+        for folder in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Movies",
+            "Music",
+            "Pictures",
+            "Public",
+        ] {
+            entries.push(Entry::directory(
+                &format!("/Users/{user}/{folder}"),
+                FileMode::DIR_755,
+                user,
+                "staff",
+            ));
+        }
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries

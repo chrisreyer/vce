@@ -64,7 +64,19 @@ impl<'a> CommandResolver<'a> {
         for directory in environment.path_entries() {
             let candidate = directory.join(&Name::new(name).map_err(OsError::from)?);
             if let Some(resolution) = self.resolve_path(&candidate, credentials) {
-                return Ok(CommandResolution::Found(resolution));
+                // PATH candidates must be executable, as on real shells:
+                // non-executable files are skipped and the search continues.
+                let executable = self
+                    .engine
+                    .check(
+                        Some(credentials.actor()),
+                        engine::Operation::Execute,
+                        resolution.object_id(),
+                    )
+                    .is_ok();
+                if executable {
+                    return Ok(CommandResolution::Found(resolution));
+                }
             }
         }
         Ok(CommandResolution::NotFound)
@@ -93,9 +105,9 @@ impl<'a> CommandResolver<'a> {
     }
 }
 
-/// Resolves a command name that contains a path separator into an absolute
-/// or cwd-relative path.
-fn resolve_path_name(name: &str, cwd: &VirtualPath) -> Result<VirtualPath, OsError> {
+/// Resolves a path that may contain `.` and `..` components against a
+/// working directory into an absolute path.
+pub fn resolve_path_name(name: &str, cwd: &VirtualPath) -> Result<VirtualPath, OsError> {
     if name.starts_with('/') {
         return name
             .parse::<VirtualPath>()

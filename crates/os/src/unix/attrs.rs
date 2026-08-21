@@ -37,6 +37,14 @@ impl UnixAttrs {
         data
     }
 
+    /// Builds [`engine::CreateOptions`] carrying these attributes and an owner.
+    pub fn to_create_options(&self, owner: Option<engine::ActorId>) -> engine::CreateOptions {
+        engine::CreateOptions {
+            owner,
+            authorization: self.to_authorization(),
+        }
+    }
+
     /// Decodes attributes from engine authorization data.
     ///
     /// Returns an error string describing the first malformed or missing
@@ -84,7 +92,7 @@ mod tests {
     #[test]
     fn authorization_round_trip() {
         let attrs = UnixAttrs {
-            mode: FileMode::new(0o644),
+            mode: FileMode::FILE_644,
             gid: GroupId::new(20),
         };
         let data = attrs.to_authorization();

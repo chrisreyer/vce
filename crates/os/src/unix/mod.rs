@@ -15,9 +15,11 @@
 
 pub mod attrs;
 pub mod bootstrap;
+pub mod commands;
 pub mod group;
 pub mod group_database;
 pub mod mode;
+pub mod package_manager;
 pub mod password;
 pub mod policy;
 pub mod unix_os;

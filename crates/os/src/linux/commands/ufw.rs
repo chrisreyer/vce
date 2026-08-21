@@ -1,0 +1,131 @@
+//! The `ufw` firewall command (Linux, spec §41).
+
+use crate::OsError;
+use crate::firewall::Rule;
+use crate::runtime::{Command, CommandContext, ExitStatus};
+
+/// The `ufw` firewall front-end over the OS's virtual firewall state.
+pub struct Ufw;
+
+impl Command for Ufw {
+    fn name(&self) -> &'static str {
+        "ufw"
+    }
+
+    fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
+        let actor = Some(context.credentials.actor());
+        let firewall = context.os.firewall()?;
+        let args: Vec<String> = context.argv.iter().skip(1).cloned().collect();
+        let subcommand = args.first().map(String::as_str).unwrap_or("");
+
+        match subcommand {
+            "" => {
+                let _ = context.stderr.write(
+                    b"ufw: missing subcommand (status, enable, disable, allow, deny, delete)\n",
+                );
+                Ok(ExitStatus::FAILURE)
+            }
+            "status" => {
+                let verbose = args.get(1).is_some_and(|arg| arg == "verbose");
+                let status = if firewall.is_enabled(actor)? {
+                    "active"
+                } else {
+                    "inactive"
+                };
+                let _ = context
+                    .stdout
+                    .write(format!("Status: {status}\n").as_bytes());
+                if verbose {
+                    let _ = context
+                        .stdout
+                        .write(b"To                         Action      From\n");
+                    let _ = context
+                        .stdout
+                        .write(b"--                         ------      ----\n");
+                    for rule in firewall.rules(actor)? {
+                        let _ = context.stdout.write(
+                            format!(
+                                "{}/{}                     {}          Anywhere\n",
+                                rule.port, rule.protocol, rule.action
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+                Ok(ExitStatus::SUCCESS)
+            }
+            "enable" | "disable" => {
+                if !context.credentials.is_root() {
+                    let _ = context.stderr.write(b"ufw: permission denied\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                firewall.set_enabled(actor, subcommand == "enable")?;
+                let _ = context
+                    .stdout
+                    .write(format!("Firewall is {subcommand} on system startup\n").as_bytes());
+                Ok(ExitStatus::SUCCESS)
+            }
+            "allow" | "deny" => {
+                if !context.credentials.is_root() {
+                    let _ = context.stderr.write(b"ufw: permission denied\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let Some(spec) = args.get(1) else {
+                    let _ = context
+                        .stderr
+                        .write(format!("ufw: missing port after '{subcommand}'\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                };
+                let action = if subcommand == "allow" {
+                    "ALLOW"
+                } else {
+                    "DENY"
+                };
+                let rule = parse_rule_spec(spec, action)?;
+                firewall.add_rule(actor, &rule)?;
+                let _ = context.stdout.write(b"Rule added\nRule added (v6)\n");
+                Ok(ExitStatus::SUCCESS)
+            }
+            "delete" => {
+                if !context.credentials.is_root() {
+                    let _ = context.stderr.write(b"ufw: permission denied\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let Some(spec) = args.get(1) else {
+                    let _ = context.stderr.write(b"ufw: missing rule to delete\n");
+                    return Ok(ExitStatus::FAILURE);
+                };
+                let rule = parse_rule_spec(spec, "ALLOW")?;
+                if firewall.remove_rule(actor, rule.port, &rule.protocol)? {
+                    let _ = context.stdout.write(b"Rule deleted\n");
+                    Ok(ExitStatus::SUCCESS)
+                } else {
+                    let _ = context.stderr.write(b"ufw: rule not found\n");
+                    Ok(ExitStatus::FAILURE)
+                }
+            }
+            _ => {
+                let _ = context.stderr.write(
+                    b"ufw: unsupported subcommand (status, enable, disable, allow, deny, delete)\n",
+                );
+                Ok(ExitStatus::FAILURE)
+            }
+        }
+    }
+}
+
+/// Parses a rule specification such as `80/tcp` or `53/udp`.
+fn parse_rule_spec(spec: &str, action: &str) -> Result<Rule, OsError> {
+    let (port_str, protocol) = match spec.split_once('/') {
+        Some((port, protocol)) => (port, protocol.to_owned()),
+        None => (spec, "any".to_owned()),
+    };
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| OsError::InvalidPathArgument(spec.to_owned()))?;
+    Ok(Rule {
+        port,
+        protocol,
+        action: action.to_owned(),
+    })
+}

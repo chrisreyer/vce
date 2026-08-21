@@ -10,8 +10,8 @@ use engine::VirtualPath;
 /// The environment variable holding the executable search path.
 pub const PATH_KEY: &str = "PATH";
 
-/// The delimiter between PATH entries.
-const PATH_DELIMITER: char = ':';
+/// The delimiters between PATH entries (`:` for Unix, `;` for Windows).
+const PATH_DELIMITERS: &[char] = &[':', ';'];
 
 /// A set of environment variables.
 ///
@@ -53,11 +53,46 @@ impl Environment {
     /// Empty entries (for example a trailing `:` in the variable) are
     /// skipped. Entries are not validated against the filesystem here; that
     /// is the Shell's command-resolution concern.
+    ///
+    /// Both `:` (Unix) and `;` (Windows) are accepted as delimiters. A
+    /// Windows drive prefix like `C:/` is not split.
     pub fn path_entries(&self) -> Vec<VirtualPath> {
         self.vars
             .get(PATH_KEY)
             .into_iter()
-            .flat_map(|value| value.split(PATH_DELIMITER))
+            .flat_map(|value| {
+                let mut entries = Vec::new();
+                let mut current = String::new();
+                let mut chars = value.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if PATH_DELIMITERS.contains(&ch) {
+                        // Don't split `C:/` drive prefix.
+                        if ch == ':'
+                            && current.len() == 1
+                            && current
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic())
+                            && chars
+                                .peek()
+                                .is_some_and(|next| *next == '/' || *next == '\\')
+                        {
+                            current.push(ch);
+                            continue;
+                        }
+                        if !current.is_empty() {
+                            entries.push(current.clone());
+                            current.clear();
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                }
+                if !current.is_empty() {
+                    entries.push(current);
+                }
+                entries
+            })
             .filter(|entry| !entry.is_empty())
             .filter_map(|entry| entry.parse().ok())
             .collect()
@@ -69,7 +104,7 @@ impl Environment {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<String>>()
-            .join(&PATH_DELIMITER.to_string());
+            .join(&PATH_DELIMITERS[0].to_string());
         self.set(PATH_KEY, value);
     }
 

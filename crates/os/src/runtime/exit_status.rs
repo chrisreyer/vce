@@ -39,6 +39,15 @@ impl ExitStatus {
     pub const fn is_success(self) -> bool {
         self.0 == 0
     }
+
+    /// The logical negation of a status (`! pipeline` semantics).
+    pub const fn negated(self) -> Self {
+        if self.is_success() {
+            Self::FAILURE
+        } else {
+            Self::SUCCESS
+        }
+    }
 }
 
 impl fmt::Display for ExitStatus {
