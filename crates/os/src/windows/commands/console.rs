@@ -183,8 +183,7 @@ impl WindowsCommand for Sc {
             }
             if !found {
                 let _ = context.stderr.write(
-                    b"[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n"
-                        .as_bytes(),
+                    b"[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
                 );
                 return Ok(ExitStatus::FAILURE);
             }
