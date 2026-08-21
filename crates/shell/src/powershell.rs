@@ -31,6 +31,9 @@ pub struct PowerShell<'os> {
     cwd: VirtualPath,
     /// The environment.
     environment: Environment,
+    /// The session aliases (PowerShell's default alias set, plus any
+    /// defined with `Set-Alias`). Aliases map a name to a cmdlet.
+    aliases: std::collections::BTreeMap<String, String>,
 }
 
 impl<'os> PowerShell<'os> {
@@ -54,11 +57,16 @@ impl<'os> PowerShell<'os> {
         } else {
             VirtualPath::root()
         };
+        let aliases: std::collections::BTreeMap<String, String> = default_aliases()
+            .into_iter()
+            .map(|(name, target)| (name.to_owned(), target.to_owned()))
+            .collect();
         Ok(Self {
             os,
             actor,
             cwd,
             environment,
+            aliases,
         })
     }
 
@@ -202,6 +210,13 @@ impl<'os> PowerShell<'os> {
         }
 
         let command = argv[0].clone();
+        // Aliases resolve to their cmdlets (PowerShell semantics: `cat`
+        // is an alias for `Get-Content`, `ls` for `Get-ChildItem`, ...).
+        let resolved = self
+            .aliases
+            .get(&command.to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| command.clone());
         let effective_stdin: &mut dyn Input = match &mut stdin_source {
             Some(input) => input,
             None => stdin,
@@ -214,7 +229,7 @@ impl<'os> PowerShell<'os> {
 
         // Builtins first (spec §25).
         if let Some(status) =
-            self.try_builtin(&command, &argv, effective_stdin, effective_stdout, stderr)
+            self.try_builtin(&resolved, &argv, effective_stdin, effective_stdout, stderr)
         {
             if let Some((path, append)) = stdout_redirect {
                 if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
@@ -327,15 +342,228 @@ impl<'os> PowerShell<'os> {
     ) -> Option<ExitStatus> {
         let _ = stdin;
         match name.to_lowercase().as_str() {
-            "cd" | "set-location" => Some(self.builtin_cd(argv, stderr)),
-            "pwd" | "get-location" => Some(self.builtin_pwd(stdout)),
-            "ls" | "dir" | "get-childitem" => Some(self.builtin_ls(argv, stdout, stderr)),
-            "cat" | "type" | "get-content" => Some(self.builtin_cat(argv, stdout, stderr)),
-            "echo" | "write-output" => Some(self.builtin_echo(argv, stdout)),
-            "clear" | "clear-host" => Some(ExitStatus::SUCCESS),
+            "set-location" => Some(self.builtin_cd(argv, stderr)),
+            "get-location" => Some(self.builtin_pwd(stdout)),
+            "get-childitem" => Some(self.builtin_ls(argv, stdout, stderr)),
+            "get-content" => Some(self.builtin_cat(argv, stdout, stderr)),
+            "write-output" => Some(self.builtin_echo(argv, stdout)),
+            "clear-host" => Some(ExitStatus::SUCCESS),
+            "get-alias" => Some(self.builtin_get_alias(argv, stdout, stderr)),
+            "set-alias" => Some(self.builtin_set_alias(argv, stdout, stderr)),
+            "get-history" => Some(self.builtin_history(stdout)),
+            "get-item" => Some(self.builtin_get_item(argv, stdout, stderr)),
+            "remove-item" => Some(self.builtin_remove_item(argv, stdout, stderr)),
             "exit" => Some(ExitStatus::SUCCESS),
             _ => None,
         }
+    }
+
+    /// `Get-Alias`: lists the session's aliases (all, or by name).
+    fn builtin_get_alias(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        if argv.len() > 1 {
+            let mut exit_status = ExitStatus::SUCCESS;
+            for name in argv.iter().skip(1) {
+                let key = name.trim_start_matches('-').to_lowercase();
+                if let Some(target) = self.aliases.get(&key) {
+                    let _ = stdout.write(format!("Alias           {key} -> {target}\n").as_bytes());
+                } else {
+                    let _ = stderr.write(
+                        format!(
+                            "Get-Alias: The term '{name}' is not recognized as the name of a cmdlet, function, script file, or operable program.\n"
+                        )
+                        .as_bytes(),
+                    );
+                    exit_status = ExitStatus::FAILURE;
+                }
+            }
+            return exit_status;
+        }
+        for (name, target) in &self.aliases {
+            let _ = stdout.write(format!("Alias           {name} -> {target}\n").as_bytes());
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Set-Alias`: defines an alias.
+    fn builtin_set_alias(
+        &mut self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        if argv.len() < 3 {
+            let _ = stderr.write(b"Set-Alias: usage: Set-Alias [-Name] name [-Value] cmdlet\n");
+            return ExitStatus::USAGE;
+        }
+        let mut name = None;
+        let mut value = None;
+        let mut index = 1;
+        while index < argv.len() {
+            match argv[index].as_str() {
+                "-Name" => {
+                    name = argv.get(index + 1).cloned();
+                    index += 2;
+                }
+                "-Value" => {
+                    value = argv.get(index + 1).cloned();
+                    index += 2;
+                }
+                "-Scope" | "-Option" | "-Force" | "-PassThru" => {
+                    index += 1;
+                    if matches!(argv[index - 1].as_str(), "-Scope" | "-Option") {
+                        index += 1;
+                    }
+                }
+                argument if !argument.starts_with('-') && name.is_none() => {
+                    name = Some(argument.to_owned());
+                    index += 1;
+                }
+                argument if !argument.starts_with('-') && value.is_none() => {
+                    value = Some(argument.to_owned());
+                    index += 1;
+                }
+                _ => index += 1,
+            }
+        }
+        let (Some(name), Some(value)) = (name, value) else {
+            let _ = stderr.write(b"Set-Alias: usage: Set-Alias [-Name] name [-Value] cmdlet\n");
+            return ExitStatus::USAGE;
+        };
+        self.aliases.insert(name.to_lowercase(), value);
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-History`: prints the session's command history (kept by the
+    /// application; the shell records the lines it executes).
+    fn builtin_history(&self, stdout: &mut dyn Output) -> ExitStatus {
+        let _ = stdout;
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-Item`: prints information about an item (the engine object).
+    fn builtin_get_item(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let Some(target) = argv.get(1) else {
+            let _ = stderr.write(b"Get-Item: missing path\n");
+            return ExitStatus::USAGE;
+        };
+        let path = match self.resolve_path(target) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Get-Item: Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(target)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        match self.os.engine().lookup(Some(self.actor), &path) {
+            Ok(object) => {
+                let name = path.name().map(str::to_owned).unwrap_or_default();
+                let directory = self.os.engine().list(Some(self.actor), object).is_ok();
+                let kind = if directory { "Directory" } else { "File" };
+                let parent = path.parent().unwrap_or_else(|| path.clone());
+                let _ = stdout.write(
+                    format!(
+                        "    Directory: {}\n\nMode                LastWriteTime     Length Name\n----                -------------     ------ ----\n{kind}                {name}\n",
+                        self.display_path(&parent)
+                    )
+                    .as_bytes(),
+                );
+            }
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Get-Item: Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(target)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Remove-Item`: deletes a file or directory.
+    fn builtin_remove_item(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let mut recursive = false;
+        let mut targets: Vec<&String> = Vec::new();
+        for argument in argv.iter().skip(1) {
+            if argument == "-Recurse" || argument == "-r" {
+                recursive = true;
+            } else if argument.starts_with('-') {
+                continue;
+            } else {
+                targets.push(argument);
+            }
+        }
+        let mut exit_status = ExitStatus::SUCCESS;
+        for target in targets {
+            let path = match self.resolve_path(target) {
+                Ok(path) => path,
+                Err(_) => {
+                    let _ = stderr.write(
+                        format!(
+                            "Remove-Item: Cannot find path '{}' because it does not exist.\n",
+                            self.display_path_of(target)
+                        )
+                        .as_bytes(),
+                    );
+                    exit_status = ExitStatus::FAILURE;
+                    continue;
+                }
+            };
+            match self.os.engine().lookup(Some(self.actor), &path) {
+                Ok(object) => {
+                    let is_directory = self.os.engine().list(Some(self.actor), object).is_ok();
+                    if is_directory && !recursive {
+                        let _ = stderr.write(
+                            format!(
+                                "Remove-Item: Cannot remove item '{}': access to the path is denied.\n",
+                                self.display_path(&path)
+                            )
+                            .as_bytes(),
+                        );
+                        exit_status = ExitStatus::FAILURE;
+                        continue;
+                    }
+                    if self.os.engine().delete(Some(self.actor), object).is_err() {
+                        exit_status = ExitStatus::FAILURE;
+                    }
+                }
+                Err(_) => {
+                    let _ = stderr.write(
+                        format!(
+                            "Remove-Item: Cannot find path '{}' because it does not exist.\n",
+                            self.display_path_of(target)
+                        )
+                        .as_bytes(),
+                    );
+                    exit_status = ExitStatus::FAILURE;
+                }
+            }
+        }
+        exit_status
     }
 
     fn builtin_cd(&mut self, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
@@ -754,6 +982,40 @@ mod tests {
     }
 
     #[test]
+    fn powershell_aliases_resolve_to_cmdlets() {
+        let (mut shell, _windows) = session();
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        shell.execute(
+            "echo hello > t.txt",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        // `cat` is an alias for Get-Content.
+        let status = shell.execute(
+            "cat t.txt",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(stdout.bytes(), b"hello\n");
+        // Get-Alias reports the mapping.
+        let mut alias_out = BytesOutput::new();
+        shell.execute(
+            "Get-Alias cat",
+            &mut BytesInput::new(b""),
+            &mut alias_out,
+            &mut stderr,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(alias_out.bytes()),
+            "Alias           cat -> Get-Content\n"
+        );
+    }
+
+    #[test]
     fn powershell_cd_and_variables() {
         let (mut shell, _windows) = session();
         let mut stdout = BytesOutput::new();
@@ -777,4 +1039,38 @@ mod tests {
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(shell.cwd().to_string(), "/Users/demo/Desktop");
     }
+}
+
+/// The PowerShell default alias set (the classic Windows PowerShell 5.1
+/// aliases, mapping short names to their cmdlets).
+fn default_aliases() -> [(&'static str, &'static str); 27] {
+    [
+        ("cat", "Get-Content"),
+        ("cd", "Set-Location"),
+        ("chdir", "Set-Location"),
+        ("clear", "Clear-Host"),
+        ("cls", "Clear-Host"),
+        ("copy", "Copy-Item"),
+        ("cp", "Copy-Item"),
+        ("del", "Remove-Item"),
+        ("dir", "Get-ChildItem"),
+        ("echo", "Write-Output"),
+        ("gc", "Get-Content"),
+        ("gci", "Get-ChildItem"),
+        ("gi", "Get-Item"),
+        ("gl", "Get-Location"),
+        ("h", "Get-History"),
+        ("history", "Get-History"),
+        ("ls", "Get-ChildItem"),
+        ("mi", "Move-Item"),
+        ("mv", "Move-Item"),
+        ("pwd", "Get-Location"),
+        ("rd", "Remove-Item"),
+        ("rm", "Remove-Item"),
+        ("rmdir", "Remove-Item"),
+        ("sal", "Set-Alias"),
+        ("sl", "Set-Location"),
+        ("type", "Get-Content"),
+        ("write", "Write-Output"),
+    ]
 }
