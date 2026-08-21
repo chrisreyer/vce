@@ -1,0 +1,77 @@
+//! The [`Shell`] trait: the interface every shell implementation exposes.
+//!
+//! The Shell layer (spec §24) is a command language plus execution
+//! coordination. Concrete shells — a Bash-flavored shell, a Zsh flavor, and
+//! PowerShell for Windows — differ in their language flavor, prompt style,
+//! and builtins, but the application drives them through this trait, so a VM
+//! boots into whichever shell its OS declares (or the user selects with
+//! `--shell`).
+//!
+//! The trait is deliberately OS-agnostic: shells may sit on a Unix OS
+//! ([`Bash`](crate::bash::Bash), [`Zsh`](crate::zsh::Zsh)) or on Windows
+//! ([`PowerShell`](crate::powershell::PowerShell)), so the application
+//! (spec §26: "Changing from Zsh → Bash changes shell behavior while
+//! preserving OS state") treats them uniformly.
+
+use engine::{Engine, Input, Output, Timestamp, VirtualPath};
+use os::ExitStatus;
+
+/// A shell implementation.
+///
+/// Implementations own the session's working directory, environment, and
+/// command runtime; the application owns input reading and screen state.
+pub trait Shell {
+    /// The shell's name (`"bash"`, `"zsh"`, `"powershell"`, ...).
+    fn name(&self) -> &'static str;
+
+    /// The engine this shell operates on.
+    fn engine(&self) -> &Engine;
+
+    /// The acting identity (used for filesystem lookups, for example tab
+    /// completion).
+    fn actor(&self) -> engine::ActorId;
+
+    /// The shell environment (variables, `PATH`, `HOME`, ...).
+    fn environment(&self) -> &os::Environment;
+
+    /// The boot time of the underlying OS (used for login banners).
+    fn boot_time(&self) -> Timestamp;
+
+    /// The virtual host name (from `/etc/hostname` or the OS equivalent).
+    fn hostname(&self) -> String;
+
+    /// The current working directory.
+    fn cwd(&self) -> &VirtualPath;
+
+    /// The prompt string, ending with a trailing space.
+    ///
+    /// `hostname` is the virtual host name (read from `/etc/hostname` or
+    /// the equivalent by the application).
+    fn prompt(&self, hostname: &str) -> String;
+
+    /// Reports the terminal size, exported as `COLUMNS`/`LINES` so commands
+    /// (for example `ls`) lay out against the live console width.
+    ///
+    /// The application calls this at session start and whenever the host
+    /// terminal is resized (spec §36).
+    fn set_terminal_size(&mut self, rows: u16, cols: u16);
+
+    /// Executes a line of shell input.
+    fn execute(
+        &mut self,
+        line: &str,
+        stdin: &mut dyn Input,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus;
+
+    /// Executes a line with an optional terminal (spec §16, §32).
+    fn execute_with_terminal(
+        &mut self,
+        line: &str,
+        stdin: &mut dyn Input,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+        terminal: Option<&mut dyn terminal::Terminal>,
+    ) -> ExitStatus;
+}

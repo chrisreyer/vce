@@ -6,6 +6,11 @@ rust-version = "1.85"
 description = "VCE Shell layer: command language, builtins, execution coordination"
 
 [dependencies]
+brush-parser = "=0.2.20"
 engine = { path = "../engine" }
 os = { path = "../os" }
+pwsh-parser = "0.2"
 terminal = { path = "../terminal" }
+
+[lints]
+workspace = true

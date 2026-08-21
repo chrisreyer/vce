@@ -38,14 +38,17 @@ crates/engine/     the generic Engine: object identity, metadata, filesystem,
 crates/os/         the OS layer: Unix/Linux/macOS/Windows foundations, users,
                    groups, credentials, authorization policy, environment,
                    boot filesystem layouts
+crates/shell/      the Shell layer: bash grammar (brush-parser) + execution
+crates/terminal/   the Terminal layer: screen model, ANSI, key events
+crates/vce/        the application: a playable virtual machine (`vce`)
 ```
 
 ## Naming
 
 The project as a whole is **VCE** (Virtual Computing Engine). The Engine layer
-crate is named `engine`; future layer crates (`os`, `shell`, `terminal`) will
-join it in this workspace. Applications built on top of VCE live outside the
-workspace.
+crate is named `engine`; the layer crates are `os`, `shell`, and `terminal`.
+`crates/vce` is the in-repo application (the playable VM); other applications
+built on top of VCE live outside the workspace.
 
 ## Conventions
 
