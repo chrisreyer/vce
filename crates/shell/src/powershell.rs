@@ -449,7 +449,8 @@ impl<'os> PowerShell<'os> {
         ExitStatus::SUCCESS
     }
 
-    /// `Get-LocalUser`: lists the local user accounts.
+    /// `Get-LocalUser`: lists the local user accounts, with columns sized
+    /// by the longest value like the real formatter.
     fn builtin_get_localuser(
         &self,
         argv: &[String],
@@ -457,6 +458,22 @@ impl<'os> PowerShell<'os> {
         stderr: &mut dyn Output,
     ) -> ExitStatus {
         let users = self.os.users().users();
+        let name_width = users
+            .iter()
+            .map(|user| user.name().len())
+            .max()
+            .unwrap_or(0)
+            .max(4)
+            + 1;
+        let enabled_width = "Enabled".len() + 1;
+        let header = format!(
+            "{:<name_width$}{:<enabled_width$}Description\n",
+            "Name", "Enabled"
+        );
+        let dashes = format!(
+            "{:<name_width$}{:<enabled_width$}-----------\n",
+            "----", "-------"
+        );
         if let Some(target) = argv.get(1) {
             let Some(user) = users
                 .iter()
@@ -468,27 +485,25 @@ impl<'os> PowerShell<'os> {
                 );
                 return ExitStatus::FAILURE;
             };
-            let _ = stdout.write(
-                format!(
-                    "Name        Enabled Description\n----        ------- -----------\n{}          {}     \n",
-                    user.name(),
-                    if user.enabled() { "True" } else { "False" }
-                )
-                .as_bytes(),
+            let row = format!(
+                "{:<name_width$}{:<enabled_width$}\n",
+                user.name(),
+                if user.enabled() { "True" } else { "False" }
             );
+            let _ = stdout.write(header.as_bytes());
+            let _ = stdout.write(dashes.as_bytes());
+            let _ = stdout.write(row.as_bytes());
             return ExitStatus::SUCCESS;
         }
-        let _ = stdout
-            .write(b"Name            Enabled Description\n----            ------- -----------\n");
+        let _ = stdout.write(header.as_bytes());
+        let _ = stdout.write(dashes.as_bytes());
         for user in users {
-            let _ = stdout.write(
-                format!(
-                    "{}            {}     \n",
-                    user.name(),
-                    if user.enabled() { "True" } else { "False" }
-                )
-                .as_bytes(),
+            let row = format!(
+                "{:<name_width$}{:<enabled_width$}\n",
+                user.name(),
+                if user.enabled() { "True" } else { "False" }
             );
+            let _ = stdout.write(row.as_bytes());
         }
         ExitStatus::SUCCESS
     }
@@ -500,6 +515,17 @@ impl<'os> PowerShell<'os> {
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
+        let name_width = self
+            .os
+            .groups()
+            .iter()
+            .map(|group| group.name.len())
+            .max()
+            .unwrap_or(0)
+            .max(4)
+            + 1;
+        let header = format!("{:<name_width$}Description\n", "Name");
+        let dashes = format!("{:<name_width$}-----------\n", "----");
         if let Some(target) = argv.get(1) {
             let Some(group) = self
                 .os
@@ -513,18 +539,15 @@ impl<'os> PowerShell<'os> {
                 );
                 return ExitStatus::FAILURE;
             };
-            let _ = stdout.write(
-                format!(
-                    "Name          Description\n----          -----------\n{}          \n",
-                    group.name
-                )
-                .as_bytes(),
-            );
+            let _ = stdout.write(header.as_bytes());
+            let _ = stdout.write(dashes.as_bytes());
+            let _ = stdout.write(format!("{:<name_width$}\n", group.name).as_bytes());
             return ExitStatus::SUCCESS;
         }
-        let _ = stdout.write(b"Name          Description\n----          -----------\n");
+        let _ = stdout.write(header.as_bytes());
+        let _ = stdout.write(dashes.as_bytes());
         for group in self.os.groups() {
-            let _ = stdout.write(format!("{}          \n", group.name).as_bytes());
+            let _ = stdout.write(format!("{:<name_width$}\n", group.name).as_bytes());
         }
         ExitStatus::SUCCESS
     }
