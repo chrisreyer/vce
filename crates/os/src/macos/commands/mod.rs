@@ -1,9 +1,10 @@
 //! macOS-specific commands.
 
 pub mod brew;
-pub mod open;
-pub use crate::unix::commands::stub::Stub;
 pub mod dscl;
+pub mod launchctl;
+pub mod networksetup;
+pub mod open;
 pub mod sysadminctl;
 
 pub use dscl::Dscl;
@@ -33,8 +34,8 @@ pub fn install(
         ("zsh", system_bin, Arc::new(crate::unix::commands::sh::Sh)),
         ("brew", bin, Arc::new(brew::brew())),
         ("open", bin, Arc::new(open::Open)),
-        ("launchctl", bin, Arc::new(Stub::new("launchctl"))),
-        ("networksetup", bin, Arc::new(Stub::new("networksetup"))),
+        ("launchctl", bin, Arc::new(launchctl::Launchctl)),
+        ("networksetup", bin, Arc::new(networksetup::Networksetup)),
         ("dscl", bin, Arc::new(Dscl)),
         ("sysadminctl", bin, Arc::new(Sysadminctl)),
     ];

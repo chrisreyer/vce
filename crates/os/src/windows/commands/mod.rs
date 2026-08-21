@@ -1,6 +1,8 @@
 //! Windows-specific commands (spec §18).
 
 pub mod console;
+pub mod network_console;
+pub mod process;
 
 use engine::ObjectId;
 
@@ -22,13 +24,13 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
     let system32 = engine.lookup(Some(admin_actor), &system32_path)?;
 
     let commands: Vec<(&str, std::sync::Arc<dyn WindowsCommand>)> = vec![
-        ("winget", std::sync::Arc::new(Stub::new("winget"))),
-        ("ipconfig", std::sync::Arc::new(Stub::new("ipconfig"))),
-        ("netstat", std::sync::Arc::new(Stub::new("netstat"))),
-        ("tasklist", std::sync::Arc::new(Stub::new("tasklist"))),
-        ("taskkill", std::sync::Arc::new(Stub::new("taskkill"))),
+        ("ipconfig", std::sync::Arc::new(network_console::Ipconfig)),
+        ("netstat", std::sync::Arc::new(network_console::Netstat)),
+        ("tasklist", std::sync::Arc::new(process::Tasklist)),
+        ("taskkill", std::sync::Arc::new(process::Taskkill)),
         ("net", std::sync::Arc::new(console::Net)),
         ("sc", std::sync::Arc::new(console::Sc)),
+        ("sc.exe", std::sync::Arc::new(console::Sc)),
         ("whoami", std::sync::Arc::new(console::Whoami)),
         ("hostname", std::sync::Arc::new(console::Hostname)),
         ("ver", std::sync::Arc::new(console::Ver)),
@@ -52,33 +54,8 @@ fn create_executable(
     crate::fs_util::create_executable(engine, actor, directory, name)
 }
 
-/// A stub command for Windows tools not yet modeled.
-///
-/// Stubs are honest: they report that the tool is unimplemented and exit
-/// with a failure status rather than pretending to produce real behavior.
-struct Stub {
-    name: &'static str,
-}
-
-impl Stub {
-    fn new(name: &'static str) -> Self {
-        Self { name }
-    }
-}
-
-impl WindowsCommand for Stub {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn execute(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
-        let _ = context.stderr.write(
-            format!(
-                "{}: not yet implemented in this virtual system\n",
-                self.name
-            )
-            .as_bytes(),
-        );
-        Ok(ExitStatus::FAILURE)
-    }
-}
+// Keeps the trait import used by the bindings above.
+#[allow(unused_imports)]
+use ExitStatus as _ExitStatus;
+#[allow(unused_imports)]
+use WindowsCommandContext as _WindowsCommandContext;

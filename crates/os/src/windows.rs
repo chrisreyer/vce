@@ -11,11 +11,13 @@
 //! Windows path presentation (backslashes, drive letters) is a later concern.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine::{
-    ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Engine, Timestamp,
-    VirtualClock,
+    ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, CreateOptions,
+    DetachedNamespace, Engine, MetadataPatch, MetadataValue, Name, ObjectId, Timestamp,
+    VirtualClock, VirtualPath,
 };
 
 use super::{Environment, HostIdentity, OperatingSystem, OsError};
@@ -224,6 +226,8 @@ pub struct Windows {
     groups: Vec<WindowsGroup>,
     /// The cached detached namespaces.
     namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
+    /// The next process id to allocate (spec §38).
+    next_pid: AtomicU32,
 }
 
 impl Windows {
@@ -288,27 +292,102 @@ impl Windows {
             boot_time,
             groups,
             namespaces: Mutex::new(BTreeMap::new()),
+            next_pid: AtomicU32::new(1024),
         };
         // The service state model: the standard Windows services, as
         // Engine objects in a detached namespace (spec §46: OS state
-        // commands such as `sc` observe).
+        // commands such as `sc` observe). Each object's content is its
+        // state; its metadata carries the display name, binary path, and
+        // account of the real service.
         if let Ok(services) = windows.namespace("services") {
             let admin = engine::ActorId::new(500);
-            for (name, state) in [
-                ("PlugPlay", "running"),
-                ("Power", "running"),
-                ("RpcSs", "running"),
-                ("DcomLaunch", "running"),
-                ("EventLog", "running"),
-                ("LanmanWorkstation", "running"),
-                ("LanmanServer", "running"),
-                ("Dhcp", "running"),
-                ("Dnscache", "running"),
-                ("Spooler", "stopped"),
-                ("W32Time", "stopped"),
-                ("TermService", "running"),
+            for (name, state, display, binary, account) in [
+                (
+                    "PlugPlay",
+                    "running",
+                    "Plug and Play",
+                    "C:\\Windows\\system32\\services.exe",
+                    "LocalSystem",
+                ),
+                (
+                    "Power",
+                    "running",
+                    "Power",
+                    "C:\\Windows\\system32\\services.exe",
+                    "LocalSystem",
+                ),
+                (
+                    "RpcSs",
+                    "running",
+                    "Remote Procedure Call (RPC)",
+                    "C:\\Windows\\system32\\svchost.exe -k rpcss",
+                    "LocalSystem",
+                ),
+                (
+                    "DcomLaunch",
+                    "running",
+                    "DCOM Server Process Launcher",
+                    "C:\\Windows\\system32\\svchost.exe -k DcomLaunch",
+                    "LocalSystem",
+                ),
+                (
+                    "EventLog",
+                    "running",
+                    "Windows Event Log",
+                    "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
+                    "LocalService",
+                ),
+                (
+                    "LanmanWorkstation",
+                    "running",
+                    "Workstation",
+                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                    "NetworkService",
+                ),
+                (
+                    "LanmanServer",
+                    "running",
+                    "Server",
+                    "C:\\Windows\\System32\\svchost.exe -k netsvcs",
+                    "LocalSystem",
+                ),
+                (
+                    "Dhcp",
+                    "running",
+                    "DHCP Client",
+                    "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
+                    "LocalService",
+                ),
+                (
+                    "Dnscache",
+                    "running",
+                    "DNS Client",
+                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                    "NetworkService",
+                ),
+                (
+                    "Spooler",
+                    "stopped",
+                    "Print Spooler",
+                    "C:\\Windows\\System32\\spoolsv.exe",
+                    "LocalSystem",
+                ),
+                (
+                    "W32Time",
+                    "stopped",
+                    "Windows Time",
+                    "C:\\Windows\\System32\\svchost.exe -k LocalService",
+                    "LocalService",
+                ),
+                (
+                    "TermService",
+                    "running",
+                    "Remote Desktop Services",
+                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                    "NetworkService",
+                ),
             ] {
-                let _ = windows.engine.create_file_with_options(
+                let object = windows.engine.create_file_with_options(
                     Some(admin),
                     services,
                     engine::Name::new(name).expect("valid service name"),
@@ -322,6 +401,50 @@ impl Windows {
                         .to_authorization(),
                     },
                 );
+                let Ok(object) = object else {
+                    continue;
+                };
+                let _ = windows.engine.update_metadata(
+                    Some(admin),
+                    object,
+                    &MetadataPatch {
+                        extensions: [
+                            (
+                                "display_name".to_owned(),
+                                Some(MetadataValue::String(display.to_owned())),
+                            ),
+                            (
+                                "binary_path".to_owned(),
+                                Some(MetadataValue::String(binary.to_owned())),
+                            ),
+                            (
+                                "account".to_owned(),
+                                Some(MetadataValue::String(account.to_owned())),
+                            ),
+                        ]
+                        .into(),
+                        ..MetadataPatch::default()
+                    },
+                );
+            }
+        }
+        // The network state: a virtual Ethernet adapter (the VM's NIC) and
+        // the standard service listeners (spec §40), so `ipconfig` and
+        // `netstat` report real state.
+        if let Ok(network) = windows.namespace("network") {
+            let state = crate::network::NetworkState::new(&windows.engine, network);
+            let actor = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            let _ = state.set_interface(actor, "Ethernet", "10.0.2.15", "255.255.255.0");
+            let _ = state.set_gateway(actor, "Ethernet", "10.0.2.2");
+            for (name, protocol, port) in [
+                ("RpcSs", "tcp", 135),
+                ("RpcSs", "udp", 135),
+                ("LanmanServer", "tcp", 445),
+                ("LanmanServer", "udp", 445),
+                ("TermService", "tcp", 3389),
+                ("W32Time", "udp", 123),
+            ] {
+                let _ = state.set_listener(actor, name, protocol, "0.0.0.0", port, "LISTENING");
             }
         }
         windows.bootstrap_filesystem(standard_user.as_deref())?;
@@ -362,6 +485,116 @@ impl Windows {
         let id = namespace.id();
         namespaces.insert(name.to_owned(), id);
         Ok(id)
+    }
+
+    /// The process namespace (spec §38): one object per invocation,
+    /// observable by `tasklist` and removable by `taskkill`, mirroring the
+    /// Unix process namespace.
+    pub fn processes(&self) -> Result<DetachedNamespace, OsError> {
+        Ok(DetachedNamespace::new(self.namespace("processes")?))
+    }
+
+    /// The virtual network state (spec §40).
+    pub fn network(&self) -> Result<crate::network::NetworkState<'_>, OsError> {
+        let namespace = self.namespace("network")?;
+        Ok(crate::network::NetworkState::new(&self.engine, namespace))
+    }
+
+    /// The next process id to assign (Windows pids are opaque numbers).
+    pub fn allocate_pid(&self) -> u32 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Records a launched invocation as an OS-visible process object.
+    ///
+    /// The object's name is the pid, so `taskkill /PID` finds it by name.
+    /// The invocation is created `running`; [`Self::finish_process`] records
+    /// its final state.
+    pub fn record_process(
+        &self,
+        actor: ActorId,
+        pid: u32,
+        executable: &str,
+        arguments: &[String],
+        cwd: &VirtualPath,
+    ) -> Result<ObjectId, OsError> {
+        let parent = self.namespace("processes")?;
+        let object = self.engine.create_directory_with_options(
+            Some(actor),
+            parent,
+            Name::new(&pid.to_string())?,
+            CreateOptions {
+                owner: Some(actor),
+                ..CreateOptions::default()
+            },
+        )?;
+        let user = self
+            .users
+            .get(actor.get() as u32)
+            .map(|user| user.name().to_owned())
+            .unwrap_or_default();
+        let patch = MetadataPatch {
+            extensions: [
+                (
+                    "pid".to_owned(),
+                    Some(MetadataValue::Unsigned(u64::from(pid))),
+                ),
+                ("user".to_owned(), Some(MetadataValue::String(user))),
+                (
+                    "executable".to_owned(),
+                    Some(MetadataValue::String(executable.to_owned())),
+                ),
+                (
+                    "arguments".to_owned(),
+                    Some(MetadataValue::String(arguments.join(" "))),
+                ),
+                (
+                    "state".to_owned(),
+                    Some(MetadataValue::String("running".to_owned())),
+                ),
+                (
+                    "cwd".to_owned(),
+                    Some(MetadataValue::String(cwd.to_string())),
+                ),
+                (
+                    "start".to_owned(),
+                    Some(MetadataValue::Unsigned(self.engine.time().as_nanos())),
+                ),
+            ]
+            .into(),
+            ..MetadataPatch::default()
+        };
+        self.engine
+            .update_metadata(Some(actor), object, &patch)
+            .map_err(OsError::Engine)?;
+        Ok(object)
+    }
+
+    /// Records the final state of a process object.
+    pub fn finish_process(
+        &self,
+        actor: ActorId,
+        object: ObjectId,
+        exit_status: crate::runtime::ExitStatus,
+    ) -> Result<(), OsError> {
+        let patch = MetadataPatch {
+            extensions: [
+                (
+                    "state".to_owned(),
+                    Some(MetadataValue::String("completed".to_owned())),
+                ),
+                (
+                    "exit_status".to_owned(),
+                    Some(MetadataValue::Unsigned(u64::from(exit_status.code()))),
+                ),
+            ]
+            .into(),
+            ..MetadataPatch::default()
+        };
+        self.engine
+            .update_metadata(Some(actor), object, &patch)
+            .map_err(OsError::Engine)?;
+        Ok(())
     }
 
     /// Resolves a command name for a session: names with a path separator

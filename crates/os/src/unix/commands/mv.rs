@@ -14,17 +14,36 @@ impl Command for Mv {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let operands: Vec<String> = context.argv.iter().skip(1).cloned().collect();
-
+        let mut operands: Vec<String> = Vec::new();
+        let mut interactive = false;
+        let mut force = false;
+        let mut no_clobber = false;
+        let mut verbose = false;
+        for argument in context.argv.iter().skip(1) {
+            match argument.as_str() {
+                "-i" => interactive = true,
+                "-f" => force = true,
+                "-n" => no_clobber = true,
+                "-v" => verbose = true,
+                "--" => {}
+                other if other.starts_with('-') => {
+                    let _ = context.stderr.write(
+                        format!(
+                            "mv: invalid option -- '{}'\n",
+                            other.trim_start_matches('-')
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = context
+                        .stderr
+                        .write(b"usage: mv [-f | -i | -n] [-v] source target\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                _ => operands.push(argument.clone()),
+            }
+        }
         if operands.len() < 2 {
             let _ = context.stderr.write(b"mv: missing destination\n");
-            return Ok(ExitStatus::FAILURE);
-        }
-
-        if operands.iter().any(|argument| argument.starts_with('-')) {
-            let _ = context
-                .stderr
-                .write(b"mv: options are not supported in this build\n");
             return Ok(ExitStatus::FAILURE);
         }
 
@@ -63,7 +82,7 @@ impl Command for Mv {
             };
             let mut exit_status = ExitStatus::SUCCESS;
             for source_str in sources {
-                if let Err(error) = move_one(context, source_str, directory, None) {
+                if let Err(error) = move_one(context, source_str, directory, None, verbose) {
                     let _ = context
                         .stderr
                         .write(format!("mv: cannot move '{source_str}': {error}\n").as_bytes());
@@ -97,7 +116,7 @@ impl Command for Mv {
                 .children(Some(context.credentials.actor()), destination_object)
                 .is_ok()
             {
-                return move_one(context, source_str, destination_object, None)
+                return move_one(context, source_str, destination_object, None, verbose)
                     .map(|()| ExitStatus::SUCCESS)
                     .or_else(|error| {
                         let _ = context.stderr.write(
@@ -125,6 +144,28 @@ impl Command for Mv {
                     .as_bytes(),
                 );
                 return Ok(ExitStatus::FAILURE);
+            }
+            if no_clobber && !force {
+                let _ = context
+                    .stderr
+                    .write(format!("mv: not replacing '{destination_str}'\n").as_bytes());
+                return Ok(ExitStatus::FAILURE);
+            }
+            if interactive && !force {
+                let _ = context
+                    .stdout
+                    .write(format!("mv: overwrite '{destination_str}'? ").as_bytes());
+                let mut answer = String::new();
+                let confirmed = match context.stdin.read_line(&mut answer) {
+                    Ok(true) => {
+                        let answer = answer.trim().to_ascii_lowercase();
+                        answer == "y" || answer == "yes"
+                    }
+                    _ => true,
+                };
+                if !confirmed {
+                    return Ok(ExitStatus::SUCCESS);
+                }
             }
             if let Err(error) = context
                 .os
@@ -173,6 +214,11 @@ impl Command for Mv {
                 );
                 return Ok(ExitStatus::FAILURE);
             }
+            if verbose {
+                let _ = context
+                    .stdout
+                    .write(format!("renamed '{source_str}' -> '{destination_str}'\n").as_bytes());
+            }
             return Ok(ExitStatus::SUCCESS);
         }
 
@@ -214,6 +260,11 @@ impl Command for Mv {
             );
             return Ok(ExitStatus::FAILURE);
         }
+        if verbose {
+            let _ = context
+                .stdout
+                .write(format!("renamed '{source_str}' -> '{destination_str}'\n").as_bytes());
+        }
 
         Ok(ExitStatus::SUCCESS)
     }
@@ -224,17 +275,41 @@ fn move_one(
     source_str: &str,
     destination_directory: engine::ObjectId,
     new_name: Option<Name>,
+    verbose: bool,
 ) -> Result<(), OsError> {
     let source_path = context.resolve_path(source_str)?;
     let source_object = context
         .os
         .engine()
         .lookup(Some(context.credentials.actor()), &source_path)?;
+    let destination_name = new_name
+        .as_ref()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| {
+            source_path
+                .name()
+                .map(|name| name.to_string())
+                .unwrap_or_default()
+        });
     context.os.engine().move_object(
         Some(context.credentials.actor()),
         source_object,
         destination_directory,
         new_name,
     )?;
+    if verbose {
+        let destination_directory_name = context
+            .os
+            .engine()
+            .metadata(Some(context.credentials.actor()), destination_directory)
+            .map(|metadata| metadata.name().as_str().to_owned())
+            .unwrap_or_default();
+        let _ = context.stdout.write(
+            format!(
+                "renamed '{source_str}' -> '{destination_directory_name}/{destination_name}'\n"
+            )
+            .as_bytes(),
+        );
+    }
     Ok(())
 }

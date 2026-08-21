@@ -24,7 +24,6 @@ pub mod rm;
 pub mod seq;
 pub mod sh;
 pub mod sort;
-pub mod stub;
 pub mod su;
 pub mod sudo;
 pub mod system;

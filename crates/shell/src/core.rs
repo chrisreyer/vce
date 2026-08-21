@@ -1370,8 +1370,25 @@ impl<'os> ShellCore<'os> {
             return self.execute(&script, stdin, stdout, stderr);
         }
         let Some(path) = argv.get(1) else {
-            let _ = stderr.write(b"sh: interactive mode is not supported in this virtual system\n");
-            return ExitStatus::FAILURE;
+            // `sh` with no arguments reads commands from standard input
+            // until end of stream, like the real shell. Returns the last
+            // command's status.
+            let mut line = String::new();
+            let mut status = ExitStatus::SUCCESS;
+            loop {
+                match stdin.read_line(&mut line) {
+                    Ok(true) => {
+                        status = self.execute(&line, stdin, stdout, stderr);
+                        line.clear();
+                    }
+                    Ok(false) => break,
+                    Err(_) => {
+                        let _ = stderr.write(b"sh: input error\n");
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+            return status;
         };
         self.execute_script(path, stdin, stdout, stderr)
     }

@@ -4,7 +4,7 @@
 //! the user and group databases, `sc` reads the service state namespace,
 //! and the identity commands report the virtual computer.
 
-use engine::{Input, Output, VirtualPath};
+use engine::{Input, Output};
 
 use crate::OperatingSystem;
 use crate::error::OsError;
@@ -134,7 +134,11 @@ impl Net {
     }
 }
 
-/// The `sc` command: service control over the service state namespace.
+/// The `sc` command: service control over the service state namespace
+/// (spec §46). `query`, `queryex`, `start`, and `stop` are genuine: they
+/// read or mutate the service state, and every failure is a real Windows
+/// error (`1060` unknown service, `1056` already running, `1062` not
+/// started).
 pub struct Sc;
 
 impl WindowsCommand for Sc {
@@ -144,67 +148,215 @@ impl WindowsCommand for Sc {
 
     fn execute(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
         let subcommand = context.argv.get(1).map(String::as_str).unwrap_or("");
-        if !subcommand.eq_ignore_ascii_case("query") {
-            let _ = context
-                .stderr
-                .write(b"sc: only the query subcommand is supported in this virtual system\n");
-            return Ok(ExitStatus::FAILURE);
-        }
-        let actor = Some(context.actor);
-        let services = context.os.namespace("services")?;
-        let engine = context.os.engine();
-        if let Some(name) = context.argv.get(2) {
-            let path = "/services"
-                .parse::<VirtualPath>()
-                .expect("valid path")
-                .join(&engine::Name::new(name).expect("valid service name"));
-            let _ = path;
-            // Find the service by listing the namespace.
-            let mut found = false;
-            for (entry, object) in engine.list(actor, services)? {
-                if entry.as_str().eq_ignore_ascii_case(name) {
-                    let state = engine
-                        .read(actor, object)
-                        .ok()
-                        .flatten()
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    let _ = context.stdout.write(
-                        format!(
-                            "SERVICE_NAME: {}\n        TYPE               : 20  WIN32_SHARE_PROCESS\n        STATE              : 4  {}\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0\n",
-                            entry.as_str(),
-                            state.to_uppercase()
-                        )
-                        .as_bytes(),
-                    );
-                    found = true;
-                    break;
-                }
+        match subcommand.to_lowercase().as_str() {
+            "" => self.usage(context),
+            "query" => self.query(context, false),
+            "queryex" => self.query(context, true),
+            "start" => self.start(context),
+            "stop" => self.stop(context),
+            "enum" => self.query(context, false),
+            _ => {
+                let _ = context
+                    .stderr
+                    .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+                Ok(ExitStatus::FAILURE)
             }
-            if !found {
-                let _ = context.stderr.write(
-                    b"[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
-            return Ok(ExitStatus::SUCCESS);
         }
-        for (entry, object) in engine.list(actor, services)? {
-            let state = engine
-                .read(actor, object)
-                .ok()
-                .flatten()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_else(|| "unknown".to_owned());
-            let _ = context.stdout.write(
-                format!(
-                    "SERVICE_NAME: {}\n        TYPE               : 20  WIN32_SHARE_PROCESS\n        STATE              : 4  {}\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0\n\n",
-                    entry.as_str(),
-                    state.to_uppercase()
-                )
-                .as_bytes(),
+    }
+}
+
+impl Sc {
+    /// Reads a service's state: the content of its state object.
+    fn service_state(
+        &self,
+        _context: &WindowsCommandContext<'_>,
+        engine: &engine::Engine,
+        actor: Option<engine::ActorId>,
+        object: engine::ObjectId,
+    ) -> String {
+        engine
+            .read(actor, object)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|| "unknown".to_owned())
+    }
+
+    /// The state line of a status block (`RUNNING`, `STOPPED`).
+    fn state_line(&self, context: &WindowsCommandContext<'_>, state: &str) -> String {
+        let upper = state.to_uppercase();
+        let mut line = format!("        STATE              : 4  {upper}\n");
+        if upper == "RUNNING" {
+            line.push_str(
+                "                                (NOT_STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)\n",
             );
         }
+        let _ = context;
+        line
+    }
+
+    /// A full status block for one service.
+    fn status_block(
+        &self,
+        context: &WindowsCommandContext<'_>,
+        engine: &engine::Engine,
+        actor: Option<engine::ActorId>,
+        object: engine::ObjectId,
+        extended: bool,
+        blank_line: bool,
+    ) -> Result<String, OsError> {
+        let name = engine.metadata(actor, object)?.name().as_str().to_owned();
+        let state = self.service_state(context, engine, actor, object);
+        let mut block = format!("SERVICE_NAME: {name}\n");
+        block.push_str("        TYPE               : 20  WIN32_SHARE_PROCESS\n");
+        block.push_str(&self.state_line(context, &state));
+        block.push_str("        WIN32_EXIT_CODE    : 0  (0x0)\n");
+        block.push_str("        SERVICE_EXIT_CODE  : 0  (0x0)\n");
+        block.push_str("        CHECKPOINT         : 0x0\n");
+        block.push_str("        WAIT_HINT          : 0x0\n");
+        if extended {
+            let metadata = engine.metadata(actor, object)?;
+            let string = |key: &str| {
+                metadata
+                    .extension(key)
+                    .and_then(|value| match value {
+                        engine::MetadataValue::String(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            block.push_str(&format!(
+                "        BINARY_PATH_NAME     : {}\n",
+                string("binary_path")
+            ));
+            block.push_str(&format!(
+                "        SERVICE_START_NAME   : {}\n",
+                string("account")
+            ));
+            block.push_str(&format!(
+                "        DISPLAY_NAME         : {}\n",
+                string("display_name")
+            ));
+            block.push_str("        DEPENDENCIES         : \n");
+        }
+        if blank_line {
+            block.push('\n');
+        }
+        Ok(block)
+    }
+
+    /// `sc query` and `sc queryex`: all services, or one by name.
+    fn query(
+        &self,
+        context: &mut WindowsCommandContext<'_>,
+        extended: bool,
+    ) -> Result<ExitStatus, OsError> {
+        let actor = Some(context.actor);
+        let engine = context.os.engine();
+        let services = context.os.namespace("services")?;
+        let mut named: Option<String> = None;
+        for argument in context.argv.iter().skip(2) {
+            if argument.starts_with("type=") || argument.starts_with("state=") {
+                continue;
+            }
+            if named.is_none() {
+                named = Some(argument.clone());
+            }
+        }
+        if let Some(name) = named {
+            for (entry, object) in engine.list(actor, services)? {
+                if entry.as_str().eq_ignore_ascii_case(&name) {
+                    let block =
+                        self.status_block(context, engine, actor, object, extended, false)?;
+                    let _ = context.stdout.write(block.as_bytes());
+                    return Ok(ExitStatus::SUCCESS);
+                }
+            }
+            let _ = context.stderr.write(
+                b"[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        let mut output = String::new();
+        for (entry, object) in engine.list(actor, services)? {
+            let _ = entry;
+            output.push_str(&self.status_block(context, engine, actor, object, extended, true)?);
+        }
+        let _ = context.stdout.write(output.as_bytes());
+        Ok(ExitStatus::SUCCESS)
+    }
+
+    /// `sc start <name>`: transitions a stopped service to running.
+    fn start(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        let actor = Some(context.actor);
+        let engine = context.os.engine();
+        let services = context.os.namespace("services")?;
+        let Some(name) = context.argv.get(2) else {
+            let _ = context
+                .stderr
+                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            return Ok(ExitStatus::FAILURE);
+        };
+        let Some((_entry, object)) = engine
+            .list(actor, services)?
+            .into_iter()
+            .find(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+        else {
+            let _ = context.stderr.write(
+                b"[SC] StartService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        };
+        if self.service_state(context, engine, actor, object) == "running" {
+            let _ = context.stderr.write(
+                b"[SC] StartService FAILED 1056:\n\nAn instance of the service is already running.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        let _ = engine.write(actor, object, b"running".to_vec());
+        let block = self.status_block(context, engine, actor, object, false, false)?;
+        let _ = context.stdout.write(block.as_bytes());
+        Ok(ExitStatus::SUCCESS)
+    }
+
+    /// `sc stop <name>`: transitions a running service to stopped.
+    fn stop(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        let actor = Some(context.actor);
+        let engine = context.os.engine();
+        let services = context.os.namespace("services")?;
+        let Some(name) = context.argv.get(2) else {
+            let _ = context
+                .stderr
+                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            return Ok(ExitStatus::FAILURE);
+        };
+        let Some((_entry, object)) = engine
+            .list(actor, services)?
+            .into_iter()
+            .find(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+        else {
+            let _ = context.stderr.write(
+                b"[SC] ControlService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        };
+        if self.service_state(context, engine, actor, object) == "stopped" {
+            let _ = context
+                .stderr
+                .write(b"[SC] ControlService FAILED 1062:\n\nThe service has not been started.\n");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let _ = engine.write(actor, object, b"stopped".to_vec());
+        let block = self.status_block(context, engine, actor, object, false, false)?;
+        let _ = context.stdout.write(block.as_bytes());
+        Ok(ExitStatus::SUCCESS)
+    }
+
+    /// `sc` with no arguments: the real usage text.
+    fn usage(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        let _ = context.stdout.write(
+            b"DESCRIPTION:\n        Queries the status and configuration of a service.\nUSAGE:\n        sc <server> [command] [service name] ...\n\nThe options of <command> are:\n\nquery-----------Queries the status for a service, or\n                enumerates the status for types of services.\nqueryex---------Queries the extended status for a service, or\n                enumerates the status for types of services.\nstart-----------Starts a service.\nstop------------Stops a service from running.\npause-----------Sends a PAUSE control request to a service.\ncontinue--------Sends a CONTINUE control request to a service.\ninterrogate-----Sends an INTERROGATE control request to a service.\nenumdepend------Enumerates all services which depend on the specified service.\nconfig----------Changes the configuration of a service.\ncreate----------Creates a service.\ndelete----------Deletes a service.\nqc--------------Queries the configuration information for a service.\nqdescription----Queries the description for a service.\nqfailure--------Queries the actions taken by a service upon failure.\nqfailureflag----Queries the failure flag of a service.\nqprivs----------Queries the required privileges of a service.\nqsidtype--------Queries the service SID type of a service.\nsdshow----------Displays a service's security descriptor.\nshowsid---------Displays the SID for an arbitrary name.\nstartinfo-------Queries the start information of a service.\n\nFor more information on a specific command, type \"sc <command>?\"\n",
+        );
         Ok(ExitStatus::SUCCESS)
     }
 }

@@ -1,9 +1,11 @@
 //! Linux-specific commands (spec §18).
 
 pub mod apt;
-pub use crate::unix::commands::stub::Stub;
 pub mod ifconfig;
 pub mod ip;
+pub mod netstat;
+pub mod route;
+pub mod systemctl;
 pub mod ufw;
 pub mod useradd;
 pub mod usermod;
@@ -39,10 +41,9 @@ pub fn install(
         ("ifconfig", usr_bin, Arc::new(Ifconfig)),
         ("ip", bin, Arc::new(Ip)),
         ("ufw", usr_bin, Arc::new(Ufw)),
-        // Tools that are not modeled yet are present but honestly report so.
-        ("systemctl", bin, Arc::new(Stub::new("systemctl"))),
-        ("route", usr_bin, Arc::new(Stub::new("route"))),
-        ("netstat", usr_bin, Arc::new(Stub::new("netstat"))),
+        ("systemctl", bin, Arc::new(systemctl::Systemctl)),
+        ("route", usr_bin, Arc::new(route::Route)),
+        ("netstat", usr_bin, Arc::new(netstat::Netstat)),
     ];
 
     let mut bindings = BTreeMap::new();

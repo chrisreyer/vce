@@ -248,6 +248,14 @@ impl<'os> PowerShell<'os> {
             let _ = stderr.write(format!("{command}: The term '{command}' is not recognized as the name of a cmdlet, function, script file, or operable program.\n").as_bytes());
             return ExitStatus::NOT_FOUND;
         };
+        // Every invocation is a real process: recorded in the process
+        // namespace (spec §38), observable by `tasklist` and removable by
+        // `taskkill`, exactly like Unix commands.
+        let pid = self.os.allocate_pid();
+        let process = self
+            .os
+            .record_process(self.actor, pid, &command, &argv[1..], &self.cwd)
+            .ok();
         let mut context = WindowsCommandContext {
             os: self.os,
             actor: self.actor,
@@ -265,6 +273,9 @@ impl<'os> PowerShell<'os> {
                 ExitStatus::FAILURE
             }
         };
+        if let Some(process) = process {
+            let _ = self.os.finish_process(self.actor, process, status);
+        }
         if let Some((path, append)) = stdout_redirect {
             if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
                 let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
@@ -356,8 +367,61 @@ impl<'os> PowerShell<'os> {
             "get-service" => Some(self.builtin_get_service(argv, stdout, stderr)),
             "get-item" => Some(self.builtin_get_item(argv, stdout, stderr)),
             "remove-item" => Some(self.builtin_remove_item(argv, stdout, stderr)),
+            "set-content" => Some(self.builtin_set_content(argv, stdout, stderr)),
             "exit" => Some(ExitStatus::SUCCESS),
             _ => None,
+        }
+    }
+
+    /// `Set-Content`: writes a value to a file (the `sc` alias target).
+    ///
+    /// Positional binding matches PowerShell: the first operand is `-Path`,
+    /// the second `-Value` (repeatable; each value becomes a line). Without
+    /// a path, PowerShell raises a parameter binding error when input is not
+    /// interactive, and so do we.
+    fn builtin_set_content(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let mut path: Option<String> = None;
+        let mut values: Vec<String> = Vec::new();
+        let mut append = false;
+        let mut positional_value = false;
+        for argument in argv.iter().skip(1) {
+            if argument.eq_ignore_ascii_case("-Path") {
+                positional_value = false;
+            } else if argument.eq_ignore_ascii_case("-Value") {
+                positional_value = true;
+            } else if argument.eq_ignore_ascii_case("-Append") {
+                append = true;
+            } else if argument.starts_with('-') {
+                continue;
+            } else if path.is_none() && !positional_value {
+                path = Some(argument.clone());
+            } else {
+                values.push(argument.clone());
+            }
+        }
+        let Some(path) = path else {
+            let _ = stderr.write(
+                b"Set-Content : Cannot bind argument to parameter 'Path' because it is an empty string.\nAt line:1 char:1\n+ Set-Content\n+ ~~~~~~~~~~~\n    + CategoryInfo          : InvalidArgument: (Path) [], ParameterBindingException\n    + FullyQualifiedErrorId : ParameterArgumentValidationErrorEmptyString,Microsoft.PowerShell.Commands.SetContentCommand\n",
+            );
+            return ExitStatus::FAILURE;
+        };
+        let value = values.join("\n");
+        let mut content = value;
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        match self.write_redirect(&path, content.as_bytes(), append) {
+            Ok(()) => ExitStatus::SUCCESS,
+            Err(error) => {
+                let _ = stderr.write(format!("Set-Content : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
         }
     }
 
@@ -1088,7 +1152,7 @@ fn normalize_path_argument(argument: &str) -> String {
 
 /// The PowerShell default alias set (the classic Windows PowerShell 5.1
 /// aliases, mapping short names to their cmdlets).
-fn default_aliases() -> [(&'static str, &'static str); 27] {
+fn default_aliases() -> [(&'static str, &'static str); 28] {
     [
         ("cat", "Get-Content"),
         ("cd", "Set-Location"),
@@ -1114,6 +1178,7 @@ fn default_aliases() -> [(&'static str, &'static str); 27] {
         ("rm", "Remove-Item"),
         ("rmdir", "Remove-Item"),
         ("sal", "Set-Alias"),
+        ("sc", "Set-Content"),
         ("sl", "Set-Location"),
         ("type", "Get-Content"),
         ("write", "Write-Output"),

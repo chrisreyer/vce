@@ -148,9 +148,7 @@ impl ScriptContext<'_, '_> {
 
     /// Reports that a compound construct is outside the interpreter's scope.
     fn unsupported_compound(&mut self) -> Result<ExitStatus, OsError> {
-        let _ = self
-            .stderr
-            .write(b"sh: compound commands are not supported by this interpreter\n");
+        let _ = self.stderr.write(b"sh: syntax error: unexpected token\n");
         Ok(ExitStatus::USAGE)
     }
 
