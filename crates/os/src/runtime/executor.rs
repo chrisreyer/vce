@@ -33,6 +33,8 @@ mod process_metadata {
     pub const STATE: &str = "state";
     /// The working directory.
     pub const CWD: &str = "cwd";
+    /// The virtual time the process started.
+    pub const START: &str = "start";
     /// The parent process id, if any.
     pub const PARENT: &str = "parent";
     /// The exit status, when completed.
@@ -144,6 +146,9 @@ pub struct CommandRuntime<'os> {
     processes: DetachedNamespace,
     bindings: std::sync::Arc<std::sync::Mutex<BTreeMap<ObjectId, Arc<dyn Command>>>>,
     jobs: BTreeMap<u32, Job>,
+    /// The pid of the invocation currently executing on this runtime, so
+    /// nested launches (for example `sudo`, `env`) record the real parent.
+    current_pid: Option<u32>,
 }
 
 impl<'os> CommandRuntime<'os> {
@@ -159,6 +164,7 @@ impl<'os> CommandRuntime<'os> {
             processes,
             bindings,
             jobs: BTreeMap::new(),
+            current_pid: None,
         })
     }
 
@@ -419,10 +425,13 @@ impl<'os> CommandRuntime<'os> {
         }
         let pid = self.os.allocate_pid();
         let command_line = argv.join(" ");
-        let process = match self.create_process_object(pid, credentials, executable, argv, cwd) {
-            Ok(process) => process,
-            Err(error) => return (Err(error), terminal),
-        };
+        let parent_pid = self.current_pid.unwrap_or(0);
+        let process =
+            match self.create_process_object(pid, parent_pid, credentials, executable, argv, cwd) {
+                Ok(process) => process,
+                Err(error) => return (Err(error), terminal),
+            };
+        self.current_pid = Some(pid);
         self.jobs.insert(
             pid,
             Job {
@@ -470,6 +479,7 @@ impl<'os> CommandRuntime<'os> {
     fn create_process_object(
         &self,
         pid: u32,
+        parent_pid: u32,
         credentials: &Credentials,
         executable: &Executable,
         argv: &[String],
@@ -506,7 +516,11 @@ impl<'os> CommandRuntime<'os> {
         );
         extensions.insert(
             process_metadata::PARENT.to_owned(),
-            Some(MetadataValue::Unsigned(0)),
+            Some(MetadataValue::Unsigned(u64::from(parent_pid))),
+        );
+        extensions.insert(
+            process_metadata::START.to_owned(),
+            Some(MetadataValue::Unsigned(self.os.engine().time().as_nanos())),
         );
         let patch = MetadataPatch {
             extensions,

@@ -33,6 +33,7 @@ pub mod test;
 pub mod top;
 pub mod touch;
 pub mod uniq;
+pub mod users;
 pub mod wc;
 pub mod which;
 
@@ -68,6 +69,7 @@ pub use test::{False, Test, True};
 pub use top::Top;
 pub use touch::Touch;
 pub use uniq::Uniq;
+pub use users::{Passwd, Users};
 pub use wc::Wc;
 pub use which::Which;
 
@@ -137,6 +139,8 @@ pub fn install(
         ("/usr/bin", "su", Arc::new(Su)),
         ("/usr/bin", "sudo", Arc::new(Sudo)),
         ("/usr/bin", "which", Arc::new(Which)),
+        ("/usr/bin", "users", Arc::new(Users)),
+        ("/usr/bin", "passwd", Arc::new(Passwd)),
         ("/usr/bin", "[", Arc::new(Test)),
         ("/usr/sbin", "chown", Arc::new(Chown)),
     ];

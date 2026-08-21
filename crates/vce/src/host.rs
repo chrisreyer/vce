@@ -415,6 +415,7 @@ fn crossterm_key_bytes(key: &CrosstermKeyEvent) -> Vec<u8> {
     let code = key.code;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match code {
         KeyCode::Char(ch) => {
             if ctrl {
@@ -435,18 +436,42 @@ fn crossterm_key_bytes(key: &CrosstermKeyEvent) -> Vec<u8> {
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Tab => vec![b'\t'],
         KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => vec![0x1b, b'[', b'A'],
-        KeyCode::Down => vec![0x1b, b'[', b'B'],
-        KeyCode::Right => vec![0x1b, b'[', b'C'],
-        KeyCode::Left => vec![0x1b, b'[', b'D'],
-        KeyCode::Home => vec![0x1b, b'[', b'H'],
-        KeyCode::End => vec![0x1b, b'[', b'F'],
-        KeyCode::PageUp => vec![0x1b, b'[', b'5', b'~'],
-        KeyCode::PageDown => vec![0x1b, b'[', b'6', b'~'],
-        KeyCode::Delete => vec![0x1b, b'[', b'3', b'~'],
-        KeyCode::Insert => vec![0x1b, b'[', b'2', b'~'],
+        KeyCode::Up => special_key(b'A', 0, shift),
+        KeyCode::Down => special_key(b'B', 0, shift),
+        KeyCode::Right => special_key(b'C', 0, shift),
+        KeyCode::Left => special_key(b'D', 0, shift),
+        KeyCode::Home => special_key(b'H', 0, shift),
+        KeyCode::End => special_key(b'F', 0, shift),
+        KeyCode::PageUp => special_key(b'~', 5, shift),
+        KeyCode::PageDown => special_key(b'~', 6, shift),
+        KeyCode::Delete => special_key(b'~', 3, shift),
+        KeyCode::Insert => special_key(b'~', 2, shift),
         KeyCode::F(n) => vec![0x1b, b'[', b'1', b'0', b'0' + (n % 10), b'~'],
         _ => vec![0x1b, b'[', b'A'],
+    }
+}
+
+/// Encodes a special key as its CSI sequence, with the Shift modifier
+/// (modifier parameter 2) when the host reports it.
+fn special_key(final_byte: u8, parameter: u8, shift: bool) -> Vec<u8> {
+    if parameter == 0 {
+        if shift {
+            vec![0x1b, b'[', b'1', b';', b'2', final_byte]
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
+    } else if shift {
+        vec![
+            0x1b,
+            b'[',
+            b'1',
+            b';',
+            b'2',
+            b'0' + (parameter % 10),
+            final_byte,
+        ]
+    } else {
+        vec![0x1b, b'[', b'0' + (parameter % 10), final_byte]
     }
 }
 

@@ -233,6 +233,22 @@ impl TerminalModel {
                 self.active().erase(mode);
                 self.version += 1;
             }
+            Op::InsertCells(count) => {
+                self.active().insert_cells(count);
+                self.version += 1;
+            }
+            Op::DeleteCells(count) => {
+                self.active().delete_cells(count);
+                self.version += 1;
+            }
+            Op::InsertLines(count) => {
+                self.active().insert_lines(count);
+                self.version += 1;
+            }
+            Op::DeleteLines(count) => {
+                self.active().delete_lines(count);
+                self.version += 1;
+            }
             Op::SaveCursor => {
                 self.saved_cursor = self.active().cursor();
             }

@@ -25,6 +25,14 @@ pub enum Op {
     Tab,
     /// Erases cells.
     Erase(EraseMode),
+    /// Inserts blank cells at the cursor (ICH).
+    InsertCells(u16),
+    /// Deletes cells at the cursor (DCH).
+    DeleteCells(u16),
+    /// Inserts blank lines at the cursor (IL).
+    InsertLines(u16),
+    /// Deletes lines at the cursor (DL).
+    DeleteLines(u16),
     /// Saves the cursor position.
     SaveCursor,
     /// Restores the saved cursor position.
@@ -297,6 +305,10 @@ impl AnsiParser {
             b'd' => self
                 .ops
                 .push(Op::MoveCursor(param(0, 1).saturating_sub(1), 0)),
+            b'@' => self.ops.push(Op::InsertCells(param(0, 1))),
+            b'P' => self.ops.push(Op::DeleteCells(param(0, 1))),
+            b'L' => self.ops.push(Op::InsertLines(param(0, 1))),
+            b'M' => self.ops.push(Op::DeleteLines(param(0, 1))),
             _ => {}
         }
     }

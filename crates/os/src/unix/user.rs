@@ -111,6 +111,11 @@ impl UnixUser {
         &self.password
     }
 
+    /// Replaces the account's password state.
+    pub fn set_password(&mut self, state: super::PasswordState) {
+        self.password = state;
+    }
+
     /// The actor reference the Engine sees for this user.
     pub fn actor_id(&self) -> ActorId {
         self.uid.actor_id()

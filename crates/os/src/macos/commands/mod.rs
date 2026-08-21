@@ -1,6 +1,7 @@
 //! macOS-specific commands.
 
 pub mod brew;
+pub mod open;
 pub use crate::unix::commands::stub::Stub;
 pub mod dscl;
 pub mod sysadminctl;
@@ -31,6 +32,7 @@ pub fn install(
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
         ("zsh", system_bin, Arc::new(crate::unix::commands::sh::Sh)),
         ("brew", bin, Arc::new(brew::brew())),
+        ("open", bin, Arc::new(open::Open)),
         ("launchctl", bin, Arc::new(Stub::new("launchctl"))),
         ("networksetup", bin, Arc::new(Stub::new("networksetup"))),
         ("dscl", bin, Arc::new(Dscl)),

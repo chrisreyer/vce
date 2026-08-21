@@ -62,6 +62,16 @@ impl UnixUserDatabase {
             .cloned()
     }
 
+    /// Replaces a user's password state (the `passwd` command).
+    ///
+    /// Returns `None` when no such user exists.
+    pub fn set_password(&self, name: &str, state: super::PasswordState) -> Option<()> {
+        let mut users = self.users.lock().expect("user database lock poisoned");
+        let user = users.values_mut().find(|user| user.name() == name)?;
+        user.set_password(state);
+        Some(())
+    }
+
     /// All users, sorted by id.
     pub fn users(&self) -> Vec<UnixUser> {
         self.users

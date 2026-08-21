@@ -213,9 +213,11 @@ impl KeyEventParser {
             .then(|| params.last().and_then(|part| part.first()).copied())
             .flatten()
             .unwrap_or(1);
+        // Standard modifier encoding: 1 none, 2 shift, 3 alt, 4 shift+alt,
+        // 5 ctrl, 6 shift+ctrl, 7 alt+ctrl, 8 shift+alt+ctrl.
+        let shift = modifier % 2 == 0;
+        let alt = (modifier / 2) % 2 == 1;
         let ctrl = modifier >= 5;
-        let alt = (2..=4).contains(&modifier) || (6..=8).contains(&modifier);
-        let shift = matches!(modifier, 2 | 3 | 6 | 7);
         let param = params
             .first()
             .and_then(|part| std::str::from_utf8(part).ok())

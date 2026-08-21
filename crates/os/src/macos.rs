@@ -148,12 +148,22 @@ impl MacOS {
         crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
         // A real bundle in `/Applications` with realistic metadata (spec §9,
         // §37): observable installation state without modeling the GUI.
-        crate::applications::ApplicationRegistry::new().install(
+        let firefox_main = crate::applications::ApplicationRegistry::new().install(
             unix.engine(),
             Some(crate::unix::user::UserId::ROOT.actor_id()),
             "Firefox",
             "17.2",
         )?;
+        // The application's launch behavior (spec §37).
+        unix.commands_handle()
+            .lock()
+            .expect("command map lock poisoned")
+            .insert(
+                firefox_main,
+                std::sync::Arc::new(crate::applications::ApplicationCommand::new(
+                    "Firefox", "17.2",
+                )),
+            );
         unix.install_default_commands()?;
         let macos_bindings =
             crate::macos::commands::install(&unix, crate::unix::user::UserId::ROOT)?;

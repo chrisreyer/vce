@@ -160,6 +160,11 @@ impl Engine {
         self.clock.set(timestamp);
     }
 
+    /// The current virtual time.
+    pub fn time(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     // ------------------------------------------------------------------
     // Event subscriptions
     // ------------------------------------------------------------------

@@ -270,6 +270,80 @@ impl ScreenBuffer {
         Vec::new()
     }
 
+    /// Inserts `count` blank cells at the cursor, shifting the rest of the
+    /// line right (ICH).
+    pub fn insert_cells(&mut self, count: u16) {
+        let count = usize::from(count.min(self.cols));
+        let row_start = usize::from(self.cursor_row) * usize::from(self.cols);
+        let col = usize::from(self.cursor_col);
+        let row_end = row_start + usize::from(self.cols);
+        let insert = count.min(usize::from(self.cols) - col);
+        for index in (row_start + col..row_end - insert).rev() {
+            self.cells[index + insert] = self.cells[index];
+        }
+        for cell in &mut self.cells[row_start + col..row_start + col + insert] {
+            *cell = Cell::blank();
+        }
+    }
+
+    /// Deletes `count` cells at the cursor, shifting the rest of the line
+    /// left (DCH).
+    pub fn delete_cells(&mut self, count: u16) {
+        let count = usize::from(count.min(self.cols));
+        let row_start = usize::from(self.cursor_row) * usize::from(self.cols);
+        let col = usize::from(self.cursor_col);
+        let row_end = row_start + usize::from(self.cols);
+        let delete = count.min(usize::from(self.cols) - col);
+        for index in row_start + col..row_end - delete {
+            self.cells[index] = self.cells[index + delete];
+        }
+        for cell in &mut self.cells[row_end - delete..row_end] {
+            *cell = Cell::blank();
+        }
+    }
+
+    /// Inserts `count` blank lines at the cursor, shifting the rest down
+    /// (IL); lines pushed past the bottom are dropped.
+    pub fn insert_lines(&mut self, count: u16) {
+        let count = usize::from(count).min(usize::from(self.rows) - usize::from(self.cursor_row));
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        let at = usize::from(self.cursor_row);
+        for index in (at..rows - count).rev() {
+            let source = index * cols;
+            let target = (index + count) * cols;
+            for col in 0..cols {
+                self.cells[target + col] = self.cells[source + col];
+            }
+        }
+        for index in at..at + count {
+            for col in 0..cols {
+                self.cells[index * cols + col] = Cell::blank();
+            }
+        }
+    }
+
+    /// Deletes `count` lines at the cursor, shifting the rest up and
+    /// filling the bottom with blanks (DL).
+    pub fn delete_lines(&mut self, count: u16) {
+        let count = usize::from(count).min(usize::from(self.rows) - usize::from(self.cursor_row));
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        let at = usize::from(self.cursor_row);
+        for index in at..rows - count {
+            let source = (index + count) * cols;
+            let target = index * cols;
+            for col in 0..cols {
+                self.cells[target + col] = self.cells[source + col];
+            }
+        }
+        for index in rows - count..rows {
+            for col in 0..cols {
+                self.cells[index * cols + col] = Cell::blank();
+            }
+        }
+    }
+
     /// Scrolls the buffer up by one line, dropping the top line.
     ///
     /// The dropped line is returned so the model can capture it into
@@ -363,6 +437,41 @@ mod tests {
         buffer.put('c', Style::plain());
         assert_eq!(buffer.cursor(), (1, 1));
         assert_eq!(buffer.cell(1, 0).ch, 'c');
+    }
+
+    #[test]
+    fn insert_and_delete_cells_and_lines() {
+        let mut buffer = ScreenBuffer::new(Size::new(3, 5));
+        for (index, ch) in "abcde".chars().enumerate() {
+            buffer.move_cursor(0, index as u16);
+            buffer.put(ch, Style::plain());
+        }
+        buffer.move_cursor(0, 1);
+        buffer.insert_cells(2);
+        let row: String = buffer.rows().next().unwrap().iter().map(|c| c.ch).collect();
+        // Cells pushed past the right edge are dropped.
+        assert_eq!(row, "a  bc");
+        buffer.move_cursor(0, 1);
+        buffer.delete_cells(2);
+        let row: String = buffer.rows().next().unwrap().iter().map(|c| c.ch).collect();
+        assert_eq!(row, "abc  ");
+        // Insert lines at the top pushes everything down.
+        buffer.move_cursor(0, 0);
+        buffer.insert_lines(1);
+        let rows: Vec<String> = buffer
+            .rows()
+            .map(|r| r.iter().map(|c| c.ch).collect::<String>())
+            .collect();
+        assert_eq!(rows[0], "     ");
+        assert_eq!(rows[1], "abc  ");
+        // Delete lines pulls everything up.
+        buffer.move_cursor(0, 0);
+        buffer.delete_lines(1);
+        let rows: Vec<String> = buffer
+            .rows()
+            .map(|r| r.iter().map(|c| c.ch).collect::<String>())
+            .collect();
+        assert_eq!(rows[0], "abc  ");
     }
 
     #[test]
