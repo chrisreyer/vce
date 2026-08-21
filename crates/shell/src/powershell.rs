@@ -253,14 +253,35 @@ impl<'os> PowerShell<'os> {
         Ok(())
     }
 
-    /// Resolves a path against the working directory.
+    /// Resolves a path against the working directory, accepting Windows
+    /// path syntax: backslashes, drive prefixes (`C:\Users\Rey`), forward
+    /// slashes, and trailing separators are all normalized to the engine's
+    /// slash form.
     fn resolve_path(&self, argument: &str) -> Result<VirtualPath, os::OsError> {
-        if let Ok(absolute) = argument.parse::<VirtualPath>() {
-            return Ok(absolute);
+        if argument.is_empty() {
+            return Err(os::OsError::InvalidPathArgument(argument.to_owned()));
         }
-        let name = engine::Name::new(argument)
-            .map_err(|_| os::OsError::InvalidPathArgument(argument.to_owned()))?;
-        Ok(self.cwd.join(&name))
+        let normalized = normalize_path_argument(argument);
+        os::runtime::resolve_path_name(&normalized, &self.cwd)
+    }
+
+    /// The Windows display form of an engine path: `C:\Users\Rey`.
+    fn display_path(&self, path: &engine::VirtualPath) -> String {
+        let mut display = "C:".to_owned();
+        for segment in path.segments() {
+            display.push('\\');
+            display.push_str(segment);
+        }
+        display
+    }
+
+    /// The display form of a raw path argument, for error messages.
+    fn display_path_of(&self, argument: &str) -> String {
+        let normalized = normalize_path_argument(argument);
+        match os::runtime::resolve_path_name(&normalized, &self.cwd) {
+            Ok(path) => self.display_path(&path),
+            Err(_) => argument.to_owned(),
+        }
     }
 
     /// Handles PowerShell builtins.
@@ -293,8 +314,11 @@ impl<'os> PowerShell<'os> {
             Ok(path) => path,
             Err(_) => {
                 let _ = stderr.write(
-                    format!("cd: Cannot find path '{target}' because it does not exist.\n")
-                        .as_bytes(),
+                    format!(
+                        "cd: Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(target)
+                    )
+                    .as_bytes(),
                 );
                 return ExitStatus::FAILURE;
             }
@@ -306,7 +330,11 @@ impl<'os> PowerShell<'os> {
             .is_ok_and(|object| self.os.engine().children(Some(self.actor), object).is_ok());
         if !exists {
             let _ = stderr.write(
-                format!("cd: Cannot find path '{target}' because it does not exist.\n").as_bytes(),
+                format!(
+                    "cd: Cannot find path '{}' because it does not exist.\n",
+                    self.display_path_of(target)
+                )
+                .as_bytes(),
             );
             return ExitStatus::FAILURE;
         }
@@ -315,7 +343,7 @@ impl<'os> PowerShell<'os> {
     }
 
     fn builtin_pwd(&self, stdout: &mut dyn Output) -> ExitStatus {
-        let _ = stdout.write(format!("{}\n", self.cwd).as_bytes());
+        let _ = stdout.write(format!("{}\n", self.display_path(&self.cwd)).as_bytes());
         ExitStatus::SUCCESS
     }
 
@@ -391,8 +419,11 @@ impl<'os> PowerShell<'os> {
             Ok(path) => path,
             Err(_) => {
                 let _ = stderr.write(
-                    format!("ls: Cannot find path '{target}' because it does not exist.\n")
-                        .as_bytes(),
+                    format!(
+                        "ls: Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&target)
+                    )
+                    .as_bytes(),
                 );
                 return ExitStatus::FAILURE;
             }
@@ -401,8 +432,11 @@ impl<'os> PowerShell<'os> {
             Ok(object) => object,
             Err(_) => {
                 let _ = stderr.write(
-                    format!("ls: Cannot find path '{target}' because it does not exist.\n")
-                        .as_bytes(),
+                    format!(
+                        "ls: Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&target)
+                    )
+                    .as_bytes(),
                 );
                 return ExitStatus::FAILURE;
             }
@@ -454,7 +488,7 @@ impl<'os> crate::Shell for PowerShell<'os> {
 
     fn prompt(&self, hostname: &str) -> String {
         let _ = hostname;
-        format!("PS {}> ", self.cwd)
+        format!("PS {}> ", self.display_path(&self.cwd))
     }
 
     fn set_terminal_size(&mut self, rows: u16, cols: u16) {
@@ -623,7 +657,7 @@ mod tests {
     #[test]
     fn powershell_runs_builtins_and_prompt() {
         let (mut shell, _windows) = session();
-        assert_eq!(shell.prompt("demo-host"), "PS /Users/demo> ");
+        assert_eq!(shell.prompt("demo-host"), "PS C:\\Users\\demo> ");
         let mut stdout = BytesOutput::new();
         let mut stderr = BytesOutput::new();
         shell.execute(
@@ -634,7 +668,7 @@ mod tests {
         );
         assert_eq!(stdout.bytes(), b"hello\n");
         shell.execute("pwd", &mut BytesInput::new(b""), &mut stdout, &mut stderr);
-        assert!(String::from_utf8_lossy(stdout.bytes()).contains("/Users/demo"));
+        assert!(String::from_utf8_lossy(stdout.bytes()).contains("C:\\Users\\demo"));
     }
 
     #[test]
@@ -669,13 +703,37 @@ mod tests {
         let mut stdout = BytesOutput::new();
         let mut stderr = BytesOutput::new();
         shell.execute(
-            "cd /Windows/System32",
+            "cd C:\\Windows\\System32",
             &mut BytesInput::new(b""),
             &mut stdout,
             &mut stderr,
         );
         assert_eq!(shell.cwd().to_string(), "/Windows/System32");
         shell.execute("pwd", &mut BytesInput::new(b""), &mut stdout, &mut stderr);
-        assert!(String::from_utf8_lossy(stdout.bytes()).contains("/Windows/System32"));
+        assert!(String::from_utf8_lossy(stdout.bytes()).contains("C:\\Windows\\System32"));
+        // Trailing separators and forward slashes normalize too.
+        let status = shell.execute(
+            "cd C:/Users/demo/Desktop/",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(shell.cwd().to_string(), "/Users/demo/Desktop");
     }
+}
+
+/// Normalizes a Windows path argument to the engine's slash form: backslash
+/// separators become slashes, a drive prefix (`C:`) is dropped, and
+/// trailing separators are stripped.
+fn normalize_path_argument(argument: &str) -> String {
+    let mut normalized = argument.replace('\\', "/");
+    // Drop a drive prefix like `C:` (any letter).
+    if normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        normalized.drain(..2);
+    }
+    normalized.trim_end_matches('/').to_owned()
 }
