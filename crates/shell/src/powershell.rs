@@ -916,6 +916,40 @@ fn normalize_path_argument(argument: &str) -> String {
     normalized.trim_end_matches('/').to_owned()
 }
 
+/// The PowerShell default alias set (the classic Windows PowerShell 5.1
+/// aliases, mapping short names to their cmdlets).
+fn default_aliases() -> [(&'static str, &'static str); 27] {
+    [
+        ("cat", "Get-Content"),
+        ("cd", "Set-Location"),
+        ("chdir", "Set-Location"),
+        ("clear", "Clear-Host"),
+        ("cls", "Clear-Host"),
+        ("copy", "Copy-Item"),
+        ("cp", "Copy-Item"),
+        ("del", "Remove-Item"),
+        ("dir", "Get-ChildItem"),
+        ("echo", "Write-Output"),
+        ("gc", "Get-Content"),
+        ("gci", "Get-ChildItem"),
+        ("gi", "Get-Item"),
+        ("gl", "Get-Location"),
+        ("h", "Get-History"),
+        ("history", "Get-History"),
+        ("ls", "Get-ChildItem"),
+        ("mi", "Move-Item"),
+        ("mv", "Move-Item"),
+        ("pwd", "Get-Location"),
+        ("rd", "Remove-Item"),
+        ("rm", "Remove-Item"),
+        ("rmdir", "Remove-Item"),
+        ("sal", "Set-Alias"),
+        ("sl", "Set-Location"),
+        ("type", "Get-Content"),
+        ("write", "Write-Output"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,38 +1073,4 @@ mod tests {
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(shell.cwd().to_string(), "/Users/demo/Desktop");
     }
-}
-
-/// The PowerShell default alias set (the classic Windows PowerShell 5.1
-/// aliases, mapping short names to their cmdlets).
-fn default_aliases() -> [(&'static str, &'static str); 27] {
-    [
-        ("cat", "Get-Content"),
-        ("cd", "Set-Location"),
-        ("chdir", "Set-Location"),
-        ("clear", "Clear-Host"),
-        ("cls", "Clear-Host"),
-        ("copy", "Copy-Item"),
-        ("cp", "Copy-Item"),
-        ("del", "Remove-Item"),
-        ("dir", "Get-ChildItem"),
-        ("echo", "Write-Output"),
-        ("gc", "Get-Content"),
-        ("gci", "Get-ChildItem"),
-        ("gi", "Get-Item"),
-        ("gl", "Get-Location"),
-        ("h", "Get-History"),
-        ("history", "Get-History"),
-        ("ls", "Get-ChildItem"),
-        ("mi", "Move-Item"),
-        ("mv", "Move-Item"),
-        ("pwd", "Get-Location"),
-        ("rd", "Remove-Item"),
-        ("rm", "Remove-Item"),
-        ("rmdir", "Remove-Item"),
-        ("sal", "Set-Alias"),
-        ("sl", "Set-Location"),
-        ("type", "Get-Content"),
-        ("write", "Write-Output"),
-    ]
 }
