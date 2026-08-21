@@ -69,6 +69,7 @@ fn bash_is_builtin(name: &str) -> bool {
             | "hash"
             | "echo"
             | "clear"
+            | ":"
             | "dirs"
             | "pushd"
             | "popd"
@@ -91,7 +92,7 @@ fn bash_run_builtin(
 ) -> Option<ExitStatus> {
     let status = match name {
         // Shared mechanisms, verified identical in Bash and Zsh.
-        "cd" => core.cd_to(argv, stderr),
+        "cd" => core.cd_to(argv, stdout, stderr),
         "pwd" => core.pwd_of(stdout),
         "jobs" => core.list_jobs(stdout),
         "fg" => core.foreground_job(argv, stdout, stderr),
@@ -103,6 +104,7 @@ fn bash_run_builtin(
         "unset" => core.unset_names(argv, stderr),
         "source" | "." => core.source_file(argv, stdin, stdout, stderr),
         "clear" => core.clear_screen(stdout),
+        ":" => core.null_command(),
         // Bash-owned semantics.
         "echo" => bash_echo(argv, stdout),
         "export" => bash_export(core, argv, stdout, stderr),
@@ -720,6 +722,85 @@ mod tests {
         assert_eq!(out, b"a\\tb\n");
         let (_, out, _) = run(&mut shell, "echo -e 'a\\tb'");
         assert_eq!(out, b"a\tb\n");
+    }
+
+    #[test]
+    fn for_loops_iterate_and_set_the_variable() {
+        let mut shell = test_shell();
+        let (status, out, _) = run(&mut shell, "for i in 1 2 3; do echo \"i=$i\"; done");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(out, b"i=1\ni=2\ni=3\n");
+        let (status, out, _) = run(
+            &mut shell,
+            "for f in /etc/hostname /etc/passwd; do echo \"f=$f\"; done",
+        );
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("f=/etc/hostname"));
+        assert!(output.contains("f=/etc/passwd"));
+    }
+
+    #[test]
+    fn parameter_operators_and_substitution() {
+        let mut shell = test_shell();
+        let (_, out, _) = run(&mut shell, "echo \"${NOTSET:-fallback}\"");
+        assert_eq!(out, b"fallback\n");
+        let (_, out, _) = run(&mut shell, "echo \"${NOTSET:=set-me}\"");
+        assert_eq!(out, b"set-me\n");
+        let (_, out, _) = run(&mut shell, "echo \"$NOTSET\"");
+        assert_eq!(out, b"set-me\n");
+        run(&mut shell, "export P=/a/b/c.txt");
+        let (_, out, _) = run(&mut shell, "echo \"${P##*/}\"");
+        assert_eq!(out, b"c.txt\n");
+        let (_, out, _) = run(&mut shell, "echo \"${P%/*}\"");
+        assert_eq!(out, b"/a/b\n");
+        let (_, out, _) = run(&mut shell, "echo \"${#P}\"");
+        assert_eq!(out, b"10\n");
+        let (_, out, _) = run(&mut shell, "echo \"$(echo substituted)\"");
+        assert_eq!(out, b"substituted\n");
+        let (_, out, _) = run(&mut shell, "echo \"`echo backticked`\"");
+        assert_eq!(out, b"backticked\n");
+    }
+
+    #[test]
+    fn null_command_and_cd_dash() {
+        let mut shell = test_shell();
+        let (status, _, _) = run(&mut shell, ":");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (_, _, _) = run(&mut shell, ": \"${BAR:=defaulted}\"");
+        let (_, out, _) = run(&mut shell, "echo \"$BAR\"");
+        assert_eq!(out, b"defaulted\n");
+        run(&mut shell, "cd /etc");
+        let (status, _, _) = run(&mut shell, "cd -");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (_, out, _) = run(&mut shell, "pwd");
+        assert_eq!(out, b"/home/demo\n");
+    }
+
+    #[test]
+    fn stderr_redirection_works() {
+        let mut shell = test_shell();
+        let (status, _, _) = run(&mut shell, "cat /etc/nonexistent 2> /tmp/err.txt");
+        assert_eq!(status, ExitStatus::FAILURE);
+        let (_, out, _) = run(&mut shell, "cat /tmp/err.txt");
+        assert!(!out.is_empty());
+        let (_, out, _) = run(&mut shell, "cat /etc/nonexistent 2>&1");
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn extended_test_evaluates() {
+        let mut shell = test_shell();
+        let (status, _, _) = run(&mut shell, "[[ 1 == 1 ]]");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (status, _, _) = run(&mut shell, "[[ -d /etc ]]");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (status, _, _) = run(&mut shell, "[[ \"abc\" == a* ]]");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (status, _, _) = run(&mut shell, "[[ 5 -gt 3 ]]");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (status, _, _) = run(&mut shell, "[[ 1 == 2 ]]");
+        assert_eq!(status, ExitStatus::FAILURE);
     }
 
     #[test]

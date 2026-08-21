@@ -70,6 +70,7 @@ fn zsh_is_builtin(name: &str) -> bool {
             | "echo"
             | "print"
             | "clear"
+            | ":"
             | "dirs"
             | "pushd"
             | "popd"
@@ -95,7 +96,7 @@ fn zsh_run_builtin(
 ) -> Option<ExitStatus> {
     let status = match name {
         // Shared mechanisms, verified identical in Bash and Zsh.
-        "cd" => core.cd_to(argv, stderr),
+        "cd" => core.cd_to(argv, stdout, stderr),
         "pwd" => core.pwd_of(stdout),
         "jobs" => core.list_jobs(stdout),
         "fg" => core.foreground_job(argv, stdout, stderr),
@@ -107,6 +108,7 @@ fn zsh_run_builtin(
         "unset" => core.unset_names(argv, stderr),
         "source" | "." => core.source_file(argv, stdin, stdout, stderr),
         "clear" => core.clear_screen(stdout),
+        ":" => core.null_command(),
         // Zsh-owned semantics.
         "echo" => zsh_echo(argv, stdout),
         "print" => zsh_print(argv, stdout),

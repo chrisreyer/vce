@@ -15,6 +15,9 @@ pub mod shell;
 /// The shared shell execution core (spec §26).
 pub mod core;
 
+/// Word expansion in the session (spec §24).
+pub mod expansion;
+
 /// The Bash shell implementation.
 pub mod bash;
 

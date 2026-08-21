@@ -122,6 +122,8 @@ pub struct ShellCore<'os> {
     loop_continue: bool,
     /// The directory stack (`pushd`/`popd`/`dirs`).
     dir_stack: Vec<VirtualPath>,
+    /// The previous working directory, for `cd -` (OLDPWD).
+    previous_cwd: Option<VirtualPath>,
     /// Aliases currently being expanded (guards self-referential aliases).
     expanding_aliases: Vec<String>,
     /// The shell language this core executes for.
@@ -161,6 +163,7 @@ impl<'os> ShellCore<'os> {
             loop_break: false,
             loop_continue: false,
             dir_stack: Vec::new(),
+            previous_cwd: None,
             expanding_aliases: Vec::new(),
             dialect,
             interpreter_objects: Vec::new(),
@@ -443,17 +446,137 @@ impl<'os> ShellCore<'os> {
                     .insert(function.fname.clone(), function.body.0.to_string());
                 (ExitStatus::SUCCESS, terminal)
             }
-            Command::ExtendedTest(_) => {
-                let _ = stderr.write(
-                    format!(
-                        "{}: [[ ]] is not supported by this shell\n",
-                        self.dialect.name
-                    )
-                    .as_bytes(),
-                );
-                (ExitStatus::USAGE, terminal)
+            Command::ExtendedTest(expr) => {
+                let truth = self.evaluate_extended_test(expr);
+                (
+                    if truth {
+                        ExitStatus::SUCCESS
+                    } else {
+                        ExitStatus::FAILURE
+                    },
+                    terminal,
+                )
             }
         }
+    }
+
+    /// Evaluates a `[[ ]]` extended test expression (spec §29).
+    fn evaluate_extended_test(&mut self, expr: &ast::ExtendedTestExpr) -> bool {
+        use brush_parser::ast::{
+            BinaryPredicate as Bp, ExtendedTestExpr as E, UnaryPredicate as Up,
+        };
+        match expr {
+            E::And(left, right) => {
+                self.evaluate_extended_test(left) && self.evaluate_extended_test(right)
+            }
+            E::Or(left, right) => {
+                self.evaluate_extended_test(left) || self.evaluate_extended_test(right)
+            }
+            E::Not(inner) => !self.evaluate_extended_test(inner),
+            E::Parenthesized(inner) => self.evaluate_extended_test(inner),
+            E::UnaryTest(predicate, word) => {
+                let value = self.expand_word(&word.value);
+                match predicate {
+                    Up::StringHasZeroLength => value.is_empty(),
+                    Up::StringHasNonZeroLength => !value.is_empty(),
+                    Up::ShellVariableIsSetAndAssigned => self.environment.get(&value).is_some(),
+                    Up::FileExists => self.path_exists(&value),
+                    Up::FileExistsAndIsDir => self
+                        .resolve_path(&value)
+                        .is_ok_and(|path| self.is_directory(&path)),
+                    Up::FileExistsAndIsRegularFile => self.resolve_path(&value).is_ok_and(|path| {
+                        self.os
+                            .engine()
+                            .lookup(Some(self.credentials.actor()), &path)
+                            .is_ok_and(|object| {
+                                self.os
+                                    .engine()
+                                    .read(Some(self.credentials.actor()), object)
+                                    .is_ok()
+                            })
+                    }),
+                    Up::FileExistsAndIsReadable => self.resolve_path(&value).is_ok_and(|path| {
+                        self.os
+                            .engine()
+                            .lookup(Some(self.credentials.actor()), &path)
+                            .is_ok_and(|object| {
+                                self.os
+                                    .engine()
+                                    .check(
+                                        Some(self.credentials.actor()),
+                                        engine::Operation::Read,
+                                        object,
+                                    )
+                                    .is_ok()
+                            })
+                    }),
+                    Up::FileExistsAndIsWritable => self.resolve_path(&value).is_ok_and(|path| {
+                        self.os
+                            .engine()
+                            .lookup(Some(self.credentials.actor()), &path)
+                            .is_ok_and(|object| {
+                                self.os
+                                    .engine()
+                                    .check(
+                                        Some(self.credentials.actor()),
+                                        engine::Operation::Write,
+                                        object,
+                                    )
+                                    .is_ok()
+                            })
+                    }),
+                    Up::FileExistsAndIsExecutable => self
+                        .resolve_path(&value)
+                        .is_ok_and(|path| self.executable_path(&path).is_some()),
+                    Up::FileExistsAndIsNotZeroLength => {
+                        self.resolve_path(&value).is_ok_and(|path| {
+                            self.os
+                                .engine()
+                                .lookup(Some(self.credentials.actor()), &path)
+                                .is_ok_and(|object| {
+                                    self.os
+                                        .engine()
+                                        .size(Some(self.credentials.actor()), object)
+                                        .is_ok_and(|size| size > 0)
+                                })
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            E::BinaryTest(predicate, left, right) => {
+                let left = self.expand_word(&left.value);
+                let right = self.expand_word(&right.value);
+                match predicate {
+                    Bp::StringExactlyMatchesString => left == right,
+                    Bp::StringDoesNotExactlyMatchString => left != right,
+                    Bp::StringContainsSubstring => left.contains(&right),
+                    Bp::LeftSortsBeforeRight => left < right,
+                    Bp::LeftSortsAfterRight => left > right,
+                    Bp::StringExactlyMatchesPattern => crate::expansion::glob_match(&left, &right),
+                    Bp::StringDoesNotExactlyMatchPattern => {
+                        !crate::expansion::glob_match(&left, &right)
+                    }
+                    Bp::ArithmeticEqualTo => arithmetic(&left) == arithmetic(&right),
+                    Bp::ArithmeticNotEqualTo => arithmetic(&left) != arithmetic(&right),
+                    Bp::ArithmeticLessThan => arithmetic(&left) < arithmetic(&right),
+                    Bp::ArithmeticLessThanOrEqualTo => arithmetic(&left) <= arithmetic(&right),
+                    Bp::ArithmeticGreaterThan => arithmetic(&left) > arithmetic(&right),
+                    Bp::ArithmeticGreaterThanOrEqualTo => arithmetic(&left) >= arithmetic(&right),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Whether a path exists in the virtual filesystem.
+    fn path_exists(&self, value: &str) -> bool {
+        self.resolve_path(value).is_ok_and(|path| {
+            self.os
+                .engine()
+                .lookup(Some(self.credentials.actor()), &path)
+                .is_ok()
+        })
     }
 
     /// Executes a compound command: groups, conditionals, and loops.
@@ -569,6 +692,40 @@ impl<'os> ShellCore<'os> {
                 terminal,
                 background,
             ),
+            CompoundCommand::ForClause(clause) => {
+                // `for name in values; do ...; done` (spec §29).
+                let mut last_status = ExitStatus::SUCCESS;
+                let mut terminal = terminal;
+                let values: Vec<String> = match &clause.values {
+                    Some(words) => words
+                        .iter()
+                        .map(|word| self.expand_word(&word.value))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                for value in values {
+                    self.environment.set(&clause.variable_name, value);
+                    let (body_status, returned) = self.execute_compound_list(
+                        &clause.body.0,
+                        stdin,
+                        stdout,
+                        stderr,
+                        terminal.take(),
+                        background,
+                    );
+                    terminal = returned;
+                    last_status = body_status;
+                    if self.loop_break {
+                        self.loop_break = false;
+                        break;
+                    }
+                    if self.loop_continue {
+                        self.loop_continue = false;
+                        continue;
+                    }
+                }
+                (last_status, terminal)
+            }
             CompoundCommand::Subshell(_) => {
                 let _ = stderr.write(
                     format!(
@@ -700,13 +857,19 @@ impl<'os> ShellCore<'os> {
         let mut assignments: Vec<(String, String)> = Vec::new();
         let mut stdin_redirect: Option<String> = None;
         let mut stdout_redirect: Option<(String, bool)> = None;
+        let mut stderr_redirect: Option<(String, bool)> = None;
+        let mut stderr_to_stdout = false;
+        let mut stdout_to_stderr = false;
 
         let collect = |item: &ast::CommandPrefixOrSuffixItem,
                        argv: &mut Vec<String>,
                        globs: &mut Vec<bool>,
                        assignments: &mut Vec<(String, String)>,
                        stdin_redirect: &mut Option<String>,
-                       stdout_redirect: &mut Option<(String, bool)>|
+                       stdout_redirect: &mut Option<(String, bool)>,
+                       stderr_redirect: &mut Option<(String, bool)>,
+                       stderr_to_stdout: &mut bool,
+                       stdout_to_stderr: &mut bool|
          -> Result<(), String> {
             match item {
                 ast::CommandPrefixOrSuffixItem::Word(word) => {
@@ -724,17 +887,31 @@ impl<'os> ShellCore<'os> {
                 }
                 ast::CommandPrefixOrSuffixItem::IoRedirect(io) => match io {
                     IoRedirect::File(fd, kind, target) => {
-                        let filename = match target {
-                            IoFileRedirectTarget::Filename(word) => Some(word.value.clone()),
-                            IoFileRedirectTarget::Fd(_) | IoFileRedirectTarget::Duplicate(_) => {
+                        match target {
+                            IoFileRedirectTarget::Duplicate(duplicate) => {
+                                // `2>&1` and `1>&2`: merge the streams.
+                                let duplicate = duplicate.value.parse::<u32>().unwrap_or(u32::MAX);
+                                match (fd, duplicate) {
+                                    (Some(2), 1) => *stderr_to_stdout = true,
+                                    (Some(1), 2) => *stdout_to_stderr = true,
+                                    (_, 0) => {
+                                        return Err("stdin duplication is not supported".to_owned());
+                                    }
+                                    _ => return Err("this redirection is not supported".to_owned()),
+                                }
+                                return Ok(());
+                            }
+                            IoFileRedirectTarget::Fd(_) => {
                                 return Err("fd redirections are not supported".to_owned());
                             }
                             IoFileRedirectTarget::ProcessSubstitution(_, _) => {
                                 return Err("process substitution is not supported".to_owned());
                             }
-                        };
-                        let Some(filename) = filename else {
-                            return Ok(());
+                            IoFileRedirectTarget::Filename(_) => {}
+                        }
+                        let filename = match target {
+                            IoFileRedirectTarget::Filename(word) => word.value.clone(),
+                            _ => unreachable!(),
                         };
                         match kind {
                             IoFileRedirectKind::Read if fd.is_none_or(|n| n == 0) => {
@@ -746,6 +923,12 @@ impl<'os> ShellCore<'os> {
                             IoFileRedirectKind::Append if fd.is_none_or(|n| n == 1) => {
                                 *stdout_redirect = Some((filename, true));
                             }
+                            IoFileRedirectKind::Write if fd.is_some_and(|n| n == 2) => {
+                                *stderr_redirect = Some((filename, false));
+                            }
+                            IoFileRedirectKind::Append if fd.is_some_and(|n| n == 2) => {
+                                *stderr_redirect = Some((filename, true));
+                            }
                             _ => return Err("this redirection is not supported".to_owned()),
                         }
                     }
@@ -753,12 +936,13 @@ impl<'os> ShellCore<'os> {
                         if fd.is_some_and(|n| n != 0) {
                             return Err("this redirection is not supported".to_owned());
                         }
-                        let content = if here.requires_expansion {
-                            expand_word(&here.doc.value, &self.environment)
+                        let content = here.doc.value.clone();
+                        let marker = if here.requires_expansion {
+                            "\0heredoc-expand:"
                         } else {
-                            here.doc.value.clone()
+                            "\0heredoc:"
                         };
-                        *stdin_redirect = Some(format!("\0heredoc:{content}\0"));
+                        *stdin_redirect = Some(format!("{marker}{content}\0"));
                     }
                     IoRedirect::HereString(fd, word) => {
                         if fd.is_some_and(|n| n != 0) {
@@ -787,6 +971,9 @@ impl<'os> ShellCore<'os> {
                     &mut assignments,
                     &mut stdin_redirect,
                     &mut stdout_redirect,
+                    &mut stderr_redirect,
+                    &mut stderr_to_stdout,
+                    &mut stdout_to_stderr,
                 ) {
                     result = Err(error);
                     break;
@@ -825,6 +1012,9 @@ impl<'os> ShellCore<'os> {
                         &mut assignments,
                         &mut stdin_redirect,
                         &mut stdout_redirect,
+                        &mut stderr_redirect,
+                        &mut stderr_to_stdout,
+                        &mut stdout_to_stderr,
                     ) {
                         result = Err(error);
                         break;
@@ -841,8 +1031,8 @@ impl<'os> ShellCore<'os> {
         // environment; otherwise they prefix the command's environment.
         if argv.is_empty() {
             for (name, value) in assignments {
-                self.environment
-                    .set(name, expand_word(&value, &self.environment));
+                let expanded = self.expand_word(&value);
+                self.environment.set(name, expanded);
             }
             return (ExitStatus::SUCCESS, terminal);
         }
@@ -851,7 +1041,8 @@ impl<'os> ShellCore<'os> {
         } else {
             let mut environment = self.environment.clone();
             for (name, value) in &assignments {
-                environment.set(name.clone(), expand_word(value, &self.environment));
+                let expanded = self.expand_word(value);
+                environment.set(name.clone(), expanded);
             }
             Some(environment)
         };
@@ -860,7 +1051,7 @@ impl<'os> ShellCore<'os> {
         let mut expanded_argv: Vec<String> = Vec::new();
         let mut expanded_globs: Vec<bool> = Vec::new();
         for (raw, glob) in argv.iter().zip(globs.iter()) {
-            let (expanded, contains_unquoted_glob) = expand_word_with_glob(raw, &self.environment);
+            let (expanded, contains_unquoted_glob) = self.expand_word_with_glob(raw);
             expanded_argv.push(expanded);
             expanded_globs.push(*glob && contains_unquoted_glob);
         }
@@ -905,9 +1096,15 @@ impl<'os> ShellCore<'os> {
         let mut input_is_redirected = false;
         if let Some(input_path) = stdin_redirect {
             if let Some(content) = heredoc_content(&input_path) {
+                let content = if heredoc_expands(&input_path) {
+                    self.expand_word(&String::from_utf8_lossy(&content))
+                        .into_bytes()
+                } else {
+                    content
+                };
                 input = Box::new(BytesInput::new(content));
             } else {
-                let expanded = expand_word(&input_path, &self.environment);
+                let expanded = self.expand_word(&input_path);
                 let path = match self.resolve_path(&expanded) {
                     Ok(path) => path,
                     Err(error) => {
@@ -952,8 +1149,26 @@ impl<'os> ShellCore<'os> {
         // the file. Builtins share this path, so `echo x > file` writes only
         // to the file (never to the caller's stdout).
         let has_redirect = stdout_redirect.is_some();
+        let has_stderr_redirect = stderr_redirect.is_some();
         let mut captured = BytesOutput::new();
-        let effective_stdout: &mut dyn Output = if has_redirect { &mut captured } else { stdout };
+        let mut captured_stderr = BytesOutput::new();
+        let mut captured_stdout = BytesOutput::new();
+        let effective_stdout: &mut dyn Output = if stdout_to_stderr {
+            &mut captured_stdout
+        } else if has_redirect {
+            &mut captured
+        } else {
+            stdout
+        };
+        // `2>&1` captures stderr into its own buffer and merges it into
+        // stdout's destination at write-back (a real terminal interleaves;
+        // the VM approximates by concatenation).
+        let effective_stderr: &mut dyn Output =
+            if stderr_to_stdout || has_stderr_redirect || stdout_to_stderr {
+                &mut captured_stderr
+            } else {
+                stderr
+            };
 
         // Functions and builtins first (spec §25: function → builtin →
         // external).
@@ -980,7 +1195,7 @@ impl<'os> ShellCore<'os> {
             &builtin_argv,
             effective_stdin,
             effective_stdout,
-            stderr,
+            effective_stderr,
         ) {
             if background {
                 // Builtins do not go through the runtime; record the job so
@@ -988,9 +1203,31 @@ impl<'os> ShellCore<'os> {
                 self.runtime
                     .record_background_job(final_argv.join(" "), name.clone());
             }
+            // `2>&1` merges stderr into stdout's destination; `1>&2` sends
+            // stdout to stderr.
+            if stderr_to_stdout && stderr_redirect.is_none() {
+                let merged = captured_stderr.bytes().to_vec();
+                if has_redirect {
+                    let _ = captured.write(&merged);
+                } else {
+                    let _ = stdout.write(&merged);
+                }
+            }
+            if stdout_to_stderr {
+                let merged = captured_stdout.bytes().to_vec();
+                let _ = stderr.write(&merged);
+            }
             if let Some((path_str, append)) = &stdout_redirect {
-                let expanded = expand_word(path_str, &self.environment);
+                let expanded = self.expand_word(path_str);
                 let bytes = captured.into_bytes();
+                if let Err(error) = self.write_redirect(&expanded, &bytes, *append) {
+                    let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
+                    return (ExitStatus::FAILURE, terminal);
+                }
+            }
+            if let Some((path_str, append)) = &stderr_redirect {
+                let expanded = self.expand_word(path_str);
+                let bytes = captured_stderr.into_bytes();
                 if let Err(error) = self.write_redirect(&expanded, &bytes, *append) {
                     let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
                     return (ExitStatus::FAILURE, terminal);
@@ -1063,7 +1300,7 @@ impl<'os> ShellCore<'os> {
                 environment,
                 effective_stdin,
                 effective_stdout,
-                stderr,
+                effective_stderr,
                 terminal,
             )
         } else {
@@ -1075,7 +1312,7 @@ impl<'os> ShellCore<'os> {
                 environment,
                 effective_stdin,
                 effective_stdout,
-                stderr,
+                effective_stderr,
                 terminal,
             )
         };
@@ -1087,9 +1324,29 @@ impl<'os> ShellCore<'os> {
             }
         };
 
+        if stderr_to_stdout && stderr_redirect.is_none() {
+            let merged = captured_stderr.bytes().to_vec();
+            if has_redirect {
+                let _ = captured.write(&merged);
+            } else {
+                let _ = stdout.write(&merged);
+            }
+        }
+        if stdout_to_stderr {
+            let merged = captured_stdout.bytes().to_vec();
+            let _ = stderr.write(&merged);
+        }
         if let Some((path_str, append)) = &stdout_redirect {
-            let expanded = expand_word(path_str, &self.environment);
+            let expanded = self.expand_word(path_str);
             let bytes = captured.into_bytes();
+            if let Err(error) = self.write_redirect(&expanded, &bytes, *append) {
+                let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
+                return (ExitStatus::FAILURE, returned_terminal);
+            }
+        }
+        if let Some((path_str, append)) = &stderr_redirect {
+            let expanded = self.expand_word(path_str);
+            let bytes = captured_stderr.into_bytes();
             if let Err(error) = self.write_redirect(&expanded, &bytes, *append) {
                 let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
                 return (ExitStatus::FAILURE, returned_terminal);
@@ -1261,7 +1518,7 @@ impl<'os> ShellCore<'os> {
         let mut matches = Vec::new();
         if let Ok(entries) = self.os.engine().list(actor, object) {
             for (name, _) in entries {
-                if glob_match(name.as_str(), file_pattern) {
+                if crate::expansion::glob_match(name.as_str(), file_pattern) {
                     let path = directory.join(&name);
                     let display = if directory_text.is_empty() {
                         name.as_str().to_owned()
@@ -1393,10 +1650,24 @@ impl<'os> ShellCore<'os> {
     // decides whether to delegate to these or implement its own semantics.
     // ------------------------------------------------------------------
 
-    /// The `cd` builtin: changes the working directory.
-    pub fn cd_to(&mut self, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
+    /// The `cd` builtin: changes the working directory, with `cd -`
+    /// returning to the previous directory (OLDPWD).
+    pub fn cd_to(
+        &mut self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
         let target = if argv.len() < 2 {
             self.environment.get("HOME").unwrap_or("/").to_owned()
+        } else if argv[1] == "-" {
+            match &self.previous_cwd {
+                Some(previous) => previous.to_string(),
+                None => {
+                    let _ = stderr.write(b"cd: OLDPWD not set\n");
+                    return ExitStatus::FAILURE;
+                }
+            }
         } else {
             argv[1].clone()
         };
@@ -1433,7 +1704,11 @@ impl<'os> ShellCore<'os> {
             return ExitStatus::FAILURE;
         }
 
-        self.cwd = path;
+        let previous = std::mem::replace(&mut self.cwd, path);
+        self.previous_cwd = Some(previous);
+        if argv.get(1).is_some_and(|argument| argument == "-") {
+            let _ = stdout.write(format!("{}\n", self.cwd).as_bytes());
+        }
         ExitStatus::SUCCESS
     }
 
@@ -1660,6 +1935,11 @@ impl<'os> ShellCore<'os> {
         self.execute(&source, stdin, stdout, stderr)
     }
 
+    /// The `:` null command: does nothing and succeeds.
+    pub fn null_command(&self) -> ExitStatus {
+        ExitStatus::SUCCESS
+    }
+
     /// The `clear` builtin: emits the terminal clear sequence (including
     /// the scrollback erase, like zsh's clear on macOS).
     pub fn clear_screen(&self, stdout: &mut dyn Output) -> ExitStatus {
@@ -1723,6 +2003,7 @@ fn compound_stdout_redirect(redirects: Option<&ast::RedirectList>) -> Option<(St
 fn heredoc_content(redirect: &str) -> Option<Vec<u8>> {
     redirect
         .strip_prefix("\0heredoc:")
+        .or_else(|| redirect.strip_prefix("\0heredoc-expand:"))
         .map(|content| content.trim_end_matches('\0').as_bytes().to_vec())
         .or_else(|| {
             redirect
@@ -1731,123 +2012,9 @@ fn heredoc_content(redirect: &str) -> Option<Vec<u8>> {
         })
 }
 
-/// Expands a word with quoting semantics, reporting whether it contains
-/// unquoted glob characters.
-fn expand_word_with_glob(raw: &str, environment: &Environment) -> (String, bool) {
-    let mut result = String::new();
-    let mut glob = false;
-    let mut index = 0;
-    let mut at_start = true;
-    let chars: Vec<char> = raw.chars().collect();
-    while index < chars.len() {
-        match chars[index] {
-            '\'' => {
-                index += 1;
-                while index < chars.len() && chars[index] != '\'' {
-                    result.push(chars[index]);
-                    index += 1;
-                }
-                index += 1;
-            }
-            '"' => {
-                index += 1;
-                while index < chars.len() && chars[index] != '"' {
-                    if chars[index] == '\\'
-                        && index + 1 < chars.len()
-                        && matches!(chars[index + 1], '$' | '`' | '"' | '\\')
-                    {
-                        result.push(chars[index + 1]);
-                        index += 2;
-                    } else if chars[index] == '$' {
-                        if let Some((value, consumed)) =
-                            expand_variable(&chars[index..], environment)
-                        {
-                            result.push_str(&value);
-                            index += consumed;
-                        } else {
-                            result.push(chars[index]);
-                            index += 1;
-                        }
-                    } else {
-                        result.push(chars[index]);
-                        index += 1;
-                    }
-                }
-                index += 1;
-            }
-            '\\' if index + 1 < chars.len() => {
-                result.push(chars[index + 1]);
-                index += 2;
-            }
-            '~' if at_start && (index + 1 == chars.len() || chars[index + 1] == '/') => {
-                result.push_str(environment.get("HOME").unwrap_or("/"));
-                index += 1;
-            }
-            '$' => {
-                if let Some((value, consumed)) = expand_variable(&chars[index..], environment) {
-                    result.push_str(&value);
-                    index += consumed;
-                } else {
-                    result.push(chars[index]);
-                    index += 1;
-                }
-            }
-            '*' | '?' | '[' | ']' => {
-                glob = true;
-                result.push(chars[index]);
-                index += 1;
-            }
-            ch => {
-                result.push(ch);
-                index += 1;
-            }
-        }
-        at_start = false;
-    }
-    (result, glob)
-}
-
-/// Expands a word with quoting semantics, discarding the glob marker.
-pub fn expand_word(raw: &str, environment: &Environment) -> String {
-    expand_word_with_glob(raw, environment).0
-}
-
-/// Expands `$VAR` or `${VAR}` at the start of `chars`.
-///
-/// Returns the value and the number of characters consumed, or `None` when
-/// `chars` does not start with a variable reference.
-fn expand_variable(chars: &[char], environment: &Environment) -> Option<(String, usize)> {
-    if chars.first() != Some(&'$') {
-        return None;
-    }
-    if chars.get(1) == Some(&'{') {
-        let end = chars.iter().position(|ch| *ch == '}')?;
-        if end <= 2 {
-            return None;
-        }
-        let name: String = chars[2..end].iter().collect();
-        let value = environment.get(&name).unwrap_or("").to_owned();
-        return Some((value, end + 1));
-    }
-    // Single-character special parameters like `$?` and `$$`.
-    if let Some(second) = chars.get(1)
-        && matches!(second, '?' | '$' | '!' | '#' | '*' | '@' | '-' | '0'..='9')
-    {
-        let name = second.to_string();
-        let value = environment.get(&name).unwrap_or("").to_owned();
-        return Some((value, 2));
-    }
-    let start = 1;
-    let mut end = start;
-    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
-        end += 1;
-    }
-    if end == start {
-        return None;
-    }
-    let name: String = chars[start..end].iter().collect();
-    let value = environment.get(&name).unwrap_or("").to_owned();
-    Some((value, end))
+/// Whether a here-document marker requests word expansion.
+fn heredoc_expands(redirect: &str) -> bool {
+    redirect.starts_with("\0heredoc-expand:")
 }
 
 /// Parses a job specification (`%1`, `1`, or `%name`).
@@ -1869,34 +2036,6 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
-/// Simple glob matching for `*` and `?`.
-fn glob_match(text: &str, pattern: &str) -> bool {
-    let text: Vec<char> = text.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    let (mut t, mut p) = (0, 0);
-    let (mut star, mut match_pos) = (None, 0);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            t += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            match_pos = t;
-            p += 1;
-        } else if let Some(s) = star {
-            p = s + 1;
-            match_pos += 1;
-            t = match_pos;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
 /// `assignment.name` string access across brush AST versions.
 trait AssignmentNameString {
     /// The assignment's variable name.
@@ -1912,4 +2051,9 @@ impl AssignmentNameString for ast::AssignmentName {
             }
         }
     }
+}
+
+/// Parses an arithmetic comparison operand; non-numeric operands read as 0.
+fn arithmetic(value: &str) -> i64 {
+    value.trim().parse::<i64>().unwrap_or(0)
 }
