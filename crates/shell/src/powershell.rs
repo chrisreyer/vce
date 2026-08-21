@@ -129,10 +129,23 @@ impl<'os> PowerShell<'os> {
         let mut stdin_source: Option<BytesInput> = None;
         let mut captured = BytesOutput::new();
         let mut stdout_redirect: Option<(String, bool)> = None;
+        // Whether the stage is a bare string expression (for example
+        // `"Hello, World!" > file.txt`), which PowerShell evaluates and
+        // outputs rather than treating as a command.
+        let mut string_expression = false;
+        let mut first_word_seen = false;
 
         let mut index = 0;
         while index < tokens.len() {
             let token = &tokens[index];
+            if !first_word_seen
+                && matches!(
+                    token.kind,
+                    TokenKind::StringLiteral | TokenKind::StringExpandable
+                )
+            {
+                string_expression = true;
+            }
             match token.kind {
                 TokenKind::Operator(_) if is_redirect(token, source) => {
                     // `>` / `>>` / `<` redirection.
@@ -160,6 +173,7 @@ impl<'os> PowerShell<'os> {
                 _ => {
                     if let Some(word) = word_text(token, source, &self.environment) {
                         argv.push(word);
+                        first_word_seen = true;
                     }
                 }
             }
@@ -169,6 +183,24 @@ impl<'os> PowerShell<'os> {
         if argv.is_empty() {
             return ExitStatus::SUCCESS;
         }
+
+        // A bare string expression evaluates to its value: joined with
+        // spaces and written to the output (or the redirect target).
+        if string_expression {
+            let value = argv.join(" ");
+            if let Some((path, append)) = stdout_redirect {
+                if let Err(error) =
+                    self.write_redirect(&path, format!("{value}\n").as_bytes(), append)
+                {
+                    let _ = stderr.write(format!("{error}\n").as_bytes());
+                    return ExitStatus::FAILURE;
+                }
+            } else {
+                let _ = stdout.write(format!("{value}\n").as_bytes());
+            }
+            return ExitStatus::SUCCESS;
+        }
+
         let command = argv[0].clone();
         let effective_stdin: &mut dyn Input = match &mut stdin_source {
             Some(input) => input,

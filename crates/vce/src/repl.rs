@@ -271,7 +271,12 @@ impl<'os> InteractiveSession<'os> {
         if word.is_empty() {
             return;
         }
-        let (directory, prefix) = match word.rfind('/') {
+        let separator = if self.shell.name() == "powershell" {
+            "\\"
+        } else {
+            "/"
+        };
+        let (directory, prefix) = match word.rfind(separator) {
             Some(slash) => (word[..slash].to_owned(), word[slash + 1..].to_owned()),
             None => (String::new(), word.clone()),
         };
@@ -333,7 +338,7 @@ impl<'os> InteractiveSession<'os> {
                 })
                 .unwrap_or(false);
             if is_directory {
-                format!("{name}/")
+                format!("{name}{separator}")
             } else {
                 name
             }
@@ -343,7 +348,7 @@ impl<'os> InteractiveSession<'os> {
         let replacement = if directory.is_empty() {
             completed
         } else {
-            format!("{directory}/{completed}")
+            format!("{directory}{separator}{completed}")
         };
         buffer.truncate(word_start);
         buffer.extend(replacement.chars());
@@ -425,20 +430,30 @@ impl<'os> InteractiveSession<'os> {
 
     /// Repaints the prompt line after an edit.
     fn redraw_prompt_line(&mut self, text: &str) {
-        // Erase the current line in the model and re-write it.
+        // Erase the whole prompt region — including rows the prompt text
+        // wrapped across — then re-write it, so wide input never leaves
+        // stale fragments behind (spec §31: screen state stays coherent).
         let model = self.terminal.model();
         let mut model = model.lock().expect("model lock poisoned");
-        let (row, _) = model.visible_screen().cursor();
-        model.visible_screen_mut().move_cursor(row, 0);
-        model
-            .visible_screen_mut()
-            .erase(terminal::screen::EraseMode::WholeLine);
         let prompt = if self.continuing {
             "> ".to_owned()
         } else {
             self.shell.prompt(&self.hostname())
         };
-        model.write(format!("{prompt}{text}").as_bytes());
+        let full = format!("{prompt}{text}");
+        let cols = usize::from(model.visible_screen().size().cols).max(1);
+        let rows = full.chars().count().div_ceil(cols).max(1);
+        let (cursor_row, _) = model.visible_screen().cursor();
+        let first_row = (usize::from(cursor_row) + 1).saturating_sub(rows).max(0) as u16;
+        for offset in 0..rows {
+            let clear_row = first_row + u16::try_from(offset).unwrap_or(0);
+            model.visible_screen_mut().move_cursor(clear_row, 0);
+            model
+                .visible_screen_mut()
+                .erase(terminal::screen::EraseMode::WholeLine);
+        }
+        model.visible_screen_mut().move_cursor(first_row, 0);
+        model.write(full.as_bytes());
         drop(model);
         self.render();
     }
