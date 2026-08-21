@@ -358,7 +358,7 @@ impl<'os> PowerShell<'os> {
             "get-childitem" => Some(self.builtin_ls(argv, stdout, stderr)),
             "get-content" => Some(self.builtin_cat(argv, stdout, stderr)),
             "write-output" => Some(self.builtin_echo(argv, stdout)),
-            "clear-host" => Some(ExitStatus::SUCCESS),
+            "clear-host" => Some(self.builtin_clear_host(stdout)),
             "get-alias" => Some(self.builtin_get_alias(argv, stdout, stderr)),
             "set-alias" => Some(self.builtin_set_alias(argv, stdout, stderr)),
             "get-history" => Some(self.builtin_history(stdout)),
@@ -423,6 +423,15 @@ impl<'os> PowerShell<'os> {
                 ExitStatus::FAILURE
             }
         }
+    }
+
+    /// `Clear-Host`: clears the terminal screen (`cls`, `clear`).
+    ///
+    /// Writes the standard clear sequence; the terminal model interprets it
+    /// and the screen is redrawn empty.
+    fn builtin_clear_host(&self, stdout: &mut dyn Output) -> ExitStatus {
+        let _ = stdout.write(b"\x1b[3J\x1b[H\x1b[2J");
+        ExitStatus::SUCCESS
     }
 
     /// `Get-Alias`: lists the session's aliases (all, or by name).
