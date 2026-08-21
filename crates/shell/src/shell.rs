@@ -49,6 +49,11 @@ pub trait Shell {
     /// the equivalent by the application).
     fn prompt(&self, hostname: &str) -> String;
 
+    /// The banner printed before the first prompt, or `None` when the
+    /// shell prints none. Unix shells print the `Last login` line;
+    /// PowerShell prints its copyright banner.
+    fn banner(&self) -> Option<String>;
+
     /// Reports the terminal size, exported as `COLUMNS`/`LINES` so commands
     /// (for example `ls`) lay out against the live console width.
     ///

@@ -109,13 +109,12 @@ impl<'os> InteractiveSession<'os> {
         }
         self.sync_terminal_size();
 
-        // A login line in the model, mirroring what real Unix systems print
-        // before the first prompt (the virtual clock carries the boot time).
-        let login_line = format!(
-            "Last login: {} on ttys000\r\n",
-            format_last_login(self.shell.boot_time())
-        );
-        self.terminal.write(login_line.as_bytes());
+        // The shell's banner (the `Last login` line on Unix, PowerShell's
+        // copyright banner on Windows) before the first prompt.
+        if let Some(banner) = self.shell.banner() {
+            let banner = banner.replace('\n', "\r\n");
+            self.terminal.write(banner.as_bytes());
+        }
         self.render();
 
         loop {
@@ -474,52 +473,6 @@ enum EditAction {
     Exit,
     /// Nothing to do.
     Ignore,
-}
-
-/// Formats a virtual timestamp as a Unix-style "Last login" line, for
-/// example `Fri Aug 21 01:16:56`.
-///
-/// Converts nanoseconds since the Unix epoch into civil time using the
-/// standard days-to-civil algorithm, so no date library is needed.
-fn format_last_login(timestamp: engine::Timestamp) -> String {
-    let seconds = timestamp.as_nanos() / 1_000_000_000;
-    let days = seconds / 86_400;
-    let seconds_of_day = seconds % 86_400;
-
-    let z = i64::try_from(days).unwrap_or(0);
-    let (year, month, day) = civil_from_days(z);
-    let weekday = WEEKDAYS[usize::try_from((z + 4).rem_euclid(7)).unwrap_or(0)];
-    let month_name = MONTHS[(month - 1) as usize];
-    let _year = year;
-
-    let hour = seconds_of_day / 3600;
-    let minute = (seconds_of_day % 3600) / 60;
-    let second = seconds_of_day % 60;
-
-    format!("{weekday} {month_name} {day:02} {hour:02}:{minute:02}:{second:02}")
-}
-
-/// The weekday names, indexed by `(days_since_epoch + 4) mod 7`.
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// The month names.
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Converts days since the Unix epoch to `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
 }
 
 /// Edits the prompt input buffer from a virtual key event.

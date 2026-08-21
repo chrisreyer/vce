@@ -486,6 +486,15 @@ impl<'os> crate::Shell for PowerShell<'os> {
         &self.cwd
     }
 
+    fn banner(&self) -> Option<String> {
+        // The classic Windows PowerShell startup banner (hidden by
+        // `-NoLogo` in the real shell).
+        Some(
+            "Windows PowerShell\nCopyright (C) Microsoft Corporation. All rights reserved.\n"
+                .to_owned(),
+        )
+    }
+
     fn prompt(&self, hostname: &str) -> String {
         let _ = hostname;
         format!("PS {}> ", self.display_path(&self.cwd))

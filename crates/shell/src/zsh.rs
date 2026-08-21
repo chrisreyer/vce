@@ -482,6 +482,13 @@ impl<'os> crate::Shell for Zsh<'os> {
         self.core.cwd()
     }
 
+    fn banner(&self) -> Option<String> {
+        Some(format!(
+            "Last login: {} on ttys000\n",
+            crate::core::format_login_line(self.core.os().boot_time())
+        ))
+    }
+
     fn prompt(&self, hostname: &str) -> String {
         // Zsh abbreviates the home directory to `~` in the prompt.
         let home = self.core.credentials().user().home();

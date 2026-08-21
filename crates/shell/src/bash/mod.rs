@@ -353,6 +353,13 @@ impl<'os> crate::Shell for Bash<'os> {
         )
     }
 
+    fn banner(&self) -> Option<String> {
+        Some(format!(
+            "Last login: {} on ttys000\n",
+            crate::core::format_login_line(self.core.os().boot_time())
+        ))
+    }
+
     fn set_terminal_size(&mut self, rows: u16, cols: u16) {
         self.core.set_terminal_size(rows, cols);
     }
