@@ -632,6 +632,21 @@ fn split_pipeline(tokens: &[Token]) -> Vec<Vec<Token>> {
     stages
 }
 
+/// Normalizes a Windows path argument to the engine's slash form: backslash
+/// separators become slashes, a drive prefix (`C:`) is dropped, and
+/// trailing separators are stripped.
+fn normalize_path_argument(argument: &str) -> String {
+    let mut normalized = argument.replace('\\', "/");
+    // Drop a drive prefix like `C:` (any letter).
+    if normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        normalized.drain(..2);
+    }
+    normalized.trim_end_matches('/').to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,19 +736,4 @@ mod tests {
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(shell.cwd().to_string(), "/Users/demo/Desktop");
     }
-}
-
-/// Normalizes a Windows path argument to the engine's slash form: backslash
-/// separators become slashes, a drive prefix (`C:`) is dropped, and
-/// trailing separators are stripped.
-fn normalize_path_argument(argument: &str) -> String {
-    let mut normalized = argument.replace('\\', "/");
-    // Drop a drive prefix like `C:` (any letter).
-    if normalized.len() >= 2
-        && normalized.as_bytes()[0].is_ascii_alphabetic()
-        && normalized.as_bytes()[1] == b':'
-    {
-        normalized.drain(..2);
-    }
-    normalized.trim_end_matches('/').to_owned()
 }
