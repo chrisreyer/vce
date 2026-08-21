@@ -71,9 +71,7 @@ impl Net {
             .iter()
             .find(|user| user.name().eq_ignore_ascii_case(target))
         else {
-            let _ = context
-                .stderr
-                .write(format!("The user name could not be found.\n").as_bytes());
+            let _ = context.stderr.write(b"The user name could not be found.\n");
             return Ok(ExitStatus::FAILURE);
         };
         let _ = context.stdout.write(
@@ -116,7 +114,7 @@ impl Net {
         else {
             let _ = context
                 .stderr
-                .write(format!("The group name could not be found.\n").as_bytes());
+                .write(b"The group name could not be found.\n");
             return Ok(ExitStatus::FAILURE);
         };
         let _ = context.stdout.write(
