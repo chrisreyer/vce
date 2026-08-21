@@ -64,6 +64,12 @@ pub struct ShellDialect {
     pub command_not_found: fn(&str) -> String,
     /// The builtin dispatcher for this shell.
     pub run_builtin: BuiltinRunner,
+    /// The system-wide startup file this shell sources at session start
+    /// (for example `/etc/zshrc`), or an empty string when none.
+    pub system_rc: &'static str,
+    /// The user startup file name inside the home directory (for example
+    /// `.zshrc`), or an empty string when none.
+    pub user_rc: &'static str,
 }
 
 /// A marker binding the shell installs on the interpreter paths (`/bin/sh`,
@@ -210,6 +216,40 @@ impl<'os> ShellCore<'os> {
     pub fn set_terminal_size(&mut self, rows: u16, cols: u16) {
         self.environment.set("COLUMNS", cols.to_string());
         self.environment.set("LINES", rows.to_string());
+    }
+
+    /// Sources the dialect's startup files (system-wide then per-user),
+    /// so aliases, functions, and variables from real rc files exist in
+    /// every session. Missing files are simply skipped, as real shells do.
+    pub fn source_startup_files(&mut self) {
+        let mut paths: Vec<String> = Vec::new();
+        if !self.dialect.system_rc.is_empty() {
+            paths.push(self.dialect.system_rc.to_owned());
+        }
+        if !self.dialect.user_rc.is_empty()
+            && let Some(home) = self.environment.get("HOME")
+        {
+            let user_rc = format!("{home}/{}", self.dialect.user_rc);
+            paths.push(user_rc);
+        }
+        let actor = Some(self.credentials.actor());
+        let engine = self.os.engine();
+        for path in paths {
+            let Ok(path) = path.parse::<engine::VirtualPath>() else {
+                continue;
+            };
+            let Some(object) = engine.lookup(actor, &path).ok() else {
+                continue;
+            };
+            let Some(bytes) = engine.read(actor, object).ok().flatten() else {
+                continue;
+            };
+            let source = String::from_utf8_lossy(&bytes).into_owned();
+            let mut stdin = engine::BytesInput::new(Vec::new());
+            let mut stdout = engine::BytesOutput::new();
+            let mut stderr = engine::BytesOutput::new();
+            let _ = self.execute(&source, &mut stdin, &mut stdout, &mut stderr);
+        }
     }
 
     /// Binds this shell as the interpreter for `/bin/sh`, `/bin/bash`, and

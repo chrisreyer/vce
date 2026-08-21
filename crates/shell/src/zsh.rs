@@ -37,6 +37,8 @@ impl<'os> Zsh<'os> {
         // Scripts run through this shell, not a separate interpreter
         // (spec §30).
         core.install_shell_bindings();
+        // Startup files define the session's aliases and functions.
+        core.source_startup_files();
         Ok(Self { core })
     }
 }
@@ -47,6 +49,8 @@ fn zsh_dialect() -> ShellDialect {
         name: "zsh",
         command_not_found: |name| format!("zsh: command not found: {name}\n"),
         run_builtin: zsh_run_builtin,
+        system_rc: "/etc/zshrc",
+        user_rc: ".zshrc",
     }
 }
 

@@ -272,6 +272,22 @@ fn macos_layout(
         ),
         Entry::directory("/System/Applications", FileMode::DIR_755, "root", "wheel"),
         Entry::directory("/cores", FileMode::DIR_755, "root", "wheel"),
+        // System-wide shell startup files, like a real macOS (spec §24):
+        // every interactive session sources these before the prompt.
+        Entry::file(
+            "/etc/zshrc",
+            FileMode::FILE_644,
+            "root",
+            "wheel",
+            "# System-wide profile for interactive zsh(1) shells (virtual).\n             # Keep command history in the home directory, like macOS.\n             HISTFILE=$HOME/.zsh_history\n             HISTSIZE=2000\n             SAVEHIST=1000\n",
+        ),
+        Entry::file(
+            "/etc/bashrc",
+            FileMode::FILE_644,
+            "root",
+            "wheel",
+            "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n             PS1='\\h:\\W \\u\\$ '\n",
+        ),
     ];
     if let Some(user) = standard_user {
         entries.push(Entry::directory(
@@ -298,6 +314,15 @@ fn macos_layout(
                 "staff",
             ));
         }
+        // The user's shell profile: the mac-idiomatic aliases (a typical
+        // macOS zsh setup aliases ls this way).
+        entries.push(Entry::file(
+            &format!("/Users/{user}/.zshrc"),
+            FileMode::FILE_644,
+            user,
+            "staff",
+            "# Default user profile (virtual).\n             alias ls='ls -G'\n             alias ll='ls -lG'\n             alias la='ls -aG'\n             alias l='ls -G'\n",
+        ));
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries

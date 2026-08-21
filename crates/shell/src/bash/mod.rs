@@ -37,6 +37,8 @@ impl<'os> Bash<'os> {
         // Scripts run through this shell, not a separate interpreter
         // (spec §30).
         core.install_shell_bindings();
+        // Startup files define the session's aliases and functions.
+        core.source_startup_files();
         Ok(Self { core })
     }
 }
@@ -47,6 +49,8 @@ fn bash_dialect() -> ShellDialect {
         name: "bash",
         command_not_found: |name| format!("bash: {name}: command not found\n"),
         run_builtin: bash_run_builtin,
+        system_rc: "/etc/bashrc",
+        user_rc: ".bashrc",
     }
 }
 

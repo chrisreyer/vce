@@ -258,6 +258,15 @@ fn linux_layout(
         Entry::directory("/tmp", FileMode::DIR_1777, "root", "root"),
         Entry::directory("/var", FileMode::DIR_755, "root", "root"),
         Entry::directory("/var/log", FileMode::DIR_755, "root", "root"),
+        // System-wide bash startup file (Ubuntu-style): sourced by every
+        // interactive session before the prompt (spec §24).
+        Entry::file(
+            "/etc/bash.bashrc",
+            FileMode::FILE_644,
+            "root",
+            "root",
+            "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n",
+        ),
         Entry::directory("/var/tmp", FileMode::DIR_1777, "root", "root"),
         Entry::directory("/var/lib", FileMode::DIR_755, "root", "root"),
         Entry::directory("/var/cache", FileMode::DIR_755, "root", "root"),
@@ -297,6 +306,20 @@ fn linux_layout(
                 user,
             ));
         }
+        // The user's shell profile with the Ubuntu default aliases.
+        entries.push(Entry::file(
+            &format!("/home/{user}/.bashrc"),
+            FileMode::FILE_644,
+            user,
+            user,
+            "# ~/.bashrc: executed by bash(1) for interactive shells (virtual).\n\
+             if [ -x /usr/bin/dircolors ]; then\n\
+                 alias ls='ls --color=auto'\n\
+             fi\n\
+             alias ll='ls -alF'\n\
+             alias la='ls -A'\n\
+             alias l='ls -CF'\n",
+        ));
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries
