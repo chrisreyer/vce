@@ -62,6 +62,16 @@ impl AuthorizationResult {
     }
 }
 
+/// The context of an object's parent, for policies that decide operations
+/// against the parent directory (for example Unix move/delete rules).
+#[derive(Clone, Debug)]
+pub struct ParentReference<'a> {
+    /// The parent object.
+    pub object: ObjectId,
+    /// The parent's metadata.
+    pub metadata: &'a Metadata,
+}
+
 /// A request to authorize an operation.
 #[derive(Clone, Debug)]
 pub struct AuthorizationRequest<'a> {
@@ -73,6 +83,12 @@ pub struct AuthorizationRequest<'a> {
     pub object: ObjectId,
     /// The target object's metadata, for the policy to inspect.
     pub metadata: &'a Metadata,
+    /// The target object's parent, when it has one.
+    ///
+    /// Policies may inspect it to implement parent-directory semantics (for
+    /// example write access on the containing directory for moves and
+    /// deletions).
+    pub parent: Option<ParentReference<'a>>,
 }
 
 /// A policy that decides whether operations are allowed.

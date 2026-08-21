@@ -32,16 +32,22 @@
 //! | `create_detached_namespace`     | [`Operation::Create`] | the root (pseudo-parent) |
 //! | `read`, `lookup`, `metadata`, `list`, `children`, `parent`, `size` | [`Operation::Read`] | the object itself |
 //! | `write`                         | [`Operation::Write`]  | the object itself      |
-//! | `move_object`, `detach_object`, `attach_object` | [`Operation::Move`] | the object itself |
-//! | `copy_object`                   | [`Operation::Copy`]   | the object itself      |
+//! | `move_object`                   | [`Operation::Move`] on the object, then [`Operation::Create`] on the destination directory | both |
+//! | `detach_object`                 | [`Operation::Move`] | the object itself      |
+//! | `attach_object`                 | [`Operation::Move`] on the object, then [`Operation::Create`] on the destination directory | both |
+//! | `copy_object`                   | [`Operation::Copy`] on the object, then [`Operation::Create`] on the destination directory | both |
 //! | `delete`                        | [`Operation::Delete`] | the object itself      |
 //! | `set_owner`                     | [`Operation::ChangeOwner`] | the object itself |
-//! | `set_authorization`, `update_metadata`, `touch` | [`Operation::ChangeMetadata`] | the object itself |
+//! | `set_authorization`, `set_permissions`, `set_group`, `update_metadata`, `touch` | [`Operation::ChangeMetadata`] | the object itself |
+//!
+//! Every request carries the target object's parent context (when it has
+//! one), so policies can implement parent-directory semantics (for example
+//! Unix write-on-parent rules for move/delete and sticky directories).
 //!
 //! The default policy is [`PermissivePolicy`]; the OS layer installs a real
 //! one.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::core::metadata::{Metadata, MetadataPatch, Name};
@@ -101,20 +107,31 @@ pub struct CreateOptions {
 
 /// The virtual computing Engine: state, events, authorization, and time.
 pub struct Engine {
-    store: Mutex<ObjectStore>,
-    bus: Mutex<EventBus>,
-    policy: Box<dyn AuthorizationPolicy>,
-    clock: Box<dyn Clock>,
+    store: Arc<Mutex<ObjectStore>>,
+    bus: Arc<Mutex<EventBus>>,
+    policy: Arc<dyn AuthorizationPolicy>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Clone for Engine {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            bus: Arc::clone(&self.bus),
+            policy: Arc::clone(&self.policy),
+            clock: Arc::clone(&self.clock),
+        }
+    }
 }
 
 impl Engine {
     /// Creates an Engine with the given authorization policy and clock.
     pub fn new(policy: Box<dyn AuthorizationPolicy>, clock: Box<dyn Clock>) -> Self {
         Self {
-            store: Mutex::new(ObjectStore::new()),
-            bus: Mutex::new(EventBus::new()),
-            policy,
-            clock,
+            store: Arc::new(Mutex::new(ObjectStore::new())),
+            bus: Arc::new(Mutex::new(EventBus::new())),
+            policy: Arc::from(policy),
+            clock: Arc::from(clock),
         }
     }
 
@@ -427,6 +444,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Appends to a file's content (spec §6).
+    ///
+    /// If the file is metadata-only, it becomes content-bearing. Appending to
+    /// a directory is an error.
+    pub fn append(
+        &self,
+        actor: Option<ActorId>,
+        file: ObjectId,
+        content: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.authorize(actor, Operation::Write, file)?;
+        let now = self.now();
+        let event = {
+            let mut store = self.store.lock().expect("store lock poisoned");
+            let data = store.get_mut(file).ok_or(Error::ObjectNotFound(file))?;
+            match &mut data.kind {
+                ObjectKind::File { content: target } => match target {
+                    Some(existing) => existing.extend(content),
+                    None => *target = Some(content),
+                },
+                ObjectKind::Directory => return Err(Error::NotAFile(file)),
+            }
+            data.metadata.set_modified(now);
+            ObjectEvent::new(EventType::ObjectWritten, file, actor, now)
+        };
+        self.dispatch(event);
+        Ok(())
+    }
+
     /// Updates an object's modified and accessed timestamps.
     pub fn touch(&self, actor: Option<ActorId>, object: ObjectId) -> Result<(), Error> {
         self.authorize(actor, Operation::ChangeMetadata, object)?;
@@ -446,7 +492,9 @@ impl Engine {
     ///
     /// `new_name` renames the object; otherwise the name is kept. Moving an
     /// object into itself or one of its descendants is rejected. The root
-    /// cannot be moved.
+    /// cannot be moved. The move is authorized twice: [`Operation::Move`]
+    /// against the object (so the policy can enforce parent-directory
+    /// rules) and [`Operation::Create`] against the destination directory.
     pub fn move_object(
         &self,
         actor: Option<ActorId>,
@@ -455,6 +503,7 @@ impl Engine {
         new_name: Option<Name>,
     ) -> Result<(), Error> {
         self.authorize(actor, Operation::Move, object)?;
+        self.authorize(actor, Operation::Create, destination)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
@@ -531,6 +580,9 @@ impl Engine {
     }
 
     /// Attaches a detached object as a child of `destination`.
+    ///
+    /// Authorized as [`Operation::Move`] against the object and
+    /// [`Operation::Create`] against the destination directory.
     pub fn attach_object(
         &self,
         actor: Option<ActorId>,
@@ -538,6 +590,7 @@ impl Engine {
         destination: ObjectId,
     ) -> Result<(), Error> {
         self.authorize(actor, Operation::Move, object)?;
+        self.authorize(actor, Operation::Create, destination)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
@@ -573,7 +626,9 @@ impl Engine {
     ///
     /// The copy receives a fresh identity and faithfully clones the source's
     /// metadata. Copying an object into itself or one of its descendants is
-    /// rejected. The root may be copied.
+    /// rejected. The root may be copied. Authorized as [`Operation::Copy`]
+    /// against the object and [`Operation::Create`] against the destination
+    /// directory.
     pub fn copy_object(
         &self,
         actor: Option<ActorId>,
@@ -582,6 +637,7 @@ impl Engine {
         name: Name,
     ) -> Result<ObjectId, Error> {
         self.authorize(actor, Operation::Copy, object)?;
+        self.authorize(actor, Operation::Create, destination)?;
         let mut chain = EventChain::new(actor, self.now());
         let new_id = {
             let mut store = self.store.lock().expect("store lock poisoned");
@@ -656,6 +712,102 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets an object's permissions (generic, e.g., Unix mode bits).
+    ///
+    /// This is a convenience wrapper around [`Self::set_authorization`] that
+    /// emits [`EventType::PermissionsChanged`] so observers filtering for
+    /// permission changes (spec §11) are notified.
+    pub fn set_permissions(
+        &self,
+        actor: Option<ActorId>,
+        object: ObjectId,
+        authorization: AuthorizationData,
+    ) -> Result<(), Error> {
+        self.authorize(actor, Operation::ChangeMetadata, object)?;
+        let now = self.now();
+        let event = {
+            let mut store = self.store.lock().expect("store lock poisoned");
+            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
+            data.metadata.set_authorization(authorization);
+            ObjectEvent::new(EventType::PermissionsChanged, object, actor, now)
+        };
+        self.dispatch(event);
+        Ok(())
+    }
+
+    /// Sets an object's group (generic).
+    ///
+    /// Emits [`EventType::GroupChanged`] for observers filtering for group
+    /// changes (spec §11).
+    pub fn set_group(
+        &self,
+        actor: Option<ActorId>,
+        object: ObjectId,
+        authorization: AuthorizationData,
+    ) -> Result<(), Error> {
+        self.authorize(actor, Operation::ChangeMetadata, object)?;
+        let now = self.now();
+        let event = {
+            let mut store = self.store.lock().expect("store lock poisoned");
+            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
+            data.metadata.set_authorization(authorization);
+            ObjectEvent::new(EventType::GroupChanged, object, actor, now)
+        };
+        self.dispatch(event);
+        Ok(())
+    }
+
+    /// Atomically sets owner and authorization in one mutation.
+    ///
+    /// When `owner` is `Some`, [`Operation::ChangeOwner`] is checked; when
+    /// `authorization` is `Some`, [`Operation::ChangeMetadata`] is checked.
+    /// All changes are applied under one store lock and their events are
+    /// dispatched as a single chain before returning.
+    ///
+    /// The engine does not interpret authorization data, so it cannot choose
+    /// the event type; the caller names the semantic ([`EventType::GroupChanged`],
+    /// [`EventType::PermissionsChanged`], or [`EventType::AuthorizationChanged`])
+    /// and the engine emits exactly that event when authorization data is set.
+    pub fn set_owner_and_authorization(
+        &self,
+        actor: Option<ActorId>,
+        object: ObjectId,
+        owner: Option<Option<ActorId>>,
+        authorization: Option<AuthorizationData>,
+        authorization_event: EventType,
+    ) -> Result<(), Error> {
+        // Authorize each part.
+        if owner.is_some() {
+            self.authorize(actor, Operation::ChangeOwner, object)?;
+        }
+        if authorization.is_some() {
+            self.authorize(actor, Operation::ChangeMetadata, object)?;
+        }
+        let now = self.now();
+        let mut chain = EventChain::new(actor, now);
+        {
+            let mut store = self.store.lock().expect("store lock poisoned");
+            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
+            if let Some(owner) = owner {
+                data.metadata.set_owner(owner);
+                chain.events.push(ObjectEvent::new(
+                    EventType::OwnerChanged,
+                    object,
+                    actor,
+                    now,
+                ));
+            }
+            if let Some(authorization) = authorization {
+                data.metadata.set_authorization(authorization);
+                chain
+                    .events
+                    .push(ObjectEvent::new(authorization_event, object, actor, now));
+            }
+        }
+        self.dispatch_chain(chain);
+        Ok(())
+    }
+
     /// Applies a metadata patch atomically.
     pub fn update_metadata(
         &self,
@@ -710,15 +862,22 @@ impl Engine {
         object: ObjectId,
     ) -> Result<(), Error> {
         let store = self.store.lock().expect("store lock poisoned");
-        let metadata = &store
-            .get(object)
-            .ok_or(Error::ObjectNotFound(object))?
-            .metadata;
+        let data = store.get(object).ok_or(Error::ObjectNotFound(object))?;
+        let parent = data
+            .parent
+            .and_then(|parent_id| store.get(parent_id))
+            .map(
+                |parent_data| crate::security::authorization::ParentReference {
+                    object: parent_data.id,
+                    metadata: &parent_data.metadata,
+                },
+            );
         let request = AuthorizationRequest {
             actor,
             operation,
             object,
-            metadata,
+            metadata: &data.metadata,
+            parent,
         };
         match self.policy.authorize(&request) {
             AuthorizationResult::Allowed => Ok(()),

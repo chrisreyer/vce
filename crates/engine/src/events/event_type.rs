@@ -20,6 +20,10 @@ pub enum EventType {
     MetadataChanged,
     /// An object's authorization data changed.
     AuthorizationChanged,
+    /// An object's permissions changed (e.g., Unix mode bits).
+    PermissionsChanged,
+    /// An object's group changed.
+    GroupChanged,
     /// An object's owner changed.
     OwnerChanged,
     /// An object was attached to the tree (was detached, now has a parent).

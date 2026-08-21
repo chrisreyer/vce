@@ -9,6 +9,16 @@ use crate::screen::{Cell, EraseMode, ScreenBuffer, Size, Style};
 /// The maximum number of scrollback lines retained.
 pub const SCROLLBACK_LIMIT: usize = 2000;
 
+/// The input mode of the terminal (spec §34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputMode {
+    /// Line-oriented canonical input (shell).
+    #[default]
+    Canonical,
+    /// Raw/immediate input (man, nano, vim).
+    Raw,
+}
+
 /// The interactive terminal facade consumed by the Shell and interactive
 /// programs.
 ///
@@ -34,6 +44,12 @@ pub trait Terminal {
     /// Leaves the alternate screen buffer, restoring the main screen.
     fn leave_alternate_screen(&mut self);
 
+    /// The current input mode.
+    fn input_mode(&self) -> InputMode;
+
+    /// Sets the input mode.
+    fn set_input_mode(&mut self, mode: InputMode);
+
     /// Flushes any buffered output.
     fn flush(&mut self);
 }
@@ -56,6 +72,7 @@ pub struct TerminalModel {
     saved_cursor: (u16, u16),
     keys: KeyQueue,
     parser: AnsiParser,
+    input_mode: InputMode,
     version: u64,
 }
 
@@ -73,6 +90,7 @@ impl TerminalModel {
             saved_cursor: (0, 0),
             keys: KeyQueue::new(),
             parser: AnsiParser::new(),
+            input_mode: InputMode::Canonical,
             version: 0,
         }
     }
@@ -181,15 +199,17 @@ impl TerminalModel {
                 self.version += 1;
             }
             Op::LineFeed => {
+                // Real terminals translate line feed to CR+LF (ONLCR), so
+                // output written as `"text\n"` continues at the left edge.
                 let mut dropped = Vec::new();
                 {
                     let buffer = self.active();
-                    let (row, col) = buffer.cursor();
+                    let (row, _) = buffer.cursor();
                     if row + 1 >= buffer.size().rows {
-                        buffer.move_cursor(buffer.size().rows - 1, col);
+                        buffer.move_cursor(buffer.size().rows - 1, 0);
                         dropped = buffer.scroll_up();
                     } else {
-                        buffer.move_cursor(row + 1, col);
+                        buffer.move_cursor(row + 1, 0);
                     }
                 }
                 self.capture_scrollback(dropped);
@@ -271,6 +291,15 @@ impl Terminal for TerminalModel {
 
     fn leave_alternate_screen(&mut self) {
         self.apply(Op::LeaveAlternate);
+    }
+
+    fn input_mode(&self) -> InputMode {
+        self.input_mode
+    }
+
+    fn set_input_mode(&mut self, mode: InputMode) {
+        self.input_mode = mode;
+        self.version += 1;
     }
 
     fn flush(&mut self) {}

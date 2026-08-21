@@ -19,7 +19,11 @@ pub struct DetachedNamespace {
 }
 
 impl DetachedNamespace {
-    pub(crate) fn new(id: ObjectId) -> Self {
+    /// Wraps an object id as a namespace handle.
+    ///
+    /// The OS layer uses this to hold namespaces it created (or that were
+    /// created lazily) without re-querying the Engine.
+    pub fn new(id: ObjectId) -> Self {
         Self { id }
     }
 

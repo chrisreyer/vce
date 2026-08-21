@@ -97,18 +97,28 @@ pub struct ScreenBuffer {
     cells: Vec<Cell>,
     cursor_row: u16,
     cursor_col: u16,
+    /// Whether the cursor has written in the last column and will wrap on
+    /// the next write or line feed.
+    wrap_pending: bool,
 }
 
 impl ScreenBuffer {
     /// Creates a blank buffer of the given size with the cursor at the
     /// origin (top-left).
+    ///
+    /// Degenerate sizes (zero rows or columns, as a host terminal may report
+    /// before its window is sized) are clamped to a minimum of 1×1 so every
+    /// operation is well-defined.
     pub fn new(size: Size) -> Self {
+        let rows = size.rows.max(1);
+        let cols = size.cols.max(1);
         Self {
-            rows: size.rows,
-            cols: size.cols,
-            cells: vec![Cell::blank(); usize::from(size.rows) * usize::from(size.cols)],
+            rows,
+            cols,
+            cells: vec![Cell::blank(); usize::from(rows) * usize::from(cols)],
             cursor_row: 0,
             cursor_col: 0,
+            wrap_pending: false,
         }
     }
 
@@ -150,9 +160,28 @@ impl ScreenBuffer {
     /// Writes a cell at the cursor, with the given style, advancing the
     /// cursor (wrapping at the right edge).
     ///
+    /// Wrapping is *pending* (the VT behavior): after writing in the last
+    /// column the cursor stays there and the wrap happens on the next write
+    /// or line feed. A full-width line therefore occupies exactly one row,
+    /// and a trailing `\n` moves to the next line without double-advancing
+    /// the scrollback.
+    ///
     /// When the write scrolls the buffer, the dropped line is returned for
     /// scrollback capture.
     pub fn put(&mut self, ch: char, style: Style) -> Vec<Cell> {
+        if self.wrap_pending {
+            self.cursor_col = 0;
+            self.cursor_row += 1;
+            self.wrap_pending = false;
+            if self.cursor_row >= self.rows {
+                self.cursor_row = self.rows - 1;
+                let dropped = self.scroll_up();
+                let index = usize::from(self.cursor_row) * usize::from(self.cols);
+                self.cells[index] = Cell { ch, style };
+                self.cursor_col = 1;
+                return dropped;
+            }
+        }
         let index =
             usize::from(self.cursor_row) * usize::from(self.cols) + usize::from(self.cursor_col);
         if let Some(cell) = self.cells.get_mut(index) {
@@ -160,20 +189,18 @@ impl ScreenBuffer {
         }
         self.cursor_col += 1;
         if self.cursor_col >= self.cols {
-            self.cursor_col = 0;
-            self.cursor_row += 1;
-            if self.cursor_row >= self.rows {
-                self.cursor_row = self.rows - 1;
-                return self.scroll_up();
-            }
+            self.cursor_col = self.cols - 1;
+            self.wrap_pending = true;
         }
         Vec::new()
     }
 
-    /// Sets the cursor position, clamped to the buffer.
+    /// Sets the cursor position, clamped to the buffer. Explicit cursor
+    /// placement cancels any pending wrap.
     pub fn move_cursor(&mut self, row: u16, col: u16) {
         self.cursor_row = row.min(self.rows.saturating_sub(1));
         self.cursor_col = col.min(self.cols.saturating_sub(1));
+        self.wrap_pending = false;
     }
 
     /// Returns the cursor position.
@@ -321,11 +348,21 @@ mod tests {
         let mut buffer = ScreenBuffer::new(Size::new(2, 2));
         buffer.put('a', Style::plain());
         buffer.put('b', Style::plain());
-        assert_eq!(buffer.cursor(), (1, 0));
+        // The wrap is pending: the cursor stays in the last column and a
+        // full-width line occupies exactly one row until the next write.
+        assert_eq!(buffer.cursor(), (0, 1));
+        assert_eq!(buffer.cell(0, 0).ch, 'a');
+        assert_eq!(buffer.cell(0, 1).ch, 'b');
         let dropped = buffer.scroll_up();
         assert_eq!(dropped[0].ch, 'a');
         assert_eq!(dropped[1].ch, 'b');
         assert_eq!(buffer.to_text(), "  \n  ");
+        // The pending wrap fires on the next write.
+        buffer.put('a', Style::plain());
+        buffer.put('b', Style::plain());
+        buffer.put('c', Style::plain());
+        assert_eq!(buffer.cursor(), (1, 1));
+        assert_eq!(buffer.cell(1, 0).ch, 'c');
     }
 
     #[test]

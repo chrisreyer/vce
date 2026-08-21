@@ -26,7 +26,7 @@ pub mod terminal;
 
 pub use crate::key::{Key, KeyEvent, KeyEventParser};
 pub use crate::screen::{Cell, Color, ScreenBuffer, Size, Style};
-pub use crate::terminal::{Terminal, TerminalModel};
+pub use crate::terminal::{InputMode, Terminal, TerminalModel};
 
 /// The default screen width (columns) at boot.
 pub const DEFAULT_COLUMNS: u16 = 80;

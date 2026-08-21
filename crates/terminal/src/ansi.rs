@@ -52,6 +52,18 @@ enum State {
     Csi,
     /// Inside an OSC sequence (ESC ] ...), discarded until BEL or ST.
     Osc,
+    /// Collecting the continuation bytes of a multi-byte UTF-8 character.
+    ///
+    /// The payload holds the remaining byte count and the bytes collected so
+    /// far; once complete, the decoded character is emitted as [`Op::Put`].
+    Utf8 {
+        /// The number of continuation bytes still expected.
+        remaining: u8,
+        /// The bytes collected so far (leading byte first).
+        bytes: [u8; 4],
+        /// The number of bytes in `bytes` so far.
+        collected: u8,
+    },
 }
 
 /// Decodes ANSI/VT-style byte sequences into [`Op`]s.
@@ -94,8 +106,58 @@ impl AnsiParser {
                 0x09 => self.ops.push(Op::Tab),
                 0x07 | 0x00 => {}
                 0x20..=0x7e => self.ops.push(Op::Put(byte as char)),
+                _ if byte >= 0x80 => {
+                    // A multi-byte UTF-8 character: collect it, then emit
+                    // the decoded character (real terminals render UTF-8).
+                    let remaining = match byte {
+                        0xc2..=0xdf => 1,
+                        0xe0..=0xef => 2,
+                        0xf0..=0xf4 => 3,
+                        _ => 0,
+                    };
+                    if remaining == 0 {
+                        return;
+                    }
+                    let mut bytes = [0u8; 4];
+                    bytes[0] = byte;
+                    self.state = State::Utf8 {
+                        remaining,
+                        bytes,
+                        collected: 1,
+                    };
+                }
                 _ => {}
             },
+            State::Utf8 {
+                remaining,
+                bytes,
+                collected,
+            } => {
+                if !(0x80..=0xbf).contains(&byte) {
+                    // Invalid continuation: drop the sequence.
+                    self.state = State::Ground;
+                    return;
+                }
+                let mut bytes = bytes;
+                bytes[collected as usize] = byte;
+                let collected = collected + 1;
+                let remaining = remaining - 1;
+                if remaining == 0 {
+                    self.state = State::Ground;
+                    if let Some(ch) = std::str::from_utf8(&bytes[..collected as usize])
+                        .ok()
+                        .and_then(|text| text.chars().next())
+                    {
+                        self.ops.push(Op::Put(ch));
+                    }
+                } else {
+                    self.state = State::Utf8 {
+                        remaining,
+                        bytes,
+                        collected,
+                    };
+                }
+            }
             State::Escape => match byte {
                 b'[' => {
                     self.state = State::Csi;

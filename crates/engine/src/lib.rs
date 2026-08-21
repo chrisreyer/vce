@@ -53,5 +53,5 @@ pub use crate::io::{
 pub use crate::security::actor::ActorId;
 pub use crate::security::authorization::{
     AuthorizationData, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, Operation,
-    PermissivePolicy,
+    ParentReference, PermissivePolicy,
 };
