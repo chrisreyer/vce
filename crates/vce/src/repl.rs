@@ -444,7 +444,7 @@ impl<'os> InteractiveSession<'os> {
         let cols = usize::from(model.visible_screen().size().cols).max(1);
         let rows = full.chars().count().div_ceil(cols).max(1);
         let (cursor_row, _) = model.visible_screen().cursor();
-        let first_row = (usize::from(cursor_row) + 1).saturating_sub(rows).max(0) as u16;
+        let first_row = (usize::from(cursor_row) + 1).saturating_sub(rows) as u16;
         for offset in 0..rows {
             let clear_row = first_row + u16::try_from(offset).unwrap_or(0);
             model.visible_screen_mut().move_cursor(clear_row, 0);
