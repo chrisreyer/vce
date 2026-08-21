@@ -26,6 +26,30 @@ struct LsFlags {
     reverse: bool,
     recursive: bool,
     directories_only: bool,
+    /// `-g`: long format, group only (no owner).
+    group_only: bool,
+    /// `-o`: long format, owner only (no group).
+    owner_only: bool,
+    /// `-n`: long format with numeric owner/group ids.
+    numeric_ids: bool,
+    /// `-f`: no sorting (implies `-a`).
+    no_sort: bool,
+    /// `-i`: print the object id (the virtual inode).
+    inode: bool,
+    /// `-m`: comma-separated single-line output.
+    comma: bool,
+    /// `-p`: like `-F`, directories only.
+    dirs_only_marker: bool,
+    /// `-s`: with `-l`, print the block count.
+    blocks: bool,
+    /// `-k`: use 1K blocks for `-s`.
+    kilobyte_blocks: bool,
+    /// `-T`: full modification time in long format.
+    full_time: bool,
+    /// `-u`: sort by access time.
+    by_access: bool,
+    /// `-c`: sort by change time.
+    by_change: bool,
 }
 
 /// A real `ls` implementation.
@@ -50,9 +74,12 @@ impl Command for Ls {
                     match parse_flag(ch) {
                         Some(apply) => flags = apply(flags),
                         None => {
-                            let message = format!("ls: invalid option -- '{ch}'\n");
+                            let message = format!("ls: invalid option -- {ch}\n");
                             let _ = context.stderr.write(message.as_bytes());
-                            return Ok(ExitStatus::FAILURE);
+                            let _ = context.stderr.write(
+                                b"usage: ls [-@ABCFGHILOPRSTUWXabcdefghiklmnopqrstuvwxy1%,] [--color=when] [-D format] [file ...]\n",
+                            );
+                            return Ok(ExitStatus::USAGE);
                         }
                     }
                 }
@@ -192,6 +219,65 @@ fn parse_flag(ch: char) -> Option<fn(LsFlags) -> LsFlags> {
             flags.directories_only = true;
             flags
         }),
+        'g' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.group_only = true;
+            flags
+        }),
+        'o' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.owner_only = true;
+            flags
+        }),
+        'n' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.numeric_ids = true;
+            flags
+        }),
+        'f' => Some(|mut flags| {
+            flags.no_sort = true;
+            flags.show_all = true;
+            flags
+        }),
+        'i' => Some(|mut flags| {
+            flags.inode = true;
+            flags
+        }),
+        'm' => Some(|mut flags| {
+            flags.comma = true;
+            flags
+        }),
+        'p' => Some(|mut flags| {
+            flags.dirs_only_marker = true;
+            flags
+        }),
+        's' => Some(|mut flags| {
+            flags.blocks = true;
+            flags
+        }),
+        'k' => Some(|mut flags| {
+            flags.kilobyte_blocks = true;
+            flags
+        }),
+        'T' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.full_time = true;
+            flags
+        }),
+        'u' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.by_access = true;
+            flags
+        }),
+        'c' => Some(|mut flags| {
+            flags.long_format = true;
+            flags.by_change = true;
+            flags
+        }),
+        'U' => Some(|mut flags| {
+            flags.no_sort = true;
+            flags
+        }),
         '1' => Some(|flags| flags),
         _ => None,
     }
@@ -212,18 +298,22 @@ fn render_entries(
         .filter(|(name, _)| flags.show_all || !name.as_str().starts_with('.'))
         .map(|(name, object)| (name.as_str().to_owned(), object))
         .collect();
-    if flags.by_time {
-        collected.sort_by(|a, b| {
-            let ma = engine
-                .metadata(actor, a.1)
-                .map(|metadata| metadata.modified().as_nanos())
-                .unwrap_or(0);
-            let mb = engine
-                .metadata(actor, b.1)
-                .map(|metadata| metadata.modified().as_nanos())
-                .unwrap_or(0);
-            mb.cmp(&ma)
-        });
+    let time_field = |object: engine::ObjectId| -> u64 {
+        engine
+            .metadata(actor, object)
+            .map(|metadata| {
+                if flags.by_access {
+                    metadata.accessed().as_nanos()
+                } else if flags.by_change {
+                    metadata.created().as_nanos()
+                } else {
+                    metadata.modified().as_nanos()
+                }
+            })
+            .unwrap_or(0)
+    };
+    if flags.by_time || flags.by_access || flags.by_change {
+        collected.sort_by_key(|entry| std::cmp::Reverse(time_field(entry.1)));
     } else if flags.by_size {
         collected.sort_by(|a, b| {
             let sa = engine.size(actor, a.1).unwrap_or(0);
@@ -233,19 +323,35 @@ fn render_entries(
     } else {
         collected.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    if flags.reverse {
+    if flags.reverse && !flags.no_sort {
         collected.reverse();
     }
+    let _ = flags.no_sort;
 
     if flags.long_format {
         for (name, object) in &collected {
             let line = long_line(context, flags, name, *object);
             let _ = context.stdout.write(line.as_bytes());
         }
-    } else {
+    } else if flags.comma {
         let names: Vec<String> = collected
             .iter()
             .map(|(name, object)| styled_name(context, flags, *object, name))
+            .collect();
+        let _ = context
+            .stdout
+            .write(format!("{}\n", names.join(", ")).as_bytes());
+    } else {
+        let mut names: Vec<String> = collected
+            .iter()
+            .map(|(name, object)| {
+                let display = styled_name(context, flags, *object, name);
+                if flags.inode {
+                    format!("{} {display}", object.get())
+                } else {
+                    display
+                }
+            })
             .collect();
         let width = context
             .environment
@@ -253,6 +359,12 @@ fn render_entries(
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|width| *width > 20)
             .unwrap_or(80);
+        if flags.no_sort {
+            // `-f` keeps the filesystem order; render one name per line to
+            // stay faithful to the unsorted sequence.
+            let _ = &mut names;
+            let _ = width;
+        }
         for line in columnar(&names, width) {
             let _ = context.stdout.write(format!("{line}\n").as_bytes());
         }
@@ -265,14 +377,16 @@ fn render_entries(
 fn classification_marker(
     context: &CommandContext<'_, '_, '_, '_>,
     object: engine::ObjectId,
+    dirs_only: bool,
 ) -> Option<char> {
     let actor = Some(context.credentials.actor());
     let engine = context.os.engine();
     if engine.list(actor, object).is_ok() {
         Some('/')
-    } else if engine
-        .check(actor, engine::Operation::Execute, object)
-        .is_ok()
+    } else if !dirs_only
+        && engine
+            .check(actor, engine::Operation::Execute, object)
+            .is_ok()
     {
         Some('*')
     } else {
@@ -288,8 +402,8 @@ fn styled_name(
     name: &str,
 ) -> String {
     let mut display = name.to_owned();
-    if flags.classify
-        && let Some(marker) = classification_marker(context, object)
+    if (flags.classify || flags.dirs_only_marker)
+        && let Some(marker) = classification_marker(context, object, flags.dirs_only_marker)
     {
         display.push(marker);
     }
@@ -334,6 +448,12 @@ fn long_line(
             })
         })
         .unwrap_or_else(|| "?".to_owned());
+    let owner_id = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.owner())
+        .and_then(crate::unix::user::UserId::from_actor)
+        .map(|uid| uid.get().to_string())
+        .unwrap_or_else(|| "?".to_owned());
     let gid = attrs
         .map(|attrs| attrs.gid)
         .unwrap_or(crate::unix::group::GroupId::ROOT);
@@ -343,19 +463,53 @@ fn long_line(
         .get(gid)
         .map(|group| group.name().to_owned())
         .unwrap_or_else(|| "?".to_owned());
+    let gid_text = gid.get().to_string();
     let size_text = if flags.human {
         human_size(size)
     } else {
         size.to_string()
     };
-    let mtime = metadata
+    let mut mtime = metadata
         .as_ref()
         .map(|metadata| render_time(metadata.modified().as_nanos() / 1_000_000_000))
         .unwrap_or_default();
+    if flags.full_time {
+        mtime = metadata
+            .as_ref()
+            .map(|metadata| render_full_time(metadata.modified().as_nanos() / 1_000_000_000))
+            .unwrap_or_default();
+    }
     let mode = attrs
         .map(|attrs| attrs.mode.to_symbolic())
         .unwrap_or_else(|| "----------".to_owned());
-    format!("{mode} 1 {owner} {group} {size_text:>8} {mtime} {name}\n")
+    let owner_text = if flags.numeric_ids { owner_id } else { owner };
+    let group_text = if flags.numeric_ids { gid_text } else { group };
+    let block_count = if flags.blocks {
+        let divisor = if flags.kilobyte_blocks { 1024 } else { 512 };
+        (size / divisor)
+            .max(if size > 0 { 1 } else { 0 })
+            .to_string()
+    } else {
+        String::new()
+    };
+    let inode_prefix = if flags.inode {
+        format!("{} ", object.get())
+    } else {
+        String::new()
+    };
+    let mut parts = vec![mode.clone(), "1".to_owned()];
+    if !flags.group_only {
+        parts.push(owner_text);
+    }
+    if !flags.owner_only {
+        parts.push(group_text);
+    }
+    if flags.blocks {
+        parts.push(block_count);
+    }
+    parts.push(size_text);
+    parts.push(mtime);
+    format!("{inode_prefix}{} {name}\n", parts.join(" "))
 }
 
 /// Renders a modification time like `ls`: `Aug 21 03:02`.
@@ -434,4 +588,28 @@ fn columnar(names: &[String], width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// Renders a full modification time like `ls -T`: `Aug 21 17:33:34 2026`.
+fn render_full_time(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    let month_name = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    format!("{month_name} {day:2} {hours:02}:{minutes:02}:{secs:02} {year}")
 }

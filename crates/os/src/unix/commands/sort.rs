@@ -22,7 +22,8 @@ impl Command for Sort {
                 _ if argument.starts_with('-') => {
                     let _ = context
                         .stderr
-                        .write(format!("sort: invalid option -- '{argument}'\n").as_bytes());
+                        .write(format!("sort: invalid option -- {argument}\n").as_bytes());
+                    let _ = context.stderr.write(b"Usage: sort [-bcCdfigMmnrsuz] [-kPOS1[,POS2] ... ] [+POS1 [-POS2]]\n            [-S memsize] [-T tmpdir] [-t separator] [-o outfile] [file ...]\n");
                     return Ok(ExitStatus::USAGE);
                 }
                 _ => files.push(argument.clone()),

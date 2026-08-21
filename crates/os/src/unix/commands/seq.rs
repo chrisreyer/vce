@@ -13,6 +13,15 @@ impl Command for Seq {
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
         let args: Vec<&String> = context.argv.iter().skip(1).collect();
+        if args
+            .iter()
+            .any(|argument| argument.starts_with('-') && argument.len() > 1)
+        {
+            let _ = context.stderr.write(
+                b"usage: seq [-w] [-f format] [-s string] [-t string] [first [incr]] last\n",
+            );
+            return Ok(ExitStatus::USAGE);
+        }
         let (first, last, step) = match args.as_slice() {
             [last] => (1i64, parse(last)?, 1i64),
             [first, last] => (parse(first)?, parse(last)?, 1i64),

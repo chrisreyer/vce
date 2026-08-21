@@ -25,9 +25,12 @@ impl Command for Mkdir {
             if argument == "-p" {
                 parents = true;
             } else if let Some(stripped) = argument.strip_prefix('-') {
-                let message = format!("mkdir: invalid option -- '{}'\n", stripped);
+                let message = format!("mkdir: invalid option -- {}\n", stripped);
                 let _ = context.stderr.write(message.as_bytes());
-                return Ok(ExitStatus::FAILURE);
+                let _ = context
+                    .stderr
+                    .write(b"usage: mkdir [-pv] [-m mode] directory_name ...\n");
+                return Ok(ExitStatus::USAGE);
             } else {
                 paths.push(argument.clone());
             }

@@ -31,7 +31,10 @@ impl Command for Find {
                 argument if argument.starts_with('-') => {
                     let _ = context
                         .stderr
-                        .write(format!("find: invalid option -- '{argument}'\n").as_bytes());
+                        .write(format!("find: invalid option -- {argument}\n").as_bytes());
+                    let _ = context.stderr.write(
+                        b"usage: find [-H | -L | -P] [-EXdsx] [-f path] path ... [expression]\n",
+                    );
                     return Ok(ExitStatus::USAGE);
                 }
                 root => roots.push(root.to_owned()),

@@ -20,7 +20,10 @@ impl Command for Uniq {
                 _ if argument.starts_with('-') => {
                     let _ = context
                         .stderr
-                        .write(format!("uniq: invalid option -- '{argument}'\n").as_bytes());
+                        .write(format!("uniq: invalid option -- {argument}\n").as_bytes());
+                    let _ = context.stderr.write(
+                            b"usage: uniq [-cdiu] [-D[septype]] [-f fields] [-s chars] [input [output]]\n",
+                        );
                     return Ok(ExitStatus::USAGE);
                 }
                 _ => files.push(argument.clone()),

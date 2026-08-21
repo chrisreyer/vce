@@ -14,11 +14,27 @@ impl Command for Date {
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
         let timestamp = context.os.boot_time();
-        let format = context
-            .argv
-            .get(1)
-            .and_then(|argument| argument.strip_prefix('+'))
-            .unwrap_or("%a %b %d %H:%M:%S UTC %Y");
+        let mut format_arg: Option<&str> = None;
+        let mut saw_option = false;
+        for argument in context.argv.iter().skip(1) {
+            if let Some(format) = argument.strip_prefix('+') {
+                format_arg = Some(format);
+            } else if argument == "-u" || argument == "-n" {
+                saw_option = true;
+            } else {
+                let _ = context.stderr.write(
+                    format!(
+                        "date: illegal option -- {}\n",
+                        argument.trim_start_matches('-')
+                    )
+                    .as_bytes(),
+                );
+                let _ = context.stderr.write(b"usage: date [-jnRu] [-I[date|hours|minutes|seconds|ns]] [-f input_fmt]\n            [-z output_zone] [-r filename|seconds] [-v[+|-]val[y|m|w|d|H|M|S]]\n            [+output_fmt]\n");
+                return Ok(ExitStatus::USAGE);
+            }
+        }
+        let _ = saw_option;
+        let format = format_arg.unwrap_or("%a %b %d %H:%M:%S UTC %Y");
         let _ = context
             .stdout
             .write(format!("{}\n", format_timestamp(timestamp, format)).as_bytes());

@@ -14,7 +14,10 @@ impl Command for Grep {
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
         if context.argv.len() < 2 {
             let _ = context.stderr.write(b"grep: missing pattern\n");
-            return Ok(ExitStatus::FAILURE);
+            let _ = context.stderr.write(
+                b"usage: grep [-abcdDEFGHhIiJLlMmnOopqRSsUVvwXxZz] [-A num] [-B num] [-C[num]]\n\t[-e pattern] [-f file] [--binary-files=value] [--color=when]\n\t[--context[=num]] [--directories=action] [--label] [--line-buffered]\n\t[--null] [pattern] [file ...]\n",
+            );
+            return Ok(ExitStatus::USAGE);
         }
 
         let mut pattern = String::new();
@@ -36,7 +39,8 @@ impl Command for Grep {
             } else if let Some(stripped) = argument.strip_prefix('-') {
                 let _ = context
                     .stderr
-                    .write(format!("grep: invalid option -- '{}'\n", stripped).as_bytes());
+                    .write(format!("grep: invalid option -- {}\n", stripped).as_bytes());
+                let _ = context.stderr.write(b"usage: grep [-abcdDEFGHhIiJLlMmnOopqRSsUVvwXxZz] [-A num] [-B num] [-C[num]]\n\t[-e pattern] [-f file] [--binary-files=value] [--color=when]\n\t[--context[=num]] [--directories=action] [--label] [--line-buffered]\n\t[--null] [pattern] [file ...]\n");
                 return Ok(ExitStatus::FAILURE);
             } else if pattern.is_empty() {
                 pattern = argument.clone();

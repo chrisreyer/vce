@@ -35,9 +35,12 @@ impl Command for Rm {
                     }
                 }
                 if unknown {
-                    let message = format!("rm: invalid option -- '{argument}'\n");
+                    let message = format!("rm: invalid option -- {argument}\n");
                     let _ = context.stderr.write(message.as_bytes());
-                    return Ok(ExitStatus::FAILURE);
+                    let _ = context.stderr.write(
+                        b"usage: rm [-f | -i] [-dIPRrvWx] file ...\n       unlink [--] file\n",
+                    );
+                    return Ok(ExitStatus::USAGE);
                 }
             } else {
                 operands.push(argument.clone());

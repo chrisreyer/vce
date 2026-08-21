@@ -17,8 +17,31 @@ impl Command for Cat {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        if context.argv.len() == 1 {
-            // No arguments: copy stdin to stdout.
+        // Options: -b -e -n -s -t -u -v (BSD); `-n` numbers the output
+        // lines, the rest are accepted for compatibility.
+        let mut number_lines = false;
+        let mut file_args: Vec<String> = Vec::new();
+        for argument in context.argv.iter().skip(1) {
+            if argument.starts_with('-') && argument.len() > 1 {
+                for ch in argument.chars().skip(1) {
+                    match ch {
+                        'n' => number_lines = true,
+                        'b' | 'e' | 's' | 't' | 'u' | 'v' => {}
+                        _ => {
+                            let _ = context
+                                .stderr
+                                .write(format!("cat: illegal option -- {ch}\n").as_bytes());
+                            let _ = context.stderr.write(b"usage: cat [-belnstuv] [file ...]\n");
+                            return Ok(ExitStatus::USAGE);
+                        }
+                    }
+                }
+            } else {
+                file_args.push(argument.clone());
+            }
+        }
+        if file_args.is_empty() {
+            // No arguments: copy stdin to stdout, numbered if asked.
             let mut buffer = [0u8; 4096];
             loop {
                 let read = context
@@ -28,16 +51,32 @@ impl Command for Cat {
                 if read == 0 {
                     break;
                 }
-                context
-                    .stdout
-                    .write(&buffer[..read])
-                    .map_err(|error| OsError::InvalidPathArgument(error.to_string()))?;
+                let bytes = &buffer[..read];
+                if number_lines {
+                    let text = String::from_utf8_lossy(bytes);
+                    let mut number = 1;
+                    for line in text.split_inclusive('\n') {
+                        if line.trim_end() == "\n" || line.trim_end().is_empty() {
+                            let _ = context.stdout.write(line.as_bytes());
+                        } else {
+                            let _ = context
+                                .stdout
+                                .write(format!("{number:6}\t{line}").as_bytes());
+                            number += 1;
+                        }
+                    }
+                } else {
+                    context
+                        .stdout
+                        .write(bytes)
+                        .map_err(|error| OsError::InvalidPathArgument(error.to_string()))?;
+                }
             }
             return Ok(ExitStatus::SUCCESS);
         }
 
         let mut exit_status = ExitStatus::SUCCESS;
-        for path_str in context.argv.iter().skip(1) {
+        for path_str in &file_args {
             let path = context.resolve_path(path_str)?;
             let object = match context
                 .os

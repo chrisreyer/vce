@@ -21,9 +21,10 @@ impl Command for Cp {
             if argument == "-r" || argument == "-R" || argument == "--recursive" {
                 recursive = true;
             } else if let Some(stripped) = argument.strip_prefix('-') {
-                let message = format!("cp: invalid option -- '{}'\n", stripped);
+                let message = format!("cp: invalid option -- {}\n", stripped);
                 let _ = context.stderr.write(message.as_bytes());
-                return Ok(ExitStatus::FAILURE);
+                let _ = context.stderr.write(b"usage: cp [-R [-H | -L | -P]] [-fi | -n] [-aclpSsvXx] source_file target_file\n       cp [-R [-H | -L | -P]] [-fi | -n] [-aclpSsvXx] source_file ... target_directory\n");
+                return Ok(ExitStatus::USAGE);
             } else {
                 operands.push(argument.clone());
             }

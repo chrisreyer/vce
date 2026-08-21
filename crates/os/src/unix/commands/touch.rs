@@ -23,7 +23,8 @@ impl Command for Touch {
             if path_str.starts_with('-') {
                 let _ = context
                     .stderr
-                    .write(format!("touch: invalid option -- '{path_str}'\n").as_bytes());
+                    .write(format!("touch: invalid option -- {path_str}\n").as_bytes());
+                let _ = context.stderr.write(b"usage: touch [-A [-][[hh]mm]SS] [-achm] [-r file] [-t [[CC]YY]MMDDhhmm[.SS]]\n       [-d YYYY-MM-DDThh:mm:SS[.frac][tz]] file ...\n");
                 exit_status = ExitStatus::USAGE;
                 continue;
             }

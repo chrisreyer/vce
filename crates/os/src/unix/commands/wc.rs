@@ -24,7 +24,8 @@ impl Command for Wc {
                 _ if argument.starts_with('-') => {
                     let _ = context
                         .stderr
-                        .write(format!("wc: invalid option -- '{argument}'\n").as_bytes());
+                        .write(format!("wc: invalid option -- {argument}\n").as_bytes());
+                    let _ = context.stderr.write(b"usage: wc [-Lclmw] [file ...]\n");
                     return Ok(ExitStatus::USAGE);
                 }
                 _ => files.push(argument.clone()),
