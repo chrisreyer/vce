@@ -194,7 +194,8 @@ The player should frequently need to compare the expected state in the README wi
 
 Each scenario is normalized to **exactly 100 positive points** (forensics questions are scored within the 100; the checklist ceilings below are the *non-forensics* points reachable by checklist knowledge alone). The generator allocates point values subject to constraints:
 
-- **The checklist layer's ceiling per tier:** the sum of all checklist-covered items must not exceed ~80 points on Silver, ~60 on Gold, ~40 on Platinum. This is the calibration law from competition play: a team that knows the checklists cold should reach those scores and no more, because the remaining points require investigation the checklists cannot provide.
+- **The `checklist`-tag ceiling per tier:** the sum of `checklist`-tagged points must not exceed ~80 on Silver, ~60 on Gold, ~40 on Platinum. This is the calibration law from competition play: a team that knows the checklists cold should reach those scores and no more, because the remaining points require investigation the checklists cannot provide.
+- **Diversity constraints:** rounds sample checklist and beyond-checklist items by seed, varying which items appear and what they are worth, so checklist-only play does not regularly reach the ceiling and round composition is not predictable from the catalog alone.
 - Minimum/maximum item values, required tier mix, and forensics count.
 - Lower-tier inherited problems are generally worth less at higher tiers.
 
@@ -224,7 +225,23 @@ ChallengeDefinition
   forensic_hooks[]
 ```
 
-## 5.1 Challenge rule requirements
+## 5.1 Tags are the pool's organizing architecture
+
+Every problem carries tags, and the pool is selected, composed, and calibrated through them. The scenario generator never reasons about "kinds" of problems by name — it reasons about tag sets. `checklist` is one tag like any other: it marks problems that came from public-checklist territory (the general baseline, cyber_range_spec.md §5.2). The taxonomy is open and grows with content.
+
+Initial tag families:
+
+- **Source:** `checklist` (covered by public checklists), `beyond-checklist` (scenario-specific, no checklist predicts it).
+- **Control:** `accounts`, `password-policy`, `services`, `startup`, `firewall`, `network`, `software`, `files`, `permissions`, `registry`, `policy-objects`, `persistence`, `updates`, `logs`.
+- **OS:** `windows`, `ubuntu`, `macos`.
+- **Structure:** `relationship` (depends on another condition), `incident-chain` (fixing the visible symptom is insufficient), `self-restoring` (a behavior re-breaks it), `masquerade`, `corrupted-config`.
+- **Tier:** `introduced-tier` (the tier a problem first appears in), `allowed-tiers`.
+- **Scoring:** difficulty, points-by-tier (from `points_by_tier`).
+- **Forensics:** `forensic-hook` (the problem's artifacts answer a forensics question).
+
+The checklist calibration law (cyber_range_spec.md §4.3) is expressed as a tag rule: the sum of `checklist`-tagged points in a round is bounded by the tier ceiling. Diversity is likewise a tag rule: the generator samples the pool so that round composition varies by seed — the checklist items present, their point values, and the beyond-checklist selection all differ, so checklist-only play does not *regularly* reach the ceiling even when the bound holds.
+
+## 5.2 Challenge rule requirements
 
 - Must have a concrete setup state that can be reproduced from the scenario seed.
 - Must have a **machine-state solve condition**, not a hard-coded command.
@@ -252,10 +269,10 @@ Representative real items, grounded in actual competition practice and player-ma
 - **Ubuntu:** unauthorized users and sudo memberships; world-readable `/etc/shadow`, `/etc/passwd`, `/etc/group`; firewall disabled; telnet/vsftpd/sendmail/dovecot/snmp-type services enabled; netcat and other banned tools installed; `/etc/hosts` tampering; PAM password requirements; `sshd_config` hardening; sudoers entries; scheduled tasks and rc.local persistence; log review; missing updates.
 - **macOS:** account and group state; FileVault/security settings where observable; firewall state; launchd persistence; network services; permissions on sensitive files; update state.
 
-The pool has two layers:
+The pool is tag-organized (cyber_range_spec.md §5.1), and the two great families are:
 
-- **The checklist layer** (`cyber_range_problem_catalog.md`): the general baseline that public checklists cover — accounts, password policy, firewall, common services, software, permissions, autoruns. Public checklists never enumerate the full problem space (they omit most services, most applications, and scenario-specific state), so this layer is roughly *half* the pool. It is the layer a checklist-driven player scores with, and it caps at the tier ceilings: **Silver ~70–80 points, Gold ~60, Platinum ~40** (excluding forensics). These are real calibration numbers from competition play — a full-checklist run lands there, and the remaining points are the game.
-- **Beyond-checklist content:** the broad, scenario-specific, real-vulnerability-grounded problems a checklist cannot predict — specific services and applications, configuration relationships, hidden persistence, corrupted state, incident chains (cyber_range_spec.md §3.2–§3.4). This is where the rest of the points live, and it is why the only data for the pool can never be the checklists: checklist knowledge is a ceiling, not the content.
+- **`checklist`-tagged problems** (`cyber_range_problem_catalog.md`): the general baseline that public checklists cover — accounts, password policy, firewall, common services, software, permissions, autoruns. Public checklists never enumerate the full problem space (they omit most services, most applications, and scenario-specific state), so this layer is roughly *half* the pool. It is the layer a checklist-driven player scores with, and it caps at the tier ceilings: **Silver ~70–80 points, Gold ~60, Platinum ~40** (excluding forensics). These are real calibration numbers from competition play — a full-checklist run lands there, and the remaining points are the game.
+- **`beyond-checklist`-tagged content:** the broad, scenario-specific, real-vulnerability-grounded problems a checklist cannot predict — specific services and applications, configuration relationships, hidden persistence, corrupted state, incident chains (cyber_range_spec.md §3.2–§3.4). This is where the rest of the points live, and it is why the only data for the pool can never be the checklists: checklist knowledge is a ceiling, not the content. Diversity within and across both families is a generator constraint, so no two rounds feel like the same checklist.
 
 Two design rules follow from real practice:
 
