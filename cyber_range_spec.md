@@ -76,16 +76,16 @@ CyberRange reuses the CyberPatriot tier names as game difficulty labels (in the 
 
 ## 3.1 Training
 
-Training is a **course**, not a mini-OS. Its purpose is to equip the player with the craft the tiers deliberately withhold — so that the player who completes Training is prepared, and the player who skips it is not.
+Training is a **course**, not a mini-OS, and it is **per OS**: `cr --os <os> --tier training` runs that OS's course, taught entirely in that OS's mechanics. Its purpose is to equip the player with the craft the tiers deliberately withhold — so that the player who completes Training is prepared, and the player who skips it is not. The competition OSes (Windows, Ubuntu) are taught to competition depth; macOS is taught for real-world IT.
 
 Each unit is structured the same way:
 
 1. **Lesson:** the concept in plain terms and why a real company cares.
-2. **Per-OS mechanics:** how the control works and is changed on each supported OS, where they differ (Windows and Ubuntu are the competition OSes; macOS is included for real-world IT).
+2. **Mechanics:** how the control works and is changed on this OS, using this OS's real commands and configuration objects.
 3. **Guided task:** a practice machine seeded with the specific misconfiguration; the player fixes it with real commands.
 4. **Verification:** the machine-state check passes and the lesson explains what changed and why it satisfied the requirement.
 
-Initial curriculum (each unit ends with machine-state verification):
+Initial curriculum — the same units in each OS course, each ending with machine-state verification:
 
 | Unit | Covers |
 |------|--------|
@@ -110,6 +110,16 @@ The first tier intended to feel like a real administration image: **10–15 inde
 ## 3.4 Platinum
 
 **25–35 problems** and three forensics questions. Introduces corrupted security configurations, active persistence, malware-like artifacts, services/tasks that restore insecure settings, masquerading binaries, and incident chains where fixing one visible symptom is insufficient.
+
+## 3.5 Time limits
+
+A tier scenario may declare a time limit in **real wall-clock minutes** (the player's host time). Training has no time limit.
+
+- Silver, Gold, and Platinum default to **240 minutes (4 hours)** — a deliberate design choice, shorter than the competition's 6-hour window to keep a round completable in one sitting. The default is configurable.
+- `--time-limit MINUTES` overrides the scenario default; `--time-limit 0` (or `none`) disables the limit for untimed practice.
+- The timer is tracked by the game only — the machine never knows it exists, and determinism is unaffected (the seed still reproduces the same machine and scoring outcome).
+- Remaining time is shown on the SCORING_CARD.
+- When the limit expires, the session ends and the final SCORING_CARD is presented.
 
 ---
 
@@ -414,6 +424,7 @@ The first slice is intentionally small but complete: one OS, a full workflow (ge
 - The scoring report always reports a current score out of 100 and reveals completed items only after they are earned.
 - Unsafe actions can trigger penalties; penalties follow the configured recovery policy.
 - The same seed reproduces the same machine and scoring outcome.
+- A scenario with a time limit ends when the limit expires and presents the final score; the limit never alters the machine or the scenario.
 - A scenario can be reset without touching the host machine.
 - At least one challenge per tier demonstrates a real security control and a verifiable remediation path.
 - All content is original and not copied from CyberPatriot competition images or questions.
