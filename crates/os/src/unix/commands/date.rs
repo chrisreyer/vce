@@ -13,7 +13,9 @@ impl Command for Date {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let timestamp = context.os.boot_time();
+        // The live virtual clock: `sleep` advances it, so `date` observes
+        // the passage of virtual time.
+        let timestamp = context.os.engine().time();
         let mut format_arg: Option<&str> = None;
         let mut saw_option = false;
         for argument in context.argv.iter().skip(1) {

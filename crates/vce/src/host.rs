@@ -123,6 +123,65 @@ impl engine::Output for TerminalOutput {
     }
 }
 
+/// An [`engine::Input`] that reads keys from the virtual terminal.
+///
+/// Commands that read standard input (`cat`, `sh`, `read`) receive the
+/// user's typed keys translated to the byte stream a real terminal would
+/// deliver: characters as UTF-8, Enter as a newline, Backspace as DEL,
+/// Ctrl+C as ETX, and Ctrl+D as end of stream. Reading blocks until a key
+/// arrives, like a real terminal wait.
+pub struct TerminalInput {
+    model: Arc<Mutex<TerminalModel>>,
+}
+
+impl TerminalInput {
+    /// Creates an input over the same model as a [`HostTerminal`].
+    pub fn new(terminal: &HostTerminal) -> Self {
+        Self {
+            model: Arc::clone(terminal.model()),
+        }
+    }
+}
+
+impl engine::Input for TerminalInput {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, engine::InputError> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while bytes.is_empty() {
+            let key = {
+                let mut model = self.model.lock().expect("model lock poisoned");
+                model.next_key()
+            };
+            let Some(key) = key else {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                continue;
+            };
+            match key.key {
+                terminal::Key::Character if !key.ctrl && !key.alt => {
+                    if let Some(character) = key.character {
+                        let mut encoded = [0u8; 4];
+                        bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                    }
+                }
+                terminal::Key::Enter => bytes.push(b'\n'),
+                terminal::Key::Backspace => bytes.push(0x7f),
+                terminal::Key::Tab => bytes.push(b'\t'),
+                terminal::Key::Escape => bytes.push(0x1b),
+                terminal::Key::Character if key.ctrl && key.character == Some('d') => return Ok(0),
+                terminal::Key::Character if key.ctrl && key.character == Some('c') => {
+                    bytes.push(0x03);
+                }
+                _ => {}
+            }
+        }
+        let count = bytes.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+}
+
 /// Repaints the host terminal when the model changed.
 ///
 /// Renders the visible screen buffer as a frame: home the cursor, draw each

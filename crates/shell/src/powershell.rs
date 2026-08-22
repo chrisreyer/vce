@@ -380,6 +380,8 @@ impl<'os> PowerShell<'os> {
             "get-itemproperty" => Some(self.builtin_get_itemproperty(argv, stdout, stderr)),
             "set-itemproperty" => Some(self.builtin_set_itemproperty(argv, stdout, stderr)),
             "remove-itemproperty" => Some(self.builtin_remove_itemproperty(argv, stdout, stderr)),
+            "start-sleep" => Some(self.builtin_start_sleep(argv, stderr)),
+            "get-date" => Some(self.builtin_get_date(stdout)),
             "exit" => {
                 let code = argv
                     .get(1)
@@ -451,6 +453,38 @@ impl<'os> PowerShell<'os> {
     /// and the screen is redrawn empty.
     fn builtin_clear_host(&self, stdout: &mut dyn Output) -> ExitStatus {
         let _ = stdout.write(b"\x1b[3J\x1b[H\x1b[2J");
+        ExitStatus::SUCCESS
+    }
+
+    /// `Start-Sleep`: advances the virtual clock (`sleep`).
+    fn builtin_start_sleep(&self, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
+        let seconds = argv
+            .iter()
+            .skip(1)
+            .find(|argument| *argument != "-Seconds")
+            .and_then(|argument| argument.trim().parse::<f64>().ok())
+            .filter(|seconds| *seconds >= 0.0);
+        let Some(seconds) = seconds else {
+            let _ = stderr.write(
+                b"Start-Sleep : Cannot bind argument to parameter 'Seconds' because it is an empty string.\n",
+            );
+            return ExitStatus::FAILURE;
+        };
+        self.os
+            .engine()
+            .advance_time(std::time::Duration::from_secs_f64(seconds));
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-Date`: the current virtual time (`gd`).
+    fn builtin_get_date(&self, stdout: &mut dyn Output) -> ExitStatus {
+        let _ = stdout.write(
+            format!(
+                "{}\n",
+                os::datetime::format_timestamp(self.os.engine().time(), "%a %b %d %H:%M:%S %Y")
+            )
+            .as_bytes(),
+        );
         ExitStatus::SUCCESS
     }
 
@@ -1888,7 +1922,7 @@ fn normalize_path_argument(argument: &str) -> String {
 
 /// The PowerShell default alias set (the classic Windows PowerShell 5.1
 /// aliases, mapping short names to their cmdlets).
-fn default_aliases() -> [(&'static str, &'static str); 35] {
+fn default_aliases() -> [(&'static str, &'static str); 37] {
     [
         ("cat", "Get-Content"),
         ("cd", "Set-Location"),
@@ -1922,7 +1956,9 @@ fn default_aliases() -> [(&'static str, &'static str); 35] {
         ("rmdir", "Remove-Item"),
         ("sal", "Set-Alias"),
         ("sc", "Set-Content"),
+        ("sleep", "Start-Sleep"),
         ("sl", "Set-Location"),
+        ("gd", "Get-Date"),
         ("type", "Get-Content"),
         ("write", "Write-Output"),
     ]
@@ -1944,7 +1980,7 @@ mod tests {
             )
             .unwrap(),
         ));
-        let actor = windows.session("demo").unwrap();
+        let actor = windows.authenticate("demo", "").unwrap();
         let shell =
             Box::new(PowerShell::new(windows, actor, windows.environment().clone()).unwrap());
         (shell, windows)

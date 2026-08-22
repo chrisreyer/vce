@@ -441,7 +441,9 @@ fn windows_boots_with_layout_users_and_policy() {
     let windows = Windows::with_identity(&test_identity(), BOOT_TIME).expect("Windows boots");
     let engine = windows.engine();
 
-    let admin = windows.session("Administrator").unwrap();
+    // The built-in Administrator is disabled (it cannot log on); the
+    // filesystem operations here run as that account's identity directly.
+    let admin = engine::ActorId::new(500);
     for path in [
         "/Windows",
         "/Windows/System32",
@@ -456,13 +458,13 @@ fn windows_boots_with_layout_users_and_policy() {
     }
 
     let demo = windows
-        .session("demo")
+        .authenticate("demo", "")
         .expect("the host user has an account");
     assert_eq!(demo, engine::ActorId::new(1001));
 
     assert!(matches!(
-        windows.session("ghost"),
-        Err(OsError::UnknownUser(_))
+        windows.authenticate("ghost", ""),
+        Err(OsError::AuthenticationFailed(_))
     ));
 
     let environment = windows.environment();

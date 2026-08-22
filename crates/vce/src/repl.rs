@@ -149,11 +149,15 @@ impl<'os> InteractiveSession<'os> {
             self.in_command.store(true, Ordering::Relaxed);
             let mut command_stdout = self.output.clone();
             let mut command_stderr = self.output.clone();
+            // Commands read standard input from the virtual terminal: keys
+            // typed during the command reach `cat`, `sh`, and friends as
+            // the byte stream a real terminal would deliver.
+            let mut command_stdin = crate::host::TerminalInput::new(&self.terminal);
             last_status = self
                 .shell
                 .execute_with_terminal(
                     &pending,
-                    &mut engine::BytesInput::new(Vec::new()),
+                    &mut command_stdin,
                     &mut command_stdout,
                     &mut command_stderr,
                     Some(&mut self.terminal),

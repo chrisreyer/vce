@@ -110,6 +110,12 @@ impl WindowsUser {
         self.enabled
     }
 
+    /// Whether the account has a password set (an empty password means a
+    /// fresh install: the logon does not prompt).
+    pub fn has_password(&self) -> bool {
+        self.password != password_digest("")
+    }
+
     /// The account name.
     pub fn name(&self) -> &str {
         &self.name
@@ -182,13 +188,13 @@ impl WindowsUserDatabase {
             .cloned()
     }
 
-    /// Returns a user by name.
+    /// Returns a user by name (case-insensitive, like Windows accounts).
     pub fn by_name(&self, name: &str) -> Option<WindowsUser> {
         self.users
             .lock()
             .expect("windows user database lock poisoned")
             .values()
-            .find(|user| user.name() == name)
+            .find(|user| user.name().eq_ignore_ascii_case(name))
             .cloned()
     }
 
@@ -970,15 +976,22 @@ impl Windows {
             .clone()
     }
 
-    /// Opens a session for a named account.
+    /// Authenticates a named account against its password and enables a
+    /// session when they match (spec §20).
     ///
-    /// Password authentication arrives with the Windows security model; for
-    /// now, any known account can open a session.
-    pub fn session(&self, name: &str) -> Result<ActorId, OsError> {
+    /// Unknown accounts, disabled accounts, and wrong passwords are all
+    /// refused; the account's existence is not revealed by the error.
+    pub fn authenticate(&self, name: &str, password: &str) -> Result<ActorId, OsError> {
         let user = self
             .users
             .by_name(name)
-            .ok_or_else(|| OsError::UnknownUser(name.to_owned()))?;
+            .ok_or_else(|| OsError::AuthenticationFailed(name.to_owned()))?;
+        if !user.enabled() {
+            return Err(OsError::LockedAccount(name.to_owned()));
+        }
+        if user.password != password_digest(password) {
+            return Err(OsError::AuthenticationFailed(name.to_owned()));
+        }
         Ok(ActorId::new(user.rid() as u64))
     }
 }
@@ -990,5 +1003,51 @@ impl OperatingSystem for Windows {
 
     fn engine(&self) -> &Engine {
         &self.engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostIdentity;
+
+    #[test]
+    fn authenticate_accepts_the_right_password_and_hides_the_account() {
+        let windows =
+            Windows::with_identity(&HostIdentity::new("demo", "vce"), Timestamp::ZERO).unwrap();
+        windows.users.set_password("demo", "s3cret");
+        assert_eq!(
+            windows.authenticate("demo", "s3cret").unwrap().get(),
+            windows.users().by_name("demo").unwrap().rid() as u64
+        );
+        // A wrong password reports the same failure as an unknown account.
+        assert!(matches!(
+            windows.authenticate("demo", "wrong"),
+            Err(OsError::AuthenticationFailed(_))
+        ));
+        assert!(matches!(
+            windows.authenticate("nobody", "anything"),
+            Err(OsError::AuthenticationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn authenticate_refuses_disabled_accounts() {
+        let windows =
+            Windows::with_identity(&HostIdentity::new("Administrator", "vce"), Timestamp::ZERO)
+                .unwrap();
+        // The built-in Administrator is disabled, like real Windows.
+        assert!(matches!(
+            windows.authenticate("Administrator", ""),
+            Err(OsError::LockedAccount(_))
+        ));
+    }
+
+    #[test]
+    fn empty_password_accounts_open_without_a_password() {
+        let windows =
+            Windows::with_identity(&HostIdentity::new("demo", "vce"), Timestamp::ZERO).unwrap();
+        assert!(!windows.users().by_name("demo").unwrap().has_password());
+        assert!(windows.authenticate("demo", "").is_ok());
     }
 }

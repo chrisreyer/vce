@@ -56,8 +56,12 @@ struct Options {
     os: OsChoice,
     /// The shell to boot into; `None` follows the user's `$SHELL`.
     shell: Option<ShellChoice>,
-    /// The standard user name (password is the same as the name).
+    /// The standard user name (on Unix the password is the same as the
+    /// name; on Windows the account's password is used).
     user: Option<String>,
+    /// An explicit logon password (Windows); when absent and the account
+    /// has one, vce prompts.
+    password: Option<String>,
     /// The boot time, in virtual nanoseconds.
     boot_time: Timestamp,
 }
@@ -94,15 +98,17 @@ fn main() {
             Windows::with_identity(&identity, options.boot_time),
             &identity,
             options.shell,
+            options.password,
         ),
     }
 }
 
-/// Boots Windows, opens a session, and runs the PowerShell shell.
+/// Boots Windows, authenticates, and runs the PowerShell shell.
 fn run_windows(
     booted: Result<Windows, OsError>,
     identity: &HostIdentity,
     requested_shell: Option<ShellChoice>,
+    password: Option<String>,
 ) -> ! {
     let windows = match booted {
         Ok(windows) => windows,
@@ -119,10 +125,11 @@ fn run_windows(
     }
 
     let user_name = identity.username().to_owned();
-    let actor = match windows.session(&user_name) {
+    let interactive = std::io::stdin().is_terminal();
+    let actor = match login_windows(&windows, &user_name, password.as_deref(), interactive) {
         Ok(actor) => actor,
         Err(error) => {
-            eprintln!("login failed: {error}");
+            eprintln!("{error}");
             std::process::exit(1);
         }
     };
@@ -236,11 +243,79 @@ fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, OsError> {
         .authenticate(user_name, user_name, unix.groups())
 }
 
+/// Authenticates a Windows logon.
+///
+/// An account without a password (a fresh install) opens without prompting;
+/// an account with one takes `--password`, an interactive no-echo prompt,
+/// or — when stdin is not a terminal — the first line of standard input.
+fn login_windows(
+    windows: &Windows,
+    user_name: &str,
+    password: Option<&str>,
+    interactive: bool,
+) -> Result<engine::ActorId, String> {
+    let user = windows
+        .users()
+        .by_name(user_name)
+        .ok_or_else(|| format!("login failed: no account named '{user_name}'"))?;
+    if !user.enabled() {
+        return Err(format!(
+            "login failed: the account '{user_name}' is disabled"
+        ));
+    }
+    let password = match password {
+        Some(password) => password.to_owned(),
+        None if !user.has_password() => String::new(),
+        None if interactive => prompt_password(&format!("Password for {user_name}: ")),
+        None => {
+            let mut password = String::new();
+            let _ = std::io::stdin().read_line(&mut password);
+            password.trim_end().to_owned()
+        }
+    };
+    windows
+        .authenticate(user_name, &password)
+        .map_err(|_| format!("login failed: incorrect password for '{user_name}'"))
+}
+
+/// Prompts for a password with echo disabled, reading keys directly.
+fn prompt_password(prompt: &str) -> String {
+    use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write as _;
+    let _ = enable_raw_mode();
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut password = String::new();
+    while let Ok(Event::Key(key)) = event::read() {
+        match key.code {
+            KeyCode::Enter => break,
+            KeyCode::Backspace => {
+                password.pop();
+            }
+            KeyCode::Char(ch) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && ch == 'c' {
+                    password.clear();
+                    break;
+                }
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    password.push(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = disable_raw_mode();
+    println!();
+    password
+}
+
 /// Parses command-line flags.
 fn parse_args(args: Vec<String>) -> Result<Options, String> {
     let mut os_choice = OsChoice::Linux;
     let mut shell = None;
     let mut user = None;
+    let mut password = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -282,6 +357,14 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                         .clone(),
                 );
             }
+            "--password" => {
+                index += 1;
+                password = Some(
+                    args.get(index)
+                        .ok_or_else(|| "missing value for --password".to_owned())?
+                        .clone(),
+                );
+            }
             "--help" | "-h" => {
                 return Err(usage());
             }
@@ -303,11 +386,12 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
         os: os_choice,
         shell,
         user,
+        password,
         boot_time,
     })
 }
 
 /// The usage message.
 fn usage() -> String {
-    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell] [--user NAME]".to_owned()
+    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell] [--user NAME] [--password WORD]".to_owned()
 }

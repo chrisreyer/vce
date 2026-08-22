@@ -24,6 +24,7 @@ pub mod pwd;
 pub mod rm;
 pub mod seq;
 pub mod sh;
+pub mod sleep;
 pub mod sort;
 pub mod su;
 pub mod sudo;
@@ -60,6 +61,7 @@ pub use pwd::Pwd;
 pub use rm::Rm;
 pub use seq::Seq;
 pub use sh::Sh;
+pub use sleep::Sleep;
 pub use sort::Sort;
 pub use su::Su;
 pub use sudo::Sudo;
@@ -125,6 +127,7 @@ pub fn install(
         ("/usr/bin", "uniq", Arc::new(Uniq)),
         ("/usr/bin", "printf", Arc::new(Printf)),
         ("/usr/bin", "seq", Arc::new(Seq)),
+        ("/bin", "sleep", Arc::new(Sleep)),
         ("/usr/bin", "uname", Arc::new(Uname)),
         ("/usr/bin", "whoami", Arc::new(Whoami)),
         ("/usr/bin", "env", Arc::new(Env)),
