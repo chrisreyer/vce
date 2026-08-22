@@ -79,7 +79,13 @@ impl Command for Sudo {
             return Ok(ExitStatus::FAILURE);
         }
 
-        let target_argv = context.argv[1..].to_vec();
+        // `sudo -S`: read the password from standard input (the default in
+        // non-terminal contexts); the flag itself is not launched.
+        let target_argv: Vec<String> = context.argv[1..]
+            .iter()
+            .skip_while(|argument| matches!(argument.as_str(), "-S" | "-n"))
+            .cloned()
+            .collect();
         let elevated = context
             .credentials
             .elevate(UserId::ROOT, GroupId::ROOT)

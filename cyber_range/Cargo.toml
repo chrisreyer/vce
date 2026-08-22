@@ -1,0 +1,22 @@
+[package]
+name = "cyber_range"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CyberRange: the security-training game built on VCE"
+
+[[bin]]
+name = "cr"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../crates/engine" }
+os = { path = "../crates/os" }
+shell = { path = "../crates/shell" }
+terminal = { path = "../crates/terminal" }
+vce = { path = "../crates/vce" }
+crossterm = "0.29"
+
+[lints]
+workspace = true

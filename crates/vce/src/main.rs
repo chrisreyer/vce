@@ -13,9 +13,6 @@
 //! model is rendered onto the host console, `man`/`nano` use the alternate
 //! screen, and keys are forwarded while commands run.
 
-mod host;
-mod repl;
-
 use std::io::IsTerminal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -126,7 +123,7 @@ fn run_windows(
 
     let user_name = identity.username().to_owned();
     let interactive = std::io::stdin().is_terminal();
-    let actor = match login_windows(&windows, &user_name, password.as_deref(), interactive) {
+    let actor = match vce::login_windows(&windows, &user_name, password.as_deref(), interactive) {
         Ok(actor) => actor,
         Err(error) => {
             eprintln!("{error}");
@@ -143,11 +140,11 @@ fn run_windows(
         };
 
     let status = if std::io::stdin().is_terminal() {
-        let mut session = repl::InteractiveSession::new(shell);
+        let mut session = vce::repl::InteractiveSession::new(shell);
         session.run()
     } else {
         let mut stdin = std::io::stdin();
-        repl::run_line_mode(&mut *shell, &mut stdin)
+        vce::repl::run_line_mode(&mut *shell, &mut stdin)
     };
     std::process::exit(status);
 }
@@ -201,11 +198,11 @@ fn run_unix(
     };
 
     let status = if std::io::stdin().is_terminal() {
-        let mut session = repl::InteractiveSession::new(shell);
+        let mut session = vce::repl::InteractiveSession::new(shell);
         session.run()
     } else {
         let mut stdin = std::io::stdin();
-        repl::run_line_mode(&mut *shell, &mut stdin)
+        vce::repl::run_line_mode(&mut *shell, &mut stdin)
     };
     std::process::exit(status);
 }
@@ -239,75 +236,7 @@ impl UnixBooted for MacOS {
 
 /// Authenticates the standard user (password equals the user name).
 fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, OsError> {
-    unix.users()
-        .authenticate(user_name, user_name, unix.groups())
-}
-
-/// Authenticates a Windows logon.
-///
-/// An account without a password (a fresh install) opens without prompting;
-/// an account with one takes `--password`, an interactive no-echo prompt,
-/// or — when stdin is not a terminal — the first line of standard input.
-fn login_windows(
-    windows: &Windows,
-    user_name: &str,
-    password: Option<&str>,
-    interactive: bool,
-) -> Result<engine::ActorId, String> {
-    let user = windows
-        .users()
-        .by_name(user_name)
-        .ok_or_else(|| format!("login failed: no account named '{user_name}'"))?;
-    if !user.enabled() {
-        return Err(format!(
-            "login failed: the account '{user_name}' is disabled"
-        ));
-    }
-    let password = match password {
-        Some(password) => password.to_owned(),
-        None if !user.has_password() => String::new(),
-        None if interactive => prompt_password(&format!("Password for {user_name}: ")),
-        None => {
-            let mut password = String::new();
-            let _ = std::io::stdin().read_line(&mut password);
-            password.trim_end().to_owned()
-        }
-    };
-    windows
-        .authenticate(user_name, &password)
-        .map_err(|_| format!("login failed: incorrect password for '{user_name}'"))
-}
-
-/// Prompts for a password with echo disabled, reading keys directly.
-fn prompt_password(prompt: &str) -> String {
-    use crossterm::event::{self, Event, KeyCode, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-    use std::io::Write as _;
-    let _ = enable_raw_mode();
-    print!("{prompt}");
-    let _ = std::io::stdout().flush();
-    let mut password = String::new();
-    while let Ok(Event::Key(key)) = event::read() {
-        match key.code {
-            KeyCode::Enter => break,
-            KeyCode::Backspace => {
-                password.pop();
-            }
-            KeyCode::Char(ch) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && ch == 'c' {
-                    password.clear();
-                    break;
-                }
-                if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                    password.push(ch);
-                }
-            }
-            _ => {}
-        }
-    }
-    let _ = disable_raw_mode();
-    println!();
-    password
+    vce::login(unix, user_name)
 }
 
 /// Parses command-line flags.

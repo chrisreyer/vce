@@ -22,6 +22,7 @@ pub mod printf;
 pub mod ps;
 pub mod pwd;
 pub mod rm;
+pub mod sed;
 pub mod seq;
 pub mod sh;
 pub mod sleep;
@@ -59,6 +60,7 @@ pub use printf::Printf;
 pub use ps::Ps;
 pub use pwd::Pwd;
 pub use rm::Rm;
+pub use sed::Sed;
 pub use seq::Seq;
 pub use sh::Sh;
 pub use sleep::Sleep;
@@ -128,6 +130,7 @@ pub fn install(
         ("/usr/bin", "printf", Arc::new(Printf)),
         ("/usr/bin", "seq", Arc::new(Seq)),
         ("/bin", "sleep", Arc::new(Sleep)),
+        ("/bin", "sed", Arc::new(Sed)),
         ("/usr/bin", "uname", Arc::new(Uname)),
         ("/usr/bin", "whoami", Arc::new(Whoami)),
         ("/usr/bin", "env", Arc::new(Env)),

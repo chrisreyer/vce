@@ -156,6 +156,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyber_range"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "engine",
+ "os",
+ "shell",
+ "terminal",
+ "vce",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use engine::VirtualPath;
+use engine::{Input, VirtualPath};
 use os::runtime::resolve_path_name;
 use shell::Shell;
 use terminal::{Key, KeyEvent, Terminal};
@@ -570,7 +570,7 @@ impl Drop for RestoreTerminal {
 /// fall back to their non-interactive behavior. Incomplete constructs (here
 /// documents, multi-line `if`/`while`) buffer until they parse, so piped
 /// scripts behave like scripts. Returns the exit status of the last command.
-pub fn run_line_mode<R: Read>(shell: &mut dyn Shell, input: &mut R) -> i32 {
+pub fn run_line_mode<R: Read + Send + Sync>(shell: &mut dyn Shell, input: &mut R) -> i32 {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     run_lines(
@@ -582,9 +582,9 @@ pub fn run_line_mode<R: Read>(shell: &mut dyn Shell, input: &mut R) -> i32 {
 }
 
 /// The line-mode core, over generic streams (testable).
-fn run_lines(
+fn run_lines<R: Read + Send + Sync>(
     shell: &mut dyn Shell,
-    input: &mut dyn Read,
+    input: &mut R,
     stdout: &mut dyn engine::Output,
     stderr: &mut dyn engine::Output,
 ) -> i32 {
@@ -604,12 +604,10 @@ fn run_lines(
             continue;
         }
         let trimmed = pending.trim();
-        let status = shell.execute(
-            trimmed,
-            &mut engine::BytesInput::new(Vec::new()),
-            stdout,
-            stderr,
-        );
+        // Commands share the script's reader, so stdin-driven tools read
+        // the script itself: `sudo -S` takes the following line as its
+        // password, like a real scripted shell.
+        let status = shell.execute(trimmed, &mut ReadInput(&mut reader), stdout, stderr);
         last_status = status.code();
         pending.clear();
         // `exit [N]` ends the session with its status.
@@ -647,6 +645,19 @@ fn common_prefix(candidates: &[String]) -> String {
         }
     }
     prefix
+}
+
+/// An [`engine::Input`] over a byte reader (line mode, scripts, tests).
+///
+/// Commands receive the session's own reader, so stdin-driven commands
+/// read the script's remaining input — the real behavior of a scripted
+/// shell. Commands that never read stdin are unaffected.
+struct ReadInput<'a, R: std::io::Read + Send + Sync>(&'a mut R);
+
+impl<R: std::io::Read + Send + Sync> Input for ReadInput<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, engine::InputError> {
+        self.0.read(buffer).map_err(engine::InputError::Io)
+    }
 }
 
 #[cfg(test)]

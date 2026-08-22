@@ -10,6 +10,10 @@ description = "The VCE application: a playable virtual machine with an interacti
 name = "vce"
 path = "src/main.rs"
 
+[lib]
+name = "vce"
+path = "src/lib.rs"
+
 [dependencies]
 crossterm = "0.29"
 engine = { path = "../engine" }
