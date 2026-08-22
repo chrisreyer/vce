@@ -12,6 +12,10 @@ use crate::error::OsError;
 use crate::runtime::ExitStatus;
 use crate::windows::command::{WindowsCommand, WindowsCommandContext};
 
+/// The `sc` argument-validation message, printed by every subcommand that
+/// is missing a required operand.
+const SC_INVALID_SYNTAX: &[u8] = b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n";
+
 /// The `net` command: user and group administration from the local
 /// databases (`net user`, `net localgroup`, `net accounts`).
 pub struct Net;
@@ -366,9 +370,7 @@ impl WindowsCommand for Sc {
             "config" => self.config(context),
             "delete" => self.delete(context),
             _ => {
-                let _ = context
-                    .stderr
-                    .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+                let _ = context.stderr.write(SC_INVALID_SYNTAX);
                 Ok(ExitStatus::FAILURE)
             }
         }
@@ -547,9 +549,7 @@ impl Sc {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let Some(name) = context.argv.get(2) else {
-            let _ = context
-                .stderr
-                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
         let Some(object) = self.find_service(context, engine, actor, name)? else {
@@ -581,9 +581,7 @@ impl Sc {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let Some(name) = context.argv.get(2) else {
-            let _ = context
-                .stderr
-                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
         let Some(object) = self.find_service(context, engine, actor, name)? else {
@@ -609,9 +607,7 @@ impl Sc {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let Some(name) = context.argv.get(2) else {
-            let _ = context
-                .stderr
-                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
         let Some(object) = self.find_service(context, engine, actor, name)? else {
@@ -630,9 +626,7 @@ impl Sc {
             }
         }
         let Some(start_type) = start_type else {
-            let _ = context
-                .stderr
-                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
         let canonical = match start_type.as_str() {
@@ -666,9 +660,7 @@ impl Sc {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let Some(name) = context.argv.get(2) else {
-            let _ = context
-                .stderr
-                .write(b"Invalid syntax for 'sc'. Type \"sc /?\" for help.\n");
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
         let Some(object) = self.find_service(context, engine, actor, name)? else {

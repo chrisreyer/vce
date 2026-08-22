@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use engine::{
     ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, CreateOptions,
-    DetachedNamespace, Engine, MetadataPatch, MetadataValue, Name, ObjectId, Timestamp,
-    VirtualClock, VirtualPath,
+    DetachedNamespace, Engine, MetadataPatch, MetadataValue, ObjectId, Timestamp, VirtualClock,
+    VirtualPath,
 };
 
 use super::{Environment, HostIdentity, OperatingSystem, OsError};
@@ -821,55 +821,27 @@ impl Windows {
         cwd: &VirtualPath,
     ) -> Result<ObjectId, OsError> {
         let parent = self.namespace("processes")?;
-        let object = self.engine.create_directory_with_options(
-            Some(actor),
-            parent,
-            Name::new(&pid.to_string())?,
-            CreateOptions {
-                owner: Some(actor),
-                ..CreateOptions::default()
-            },
-        )?;
         let user = self
             .users
             .get(actor.get() as u32)
             .map(|user| user.name().to_owned())
             .unwrap_or_default();
-        let patch = MetadataPatch {
-            extensions: [
-                (
-                    "pid".to_owned(),
-                    Some(MetadataValue::Unsigned(u64::from(pid))),
-                ),
-                ("user".to_owned(), Some(MetadataValue::String(user))),
-                (
-                    "executable".to_owned(),
-                    Some(MetadataValue::String(executable.to_owned())),
-                ),
-                (
-                    "arguments".to_owned(),
-                    Some(MetadataValue::String(arguments.join(" "))),
-                ),
-                (
-                    "state".to_owned(),
-                    Some(MetadataValue::String("running".to_owned())),
-                ),
-                (
-                    "cwd".to_owned(),
-                    Some(MetadataValue::String(cwd.to_string())),
-                ),
-                (
-                    "start".to_owned(),
-                    Some(MetadataValue::Unsigned(self.engine.time().as_nanos())),
-                ),
-            ]
-            .into(),
-            ..MetadataPatch::default()
-        };
-        self.engine
-            .update_metadata(Some(actor), object, &patch)
-            .map_err(OsError::Engine)?;
-        Ok(object)
+        crate::process::create(
+            &self.engine,
+            parent,
+            Some(actor),
+            pid,
+            0,
+            &user,
+            executable,
+            &arguments.join(" "),
+            cwd,
+            self.engine.time().as_nanos(),
+            CreateOptions {
+                owner: Some(actor),
+                ..CreateOptions::default()
+            },
+        )
     }
 
     /// Records the final state of a process object.
@@ -879,26 +851,15 @@ impl Windows {
         object: ObjectId,
         exit_status: crate::runtime::ExitStatus,
     ) -> Result<(), OsError> {
-        let patch = MetadataPatch {
-            extensions: [
-                (
-                    "state".to_owned(),
-                    Some(MetadataValue::String("completed".to_owned())),
-                ),
-                (
-                    "exit_status".to_owned(),
-                    Some(MetadataValue::Unsigned(u64::from(exit_status.code()))),
-                ),
-            ]
-            .into(),
-            ..MetadataPatch::default()
-        };
-        self.engine
-            .update_metadata(Some(actor), object, &patch)
-            .map_err(OsError::Engine)?;
-        Ok(())
+        crate::process::finalize(&self.engine, Some(actor), object, exit_status.code())
     }
 
+    /// Records a launched invocation as an OS-visible process object.
+    ///
+    /// The object's name is the pid, so `taskkill /PID` finds it by name.
+    /// The invocation is created `running`; [`Self::finish_process`] records
+    /// its final state.
+    ///
     /// Resolves a command name for a session: names with a path separator
     /// are used directly, otherwise each `PATH` entry is tried. Returns the
     /// executable object and its behavior when bound.

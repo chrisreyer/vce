@@ -120,7 +120,7 @@ fn zsh_run_builtin(
         "which" => zsh_which(core, argv, stdout, stderr),
         "where" => zsh_where(core, argv, stdout, stderr),
         "type" => zsh_type(core, argv, stdout, stderr),
-        "exit" => ExitStatus::SUCCESS,
+        "exit" => core.request_exit(argv.get(1).map(String::as_str)),
         _ => return None,
     };
     Some(status)
@@ -533,6 +533,10 @@ impl<'os> crate::Shell for Zsh<'os> {
     ) -> ExitStatus {
         self.core
             .execute_with_terminal(line, stdin, stdout, stderr, terminal)
+    }
+
+    fn take_exit_status(&mut self) -> Option<ExitStatus> {
+        self.core.take_exit_request()
     }
 }
 

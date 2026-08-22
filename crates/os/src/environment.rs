@@ -1,7 +1,7 @@
 //! The process environment and PATH.
 //!
 //! The environment is OS-owned state (spec §15). It is a deterministic,
-//! insertion-ordered map of variables; PATH is a dedicated view over it.
+//! sorted map of variables; PATH is a dedicated view over it.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,9 @@ const PATH_DELIMITERS: &[char] = &[':', ';'];
 /// A set of environment variables.
 ///
 /// Variables are stored sorted by key so that iteration order is
-/// deterministic (a property the Shell and commands can rely on).
+/// deterministic (a property the Shell and commands can rely on). This is a
+/// deliberate choice over insertion order: two sessions that set the same
+/// variables in different orders still iterate identically.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Environment {
     vars: BTreeMap<String, String>,

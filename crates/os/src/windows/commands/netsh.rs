@@ -9,6 +9,13 @@ use crate::firewall::Rule;
 use crate::runtime::ExitStatus;
 use crate::windows::command::{WindowsCommand, WindowsCommandContext};
 
+/// Usage line of the `set allprofiles state` form.
+const USAGE_SET_STATE: &[u8] = b"Usage: netsh advfirewall set allprofiles state on|off\n";
+
+/// Usage line of the `firewall add rule` form.
+const USAGE_ADD_RULE: &[u8] =
+    b"Usage: netsh advfirewall firewall add rule name=<name> dir=in|out action=allow|block [protocol=TCP|UDP] [localport=<port>]\n";
+
 /// The `netsh` command.
 pub struct Netsh;
 
@@ -45,18 +52,14 @@ impl Netsh {
         if !args.first().is_some_and(|arg| arg == "allprofiles")
             || !args.get(1).is_some_and(|arg| arg == "state")
         {
-            let _ = context
-                .stderr
-                .write(b"Usage: netsh advfirewall set allprofiles state on|off\n");
+            let _ = context.stderr.write(USAGE_SET_STATE);
             return Ok(ExitStatus::FAILURE);
         }
         let enabled = match args.get(2).map(String::as_str) {
             Some("on") => true,
             Some("off") => false,
             _ => {
-                let _ = context
-                    .stderr
-                    .write(b"Usage: netsh advfirewall set allprofiles state on|off\n");
+                let _ = context.stderr.write(USAGE_SET_STATE);
                 return Ok(ExitStatus::FAILURE);
             }
         };
@@ -134,19 +137,19 @@ impl Netsh {
             } else if let Some(value) = argument.strip_prefix("localport=") {
                 port = value.parse::<u16>().ok();
             } else if argument.strip_prefix("dir=").is_none() {
-                let _ = context.stderr.write(b"Usage: netsh advfirewall firewall add rule name=<name> dir=in|out action=allow|block [protocol=TCP|UDP] [localport=<port>]\n");
+                let _ = context.stderr.write(USAGE_ADD_RULE);
                 return Ok(ExitStatus::FAILURE);
             }
         }
         let Some(name) = name else {
-            let _ = context.stderr.write(b"Usage: netsh advfirewall firewall add rule name=<name> dir=in|out action=allow|block [protocol=TCP|UDP] [localport=<port>]\n");
+            let _ = context.stderr.write(USAGE_ADD_RULE);
             return Ok(ExitStatus::FAILURE);
         };
         let action = match action.as_str() {
             "allow" => "ALLOW",
             "block" => "BLOCK",
             _ => {
-                let _ = context.stderr.write(b"Usage: netsh advfirewall firewall add rule name=<name> dir=in|out action=allow|block [protocol=TCP|UDP] [localport=<port>]\n");
+                let _ = context.stderr.write(USAGE_ADD_RULE);
                 return Ok(ExitStatus::FAILURE);
             }
         };

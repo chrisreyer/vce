@@ -1,6 +1,7 @@
 //! The `ls` command (spec §20, §24).
 //!
-//! Lists directory contents with the common BSD/macOS options: `-a`/`-A`
+//! Lists directory contents with the common Unix options shared by the
+//! macOS and Linux flavors: `-a`/`-A`
 //! hidden entries, `-l` long format (mode, owner, group, size, mtime),
 //! `-G` colorized output, `-F` classification markers, `-h` human sizes,
 //! `-t`/`-S` sorting with `-r` reversal, `-R` recursion, `-d` directories
@@ -159,7 +160,7 @@ impl Ls {
         }
 
         if !flags.directories_only {
-            let children = render_entries(context, flags, path, entries)?;
+            let children = render_entries(context, flags, entries)?;
             if flags.recursive {
                 for (name, _) in children {
                     let child_path = path.join(&engine::Name::new(&name).expect("valid name"));
@@ -288,7 +289,6 @@ fn parse_flag(ch: char) -> Option<fn(LsFlags) -> LsFlags> {
 fn render_entries(
     context: &mut CommandContext<'_, '_, '_, '_>,
     flags: &LsFlags,
-    path: &engine::VirtualPath,
     entries: Vec<(engine::Name, engine::ObjectId)>,
 ) -> Result<Vec<(String, engine::ObjectId)>, OsError> {
     let actor = Some(context.credentials.actor());
@@ -342,7 +342,7 @@ fn render_entries(
             .stdout
             .write(format!("{}\n", names.join(", ")).as_bytes());
     } else {
-        let mut names: Vec<String> = collected
+        let names: Vec<String> = collected
             .iter()
             .map(|(name, object)| {
                 let display = styled_name(context, flags, *object, name);
@@ -359,17 +359,12 @@ fn render_entries(
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|width| *width > 20)
             .unwrap_or(80);
-        if flags.no_sort {
-            // `-f` keeps the filesystem order; render one name per line to
-            // stay faithful to the unsorted sequence.
-            let _ = &mut names;
-            let _ = width;
-        }
+        // `-f` keeps the filesystem order; the entries arrive in that order
+        // because sorting above is skipped when `no_sort` is set.
         for line in columnar(&names, width) {
             let _ = context.stdout.write(format!("{line}\n").as_bytes());
         }
     }
-    let _ = path;
     Ok(collected)
 }
 

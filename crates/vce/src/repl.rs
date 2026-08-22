@@ -131,9 +131,6 @@ impl<'os> InteractiveSession<'os> {
                 Some(line) => line,
                 None => break,
             };
-            if line.trim() == "exit" {
-                break;
-            }
             pending.push_str(&line);
             pending.push('\n');
 
@@ -163,6 +160,12 @@ impl<'os> InteractiveSession<'os> {
                 )
                 .code();
             self.in_command.store(false, Ordering::Relaxed);
+            // `exit [N]` ends the session with its status; the decision
+            // belongs to the shell language, not to input matching.
+            if let Some(status) = self.shell.take_exit_status() {
+                last_status = status.code();
+                break;
+            }
             self.render();
         }
         // Restore the normal screen before leaving.
@@ -597,10 +600,6 @@ fn run_lines(
             continue;
         }
         let trimmed = pending.trim();
-        if trimmed == "exit" {
-            pending.clear();
-            break;
-        }
         let status = shell.execute(
             trimmed,
             &mut engine::BytesInput::new(Vec::new()),
@@ -609,6 +608,11 @@ fn run_lines(
         );
         last_status = status.code();
         pending.clear();
+        // `exit [N]` ends the session with its status.
+        if let Some(exit_status) = shell.take_exit_status() {
+            last_status = exit_status.code();
+            break;
+        }
     }
     if !pending.trim().is_empty() {
         let _ = stderr.write(b"bash: syntax error: incomplete input\n");

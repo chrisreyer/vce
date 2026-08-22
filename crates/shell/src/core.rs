@@ -91,6 +91,17 @@ impl os::runtime::Command for ShellInterpreter {
     }
 }
 
+/// A positional-parameter scope pushed for a function call or script
+/// invocation (spec §24). Inside the scope, `$0` is the name and `$1`…
+/// are the arguments; scopes nest, so an inner call never clobbers the
+/// caller's parameters.
+struct PositionalFrame {
+    /// `$0`: the function or script name.
+    name: String,
+    /// The arguments: `$1` is `args[0]`.
+    args: Vec<String>,
+}
+
 /// The shared session state and execution machinery (spec §26).
 ///
 /// The core owns the session's working directory, environment, and the
@@ -120,6 +131,13 @@ pub struct ShellCore<'os> {
     loop_break: bool,
     /// A `continue` executed inside a loop (cleared per command line).
     loop_continue: bool,
+    /// An `exit [N]` executed by the session (spec §24). When set, the
+    /// shell stops processing the current line and the application stops
+    /// reading input; the value is the process exit status.
+    exit_request: Option<ExitStatus>,
+    /// Positional-parameter frames (spec §24): functions and script
+    /// invocations push one, restored on return. Empty at the prompt.
+    positionals: Vec<PositionalFrame>,
     /// The directory stack (`pushd`/`popd`/`dirs`).
     dir_stack: Vec<VirtualPath>,
     /// The previous working directory, for `cd -` (OLDPWD).
@@ -162,6 +180,8 @@ impl<'os> ShellCore<'os> {
             hash: BTreeMap::new(),
             loop_break: false,
             loop_continue: false,
+            exit_request: None,
+            positionals: Vec::new(),
             dir_stack: Vec::new(),
             previous_cwd: None,
             expanding_aliases: Vec::new(),
@@ -316,7 +336,7 @@ impl<'os> ShellCore<'os> {
         };
 
         let mut last_status = ExitStatus::SUCCESS;
-        for complete_command in program.complete_commands {
+        'commands: for complete_command in program.complete_commands {
             for item in complete_command.0 {
                 let background = matches!(item.1, ast::SeparatorOperator::Async);
                 let (status, returned) = self.execute_and_or_list(
@@ -330,9 +350,55 @@ impl<'os> ShellCore<'os> {
                 terminal = returned;
                 last_status = status;
                 self.environment.set("?", last_status.code().to_string());
+                // `exit` stops further commands on this line (spec §24).
+                if self.exit_request.is_some() {
+                    break 'commands;
+                }
             }
         }
         last_status
+    }
+
+    /// The positional value for a key in the innermost frame, if one is
+    /// active: `$0` (the name), `#` (`$#`, the argument count), `@`/`*`
+    /// (all arguments, space-joined), or a decimal index (`1`, `10`).
+    ///
+    /// Crate-visible because word expansion (`expansion`) consults it.
+    pub(crate) fn positional_value(&self, key: &str) -> Option<String> {
+        let frame = self.positionals.last()?;
+        match key {
+            "0" => Some(frame.name.clone()),
+            "#" => Some(frame.args.len().to_string()),
+            "@" | "*" => Some(frame.args.join(" ")),
+            _ => key
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| frame.args.get(index).cloned()),
+        }
+    }
+
+    /// Records an `exit [N]` request and returns its status.
+    ///
+    /// The status argument follows real shells: a missing or non-numeric
+    /// argument means success; an out-of-range value wraps modulo 256
+    /// (`exit 300` exits with status 44, like bash).
+    pub fn request_exit(&mut self, status_argument: Option<&str>) -> ExitStatus {
+        let code = status_argument
+            .and_then(|argument| argument.trim().parse::<i64>().ok())
+            .map_or(0, |value| u8::try_from(value & 0xFF).unwrap_or(0));
+        let status = ExitStatus::new(code);
+        self.exit_request = Some(status);
+        status
+    }
+
+    /// Takes a pending `exit` request, if any.
+    ///
+    /// The application calls this after executing a line: when it returns
+    /// `Some`, the session is over and the carried status is the process
+    /// exit code.
+    pub fn take_exit_request(&mut self) -> Option<ExitStatus> {
+        self.exit_request.take()
     }
 
     /// Executes one and-or list (spec §29: `&&`/`||` semantics).
@@ -1371,12 +1437,26 @@ impl<'os> ShellCore<'os> {
     ) -> ExitStatus {
         if argv.get(1).is_some_and(|argument| argument == "-c") {
             let script = argv.get(2).cloned().unwrap_or_default();
-            return self.execute(&script, stdin, stdout, stderr);
+            // After the script text, the first word becomes `$0` and the
+            // rest are `$1`…, as in real shells.
+            let mut rest = argv.iter().skip(3).cloned();
+            let name = rest.next().unwrap_or_else(|| self.dialect.name.to_owned());
+            self.positionals.push(PositionalFrame {
+                name,
+                args: rest.collect(),
+            });
+            let status = self.execute(&script, stdin, stdout, stderr);
+            self.positionals.pop();
+            return status;
         }
         let Some(path) = argv.get(1) else {
             // `sh` with no arguments reads commands from standard input
             // until end of stream, like the real shell. Returns the last
             // command's status.
+            self.positionals.push(PositionalFrame {
+                name: self.dialect.name.to_owned(),
+                args: Vec::new(),
+            });
             let mut line = String::new();
             let mut status = ExitStatus::SUCCESS;
             loop {
@@ -1384,6 +1464,9 @@ impl<'os> ShellCore<'os> {
                     Ok(true) => {
                         status = self.execute(&line, stdin, stdout, stderr);
                         line.clear();
+                        if self.exit_request.is_some() {
+                            break;
+                        }
                     }
                     Ok(false) => break,
                     Err(_) => {
@@ -1392,12 +1475,25 @@ impl<'os> ShellCore<'os> {
                     }
                 }
             }
+            self.positionals.pop();
             return status;
         };
-        self.execute_script(path, stdin, stdout, stderr)
+        // Script arguments follow the path: `bash script.sh a b` gives
+        // `$1=a`, `$2=b`, with `$0` the script path.
+        self.positionals.push(PositionalFrame {
+            name: path.clone(),
+            args: argv.iter().skip(2).cloned().collect(),
+        });
+        let status = self.execute_script(path, stdin, stdout, stderr);
+        self.positionals.pop();
+        status
     }
 
     /// Dispatches a function or a builtin (spec §25: function → builtin).
+    ///
+    /// A function call pushes a positional frame (`$0` = the function name,
+    /// `$1`… = the arguments), so functions can use `$1`, `$#`, `$@`, and
+    /// the caller's parameters are restored on return.
     fn try_builtin(
         &mut self,
         name: &str,
@@ -1407,7 +1503,13 @@ impl<'os> ShellCore<'os> {
         stderr: &mut dyn Output,
     ) -> Option<ExitStatus> {
         if let Some(source) = self.functions.get(name).cloned() {
-            return Some(self.execute(&source, stdin, stdout, stderr));
+            self.positionals.push(PositionalFrame {
+                name: name.to_owned(),
+                args: argv.iter().skip(1).cloned().collect(),
+            });
+            let status = self.execute(&source, stdin, stdout, stderr);
+            self.positionals.pop();
+            return Some(status);
         }
         (self.dialect.run_builtin)(self, name, argv, stdin, stdout, stderr)
     }
@@ -1540,13 +1642,11 @@ impl<'os> ShellCore<'os> {
         if let Ok(entries) = self.os.engine().list(actor, object) {
             for (name, _) in entries {
                 if crate::expansion::glob_match(name.as_str(), file_pattern) {
-                    let path = directory.join(&name);
                     let display = if directory_text.is_empty() {
                         name.as_str().to_owned()
                     } else {
                         format!("{directory_text}/{}", name.as_str())
                     };
-                    let _ = path;
                     matches.push(display);
                 }
             }
@@ -1604,7 +1704,7 @@ impl<'os> ShellCore<'os> {
             .to_owned();
         let parent = engine.lookup(actor, &parent_path)?;
         let name = engine::Name::new(&name_str)?;
-        let file = engine.create_file_with_options(
+        engine.create_file_with_options(
             actor,
             parent,
             name,
@@ -1615,7 +1715,6 @@ impl<'os> ShellCore<'os> {
             }
             .to_create_options(Some(self.credentials.actor())),
         )?;
-        let _ = file;
         Ok(())
     }
 
@@ -1661,6 +1760,11 @@ impl<'os> ShellCore<'os> {
         let mut last_status = ExitStatus::SUCCESS;
         for line in text.lines() {
             last_status = self.execute(line, stdin, stdout, stderr);
+            // `exit` inside a script stops the script (spec §30); the
+            // request stays pending so the session ends with its status.
+            if self.exit_request.is_some() {
+                break;
+            }
         }
         last_status
     }
@@ -1953,7 +2057,15 @@ impl<'os> ShellCore<'os> {
             return ExitStatus::FAILURE;
         };
         let source = String::from_utf8_lossy(&bytes);
-        self.execute(&source, stdin, stdout, stderr)
+        // Sourced files see `$0` = their name and `$1`… = any extra
+        // arguments, as in real shells.
+        self.positionals.push(PositionalFrame {
+            name: target.clone(),
+            args: argv.iter().skip(2).cloned().collect(),
+        });
+        let status = self.execute(source.trim_end(), stdin, stdout, stderr);
+        self.positionals.pop();
+        status
     }
 
     /// The `:` null command: does nothing and succeeds.
@@ -2080,42 +2192,8 @@ fn arithmetic(value: &str) -> i64 {
 }
 
 /// Formats a virtual timestamp as a Unix-style "Last login" line, for
-/// example `Fri Aug 21 01:16:56`, using the standard days-to-civil
-/// algorithm (no date library needed).
+/// example `Fri Aug 21 01:16:56` (the macOS convention: weekday, month,
+/// day, and clock time, with no year).
 pub fn format_login_line(timestamp: engine::Timestamp) -> String {
-    let seconds = timestamp.as_nanos() / 1_000_000_000;
-    let days = seconds / 86_400;
-    let seconds_of_day = seconds % 86_400;
-    let z = i64::try_from(days).unwrap_or(0);
-    let (year, month, day) = civil_from_days(z);
-    let weekday = WEEKDAYS[usize::try_from((z + 4).rem_euclid(7)).unwrap_or(0)];
-    let month_name = MONTHS[(month - 1) as usize];
-    let _ = year;
-    let hour = seconds_of_day / 3600;
-    let minute = (seconds_of_day % 3600) / 60;
-    let second = seconds_of_day % 60;
-    format!("{weekday} {month_name} {day:02} {hour:02}:{minute:02}:{second:02}")
-}
-
-/// The weekday names, indexed by `(days_since_epoch + 4) mod 7`.
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// The month names.
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Converts days since the Unix epoch to `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
+    os::datetime::format_timestamp(timestamp, "%a %b %d %H:%M:%S")
 }

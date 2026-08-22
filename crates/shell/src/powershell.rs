@@ -34,6 +34,9 @@ pub struct PowerShell<'os> {
     /// The session aliases (PowerShell's default alias set, plus any
     /// defined with `Set-Alias`). Aliases map a name to a cmdlet.
     aliases: std::collections::BTreeMap<String, String>,
+    /// A pending `exit` request (`exit [N]`). When set, the application
+    /// stops reading input; the value is the process exit status.
+    exit_request: Option<ExitStatus>,
 }
 
 impl<'os> PowerShell<'os> {
@@ -67,6 +70,7 @@ impl<'os> PowerShell<'os> {
             cwd,
             environment,
             aliases,
+            exit_request: None,
         })
     }
 
@@ -376,7 +380,15 @@ impl<'os> PowerShell<'os> {
             "get-itemproperty" => Some(self.builtin_get_itemproperty(argv, stdout, stderr)),
             "set-itemproperty" => Some(self.builtin_set_itemproperty(argv, stdout, stderr)),
             "remove-itemproperty" => Some(self.builtin_remove_itemproperty(argv, stdout, stderr)),
-            "exit" => Some(ExitStatus::SUCCESS),
+            "exit" => {
+                let code = argv
+                    .get(1)
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .map_or(0, |value| u8::try_from(value & 0xFF).unwrap_or(0));
+                let status = ExitStatus::new(code);
+                self.exit_request = Some(status);
+                Some(status)
+            }
             _ => None,
         }
     }
@@ -829,43 +841,23 @@ impl<'os> PowerShell<'os> {
                 return ExitStatus::FAILURE;
             }
         };
-        let mut entries: Vec<(String, u32)> = Vec::new();
-        let children = match engine.list(actor, processes.id()) {
-            Ok(children) => children,
+        let processes = match os::process::list(engine, actor, processes.id()) {
+            Ok(processes) => processes,
             Err(error) => {
                 let _ = stderr.write(format!("Get-Process : {error}\n").as_bytes());
                 return ExitStatus::FAILURE;
             }
         };
-        for (name, object) in children {
-            let metadata = match engine.metadata(actor, object) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            let pid = metadata
-                .extension("pid")
-                .and_then(|value| match value {
-                    engine::MetadataValue::Unsigned(pid) => Some(*pid as u32),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let executable = metadata
-                .extension("executable")
-                .and_then(|value| match value {
-                    engine::MetadataValue::String(executable) => Some(executable.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| name.as_str().to_owned());
-            entries.push((executable, pid));
-        }
-        entries.sort_by_key(|entry| entry.1);
         let _ = stdout.write(
             b"Handles  NPM(K)    PM(K)      WS(K)     CPU(s)     Id  ProcessName\n-------  ------    -----      -----     ------     --  -----------\n",
         );
-        for (executable, pid) in entries {
+        for (_, process) in processes {
             let _ = stdout.write(
-                format!("      0       0         0          0       0.00 {pid:>5} {executable}\n",)
-                    .as_bytes(),
+                format!(
+                    "      0       0         0          0       0.00 {:>5} {}\n",
+                    process.pid, process.executable
+                )
+                .as_bytes(),
             );
         }
         ExitStatus::SUCCESS
@@ -901,38 +893,19 @@ impl<'os> PowerShell<'os> {
                 return ExitStatus::FAILURE;
             }
         };
-        let children = match engine.list(actor, processes.id()) {
-            Ok(children) => children,
+        let processes = match os::process::list(engine, actor, processes.id()) {
+            Ok(processes) => processes,
             Err(error) => {
                 let _ = stderr.write(format!("Stop-Process : {error}\n").as_bytes());
                 return ExitStatus::FAILURE;
             }
         };
         let mut terminated = false;
-        for (_name, object) in children {
-            let metadata = match engine.metadata(actor, object) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            let pid = metadata
-                .extension("pid")
-                .and_then(|value| match value {
-                    engine::MetadataValue::Unsigned(pid) => Some(*pid as u32),
-                    _ => None,
-                })
-                .unwrap_or(0);
+        for (object, process) in processes {
             let matches = if let Some(id) = id {
-                pid == id
+                process.pid == id
             } else if let Some(name) = &name {
-                metadata
-                    .extension("executable")
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(executable) => {
-                            Some(executable.eq_ignore_ascii_case(name))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(false)
+                process.executable.eq_ignore_ascii_case(name)
             } else {
                 false
             };
@@ -1782,6 +1755,10 @@ impl<'os> crate::Shell for PowerShell<'os> {
         _terminal: Option<&mut dyn terminal::Terminal>,
     ) -> ExitStatus {
         self.run_line(line, stdin, stdout, stderr)
+    }
+
+    fn take_exit_status(&mut self) -> Option<ExitStatus> {
+        self.exit_request.take()
     }
 }
 

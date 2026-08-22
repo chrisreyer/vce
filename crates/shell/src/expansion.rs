@@ -192,13 +192,20 @@ impl<'os> ShellCore<'os> {
                     return Some((stripped, consumed));
                 }
             }
-            let value = self.environment().get(&body).unwrap_or("").to_owned();
+            // `${1}`, `${10}`, … consult the positional frame first.
+            let value = self
+                .positional_value(&body)
+                .unwrap_or_else(|| self.environment().get(&body).unwrap_or("").to_owned());
             return Some((value, consumed));
         }
-        // Single-character special parameters like `$?` and `$$`.
+        // Single-character special parameters like `$?` and `$$`; digits,
+        // `0`, `#`, `@`, and `*` consult the positional frame first.
         if let Some(second) = chars.get(1)
             && matches!(second, '?' | '$' | '!' | '#' | '*' | '@' | '-' | '0'..='9')
         {
+            if let Some(value) = self.positional_value(&second.to_string()) {
+                return Some((value, 2));
+            }
             let name = second.to_string();
             let value = self.environment().get(&name).unwrap_or("").to_owned();
             return Some((value, 2));
@@ -296,31 +303,134 @@ fn strip_pattern(value: &str, pattern: &str, longest: bool, suffix: bool) -> Str
     }
 }
 
-/// Simple glob matching for `*` and `?` (shared with the core's
-/// filesystem globbing).
+/// Simple glob matching for `*`, `?`, and `[...]` character classes
+/// (shared with the core's filesystem globbing).
+///
+/// Classes support single characters, inclusive ranges (`a-z`), and
+/// negation with a leading `!` or `^` (`[!a-z]`). A `]` directly after the
+/// opening `[` (or after the negation mark) is a literal member; an
+/// unterminated `[` matches a literal `[`.
 pub(crate) fn glob_match(text: &str, pattern: &str) -> bool {
     let text: Vec<char> = text.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
-    let (mut t, mut p) = (0, 0);
-    let (mut star, mut match_pos) = (None, 0);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            t += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            match_pos = t;
-            p += 1;
-        } else if let Some(s) = star {
-            p = s + 1;
-            match_pos += 1;
-            t = match_pos;
+    match_from(&text, 0, &pattern, 0)
+}
+
+/// A parsed `[...]` character class: its member ranges, whether it negates
+/// (`[!a-z]`), and the index just past the closing `]`.
+struct CharacterClass {
+    /// Inclusive member ranges.
+    members: Vec<(char, char)>,
+    /// Whether the class negates its members.
+    negate: bool,
+    /// The pattern index just past the closing `]`.
+    end: usize,
+}
+
+/// Matches `text[t..]` against `pattern[p..]`.
+fn match_from(text: &[char], t: usize, pattern: &[char], p: usize) -> bool {
+    if p == pattern.len() {
+        return t == text.len();
+    }
+    match pattern[p] {
+        '*' => {
+            let mut next = p;
+            while next < pattern.len() && pattern[next] == '*' {
+                next += 1;
+            }
+            (t..=text.len()).any(|skip| match_from(text, skip, pattern, next))
+        }
+        '?' => t < text.len() && match_from(text, t + 1, pattern, p + 1),
+        '[' => match parse_class(pattern, p) {
+            Some(class) => {
+                t < text.len()
+                    && class.matches(text[t])
+                    && match_from(text, t + 1, pattern, class.end)
+            }
+            // Unterminated `[`: a literal bracket.
+            None => t < text.len() && text[t] == '[' && match_from(text, t + 1, pattern, p + 1),
+        },
+        c => t < text.len() && text[t] == c && match_from(text, t + 1, pattern, p + 1),
+    }
+}
+
+/// Parses the class whose opening `[` is at `pattern[start]`.
+///
+/// Returns `None` when the class never closes.
+fn parse_class(pattern: &[char], start: usize) -> Option<CharacterClass> {
+    let mut index = start + 1;
+    let negate = matches!(pattern.get(index), Some('!') | Some('^'));
+    if negate {
+        index += 1;
+    }
+    let mut members = Vec::new();
+    let mut first = true;
+    while index < pattern.len() {
+        // A `]` in first position is a literal member.
+        if pattern[index] == ']' && !first {
+            return Some(CharacterClass {
+                members,
+                negate,
+                end: index + 1,
+            });
+        }
+        first = false;
+        if index + 2 < pattern.len() && pattern[index + 1] == '-' && pattern[index + 2] != ']' {
+            members.push((pattern[index], pattern[index + 2]));
+            index += 3;
         } else {
-            return false;
+            members.push((pattern[index], pattern[index]));
+            index += 1;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
+    None
+}
+
+impl CharacterClass {
+    /// Whether `ch` is inside (or, when negating, outside) the member
+    /// ranges.
+    fn matches(&self, ch: char) -> bool {
+        let contained = self.members.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi);
+        contained != self.negate
     }
-    p == pattern.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match;
+
+    #[test]
+    fn stars_and_questions_match() {
+        assert!(glob_match("hello", "h*o"));
+        assert!(glob_match("hello", "h?llo"));
+        assert!(!glob_match("hello", "h?lo"));
+        assert!(glob_match("", "*"));
+        assert!(glob_match("anything", "*"));
+    }
+
+    #[test]
+    fn classes_match_members_ranges_and_negation() {
+        assert!(glob_match("a", "[abc]"));
+        assert!(!glob_match("d", "[abc]"));
+        assert!(glob_match("m", "[a-z]"));
+        assert!(glob_match("file1.txt", "file[0-9].txt"));
+        assert!(!glob_match("file12.txt", "file[0-9].txt"));
+        assert!(glob_match("d", "[!abc]"));
+        assert!(glob_match("q", "[^abc]"));
+        assert!(!glob_match("a", "[!abc]"));
+    }
+
+    #[test]
+    fn class_edge_cases_follow_posix() {
+        // `]` in first position is a literal member.
+        assert!(glob_match("]", "[]]"));
+        // `-` at either edge is a literal.
+        assert!(glob_match("-", "[a-]"));
+        assert!(glob_match("+", "[+-/]"));
+        // An unterminated `[` matches a literal `[`.
+        assert!(glob_match("[", "["));
+        assert!(!glob_match("[x", "["));
+        // Classes compose with stars.
+        assert!(glob_match("abc", "*[bc]"));
+    }
 }

@@ -3,10 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use engine::{
-    DetachedNamespace, Input, MetadataPatch, MetadataValue, Name, ObjectId, Operation, Output,
-    VirtualPath,
-};
+use engine::{DetachedNamespace, Input, ObjectId, Operation, Output, VirtualPath};
 
 use crate::environment::Environment;
 use crate::error::OsError;
@@ -18,28 +15,6 @@ use super::command::{Command, CommandContext};
 use super::executable::{Executable, ResolvedExecutable};
 use super::exit_status::ExitStatus;
 use super::resolution::CommandResolution;
-
-/// The metadata extension keys of a process object (spec §17).
-mod process_metadata {
-    /// The numeric process id.
-    pub const PID: &str = "pid";
-    /// The user name of the session that launched the process.
-    pub const USER: &str = "user";
-    /// The executable name (the file name, for example `ls`).
-    pub const EXECUTABLE: &str = "executable";
-    /// The arguments after the program name.
-    pub const ARGUMENTS: &str = "arguments";
-    /// The state: `running`, `suspended`, or `completed`.
-    pub const STATE: &str = "state";
-    /// The working directory.
-    pub const CWD: &str = "cwd";
-    /// The virtual time the process started.
-    pub const START: &str = "start";
-    /// The parent process id, if any.
-    pub const PARENT: &str = "parent";
-    /// The exit status, when completed.
-    pub const EXIT_STATUS: &str = "exit_status";
-}
 
 /// The lifecycle state of a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,7 +406,10 @@ impl<'os> CommandRuntime<'os> {
                 Ok(process) => process,
                 Err(error) => return (Err(error), terminal),
             };
-        self.current_pid = Some(pid);
+        // Save the caller's pid and restore it after the invocation, so a
+        // nested launch (for example `sudo`) does not corrupt the parent
+        // recorded by the next top-level command.
+        let previous_pid = self.current_pid.replace(pid);
         self.jobs.insert(
             pid,
             Job {
@@ -443,27 +421,33 @@ impl<'os> CommandRuntime<'os> {
                 executable: executable.name.clone(),
             },
         );
-        let mut context = CommandContext {
-            os: self.os,
-            credentials,
-            cwd,
-            argv,
-            environment,
-            stdin,
-            stdout,
-            stderr,
-            terminal,
-            launcher: Some(self),
-        };
-        let result = executable.behavior.execute(&mut context);
-        let terminal = context.terminal;
-        let (state, exit_status) = match result {
-            Ok(status) => (ProcessState::Completed, Some(status)),
-            Err(error) => {
+        // The context borrows the runtime as its launcher, so everything
+        // that touches the context happens in this scope; when it ends, the
+        // borrow ends and the caller's pid can be restored.
+        let (result, terminal) = {
+            let mut context = CommandContext {
+                os: self.os,
+                credentials,
+                cwd,
+                argv,
+                environment,
+                stdin,
+                stdout,
+                stderr,
+                terminal,
+                launcher: Some(self),
+            };
+            let result = executable.behavior.execute(&mut context);
+            if let Err(error) = &result {
                 let message = format!("{}\n", error);
                 let _ = context.stderr.write(message.as_bytes());
-                (ProcessState::Completed, Some(ExitStatus::FAILURE))
             }
+            (result, context.terminal)
+        };
+        self.current_pid = previous_pid;
+        let (state, exit_status) = match result {
+            Ok(status) => (ProcessState::Completed, Some(status)),
+            Err(_) => (ProcessState::Completed, Some(ExitStatus::FAILURE)),
         };
         if let Err(error) = self.finalize_process_object(process, state, exit_status) {
             return (Err(error), terminal);
@@ -485,51 +469,17 @@ impl<'os> CommandRuntime<'os> {
         argv: &[String],
         cwd: &VirtualPath,
     ) -> Result<ObjectId, OsError> {
-        let parent = self.processes.id();
-        let name = Name::new(&pid.to_string())?;
-        let mut extensions = BTreeMap::new();
-        extensions.insert(
-            process_metadata::PID.to_owned(),
-            Some(MetadataValue::Unsigned(u64::from(pid))),
-        );
-        extensions.insert(
-            process_metadata::USER.to_owned(),
-            Some(MetadataValue::String(credentials.username().to_owned())),
-        );
-        extensions.insert(
-            process_metadata::EXECUTABLE.to_owned(),
-            Some(MetadataValue::String(executable.name.clone())),
-        );
-        extensions.insert(
-            process_metadata::ARGUMENTS.to_owned(),
-            Some(MetadataValue::String(argv[1..].join(" "))),
-        );
-        extensions.insert(
-            process_metadata::STATE.to_owned(),
-            Some(MetadataValue::String(
-                ProcessState::Running.as_str().to_owned(),
-            )),
-        );
-        extensions.insert(
-            process_metadata::CWD.to_owned(),
-            Some(MetadataValue::String(cwd.to_string())),
-        );
-        extensions.insert(
-            process_metadata::PARENT.to_owned(),
-            Some(MetadataValue::Unsigned(u64::from(parent_pid))),
-        );
-        extensions.insert(
-            process_metadata::START.to_owned(),
-            Some(MetadataValue::Unsigned(self.os.engine().time().as_nanos())),
-        );
-        let patch = MetadataPatch {
-            extensions,
-            ..MetadataPatch::default()
-        };
-        let object = self.os.engine().create_directory_with_options(
+        crate::process::create(
+            self.os.engine(),
+            self.processes.id(),
             Some(Self::root_actor()),
-            parent,
-            name,
+            pid,
+            parent_pid,
+            credentials.username(),
+            &executable.name,
+            &argv[1..].join(" "),
+            cwd,
+            self.os.engine().time().as_nanos(),
             engine::CreateOptions {
                 owner: Some(credentials.actor()),
                 authorization: UnixAttrs {
@@ -538,11 +488,7 @@ impl<'os> CommandRuntime<'os> {
                 }
                 .to_authorization(),
             },
-        )?;
-        self.os
-            .engine()
-            .update_metadata(Some(Self::root_actor()), object, &patch)?;
-        Ok(object)
+        )
     }
 
     /// Records the final state of a process object.
@@ -552,25 +498,13 @@ impl<'os> CommandRuntime<'os> {
         state: ProcessState,
         exit_status: Option<ExitStatus>,
     ) -> Result<(), OsError> {
-        let mut extensions = BTreeMap::new();
-        extensions.insert(
-            process_metadata::STATE.to_owned(),
-            Some(MetadataValue::String(state.as_str().to_owned())),
-        );
-        if let Some(status) = exit_status {
-            extensions.insert(
-                process_metadata::EXIT_STATUS.to_owned(),
-                Some(MetadataValue::Unsigned(u64::from(status.code()))),
-            );
-        }
-        let patch = MetadataPatch {
-            extensions,
-            ..MetadataPatch::default()
-        };
-        self.os
-            .engine()
-            .update_metadata(Some(Self::root_actor()), object, &patch)?;
-        Ok(())
+        debug_assert_eq!(state, ProcessState::Completed);
+        crate::process::finalize(
+            self.os.engine(),
+            Some(Self::root_actor()),
+            object,
+            exit_status.unwrap_or(ExitStatus::FAILURE).code(),
+        )
     }
 }
 
@@ -635,6 +569,7 @@ mod tests {
     use crate::host::HostIdentity;
     use crate::linux::Linux;
     use crate::unix::mode::FileMode;
+    use engine::Name;
     use engine::{BytesInput, BytesOutput, Timestamp};
 
     /// A test command that echoes its arguments.

@@ -21,6 +21,12 @@ pub struct FileMode(u16);
 impl FileMode {
     /// The conventional directory mode `rwxr-xr-x` (0755).
     pub const DIR_755: Self = Self(0o755);
+    /// The executable file mode `rwxr-xr-x` (0755).
+    ///
+    /// Numerically identical to [`FileMode::DIR_755`]; the distinct name
+    /// keeps call sites honest about whether they are creating a directory
+    /// or an executable file.
+    pub const FILE_755: Self = Self(0o755);
     /// The conventional file mode `rw-r--r--` (0644).
     pub const FILE_644: Self = Self(0o644);
     /// The private file mode `rw-------` (0600), used for `/etc/shadow` and similar.

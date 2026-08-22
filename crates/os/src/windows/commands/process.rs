@@ -48,31 +48,12 @@ impl WindowsCommand for Tasklist {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let processes = context.os.processes()?;
-        let mut entries = Vec::new();
-        for (name, object) in engine.list(actor, processes.id())? {
-            let metadata = engine.metadata(actor, object)?;
-            let pid = metadata
-                .extension("pid")
-                .and_then(|value| match value {
-                    engine::MetadataValue::Unsigned(pid) => Some(*pid as u32),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let executable = metadata
-                .extension("executable")
-                .and_then(|value| match value {
-                    engine::MetadataValue::String(executable) => Some(executable.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| name.as_str().to_owned());
-            entries.push((executable, pid));
-        }
-        entries.sort_by_key(|entry| entry.1);
-        for (executable, pid) in entries {
+        for (_, process) in crate::process::list(engine, actor, processes.id())? {
+            let executable = process.executable;
             let _ = context.stdout.write(
                 format!(
                     "{:<25}{:>8} Console                   1      0 K\n",
-                    executable, pid
+                    executable, process.pid
                 )
                 .as_bytes(),
             );
@@ -131,29 +112,13 @@ impl WindowsCommand for Taskkill {
         let actor = Some(context.actor);
         let engine = context.os.engine();
         let processes = context.os.processes()?;
-        let children = engine.list(actor, processes.id())?;
         let mut terminated_pids: Vec<u32> = Vec::new();
-        for (_name, object) in children {
-            let metadata = engine.metadata(actor, object)?;
-            let process_pid = metadata
-                .extension("pid")
-                .and_then(|value| match value {
-                    engine::MetadataValue::Unsigned(value) => Some(*value as u32),
-                    _ => None,
-                })
-                .unwrap_or(0);
+        for (object, process) in crate::process::list(engine, actor, processes.id())? {
+            let process_pid = process.pid;
             let matches = if let Some(pid) = pid {
                 process_pid == pid
             } else if let Some(image) = &image {
-                metadata
-                    .extension("executable")
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(executable) => {
-                            Some(executable.eq_ignore_ascii_case(image))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(false)
+                process.executable.eq_ignore_ascii_case(image)
             } else {
                 false
             };

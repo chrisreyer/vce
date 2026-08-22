@@ -14,10 +14,10 @@
 //! pipelines, compound commands) is real grammar, not a hand-rolled
 //! approximation.
 //!
-//! Supported compound constructs: `if`/`elif`/`else`, `while`, `until`,
-//! brace groups, and function definitions. Subshells, `for`/`case`,
-//! arithmetic, and `[[ ]]` parse but are reported as unsupported until their
-//! runtime semantics are added.
+//! Supported compound constructs: `if`/`elif`/`else`, `while`/`until`,
+//! brace groups, `for` iteration, function definitions, and `[[ ]]`
+//! extended tests. Subshells, `case`, and `$(( ))` arithmetic parse but are
+//! reported as unsupported until their runtime semantics are added.
 
 use engine::{Input, Output, VirtualPath};
 use os::{Credentials, ExitStatus, UnixOs};
@@ -112,7 +112,7 @@ fn bash_run_builtin(
         "alias" => bash_alias(core, argv, stdout, stderr),
         "unalias" => bash_unalias(core, argv, stderr),
         "type" => bash_type(core, argv, stdout, stderr),
-        "exit" => ExitStatus::SUCCESS,
+        "exit" => core.request_exit(argv.get(1).map(String::as_str)),
         _ => return None,
     };
     Some(status)
@@ -385,6 +385,10 @@ impl<'os> crate::Shell for Bash<'os> {
         self.core
             .execute_with_terminal(line, stdin, stdout, stderr, terminal)
     }
+
+    fn take_exit_status(&mut self) -> Option<ExitStatus> {
+        self.core.take_exit_request()
+    }
 }
 
 #[cfg(test)]
@@ -652,6 +656,78 @@ mod tests {
         assert_eq!(status, ExitStatus::SUCCESS);
         let (_, out, _) = run(&mut shell, "cat /tmp/script_out.txt");
         assert_eq!(out, b"hello\n");
+    }
+
+    #[test]
+    fn exit_carries_a_status_and_requests_session_end() {
+        let mut shell = test_shell();
+        assert!(shell.take_exit_status().is_none());
+        let (status, _, _) = run(&mut shell, "exit 7");
+        assert_eq!(status, ExitStatus::new(7));
+        assert_eq!(shell.take_exit_status(), Some(ExitStatus::new(7)));
+        // The request is consumed: a second poll sees none.
+        assert!(shell.take_exit_status().is_none());
+    }
+
+    #[test]
+    fn exit_defaults_to_success_and_wraps_out_of_range_codes() {
+        let mut shell = test_shell();
+        let (status, _, _) = run(&mut shell, "exit");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        // bash wraps modulo 256: 300 & 0xFF == 44.
+        let mut shell2 = test_shell();
+        let (status, _, _) = run(&mut shell2, "exit 300");
+        assert_eq!(status, ExitStatus::new(44));
+    }
+
+    #[test]
+    fn exit_stops_script_processing_at_the_exit_line() {
+        let mut shell = test_shell();
+        run(&mut shell, "echo 'echo before' > /tmp/exit_script.sh");
+        run(&mut shell, "echo 'exit 5' >> /tmp/exit_script.sh");
+        run(&mut shell, "echo 'echo after' >> /tmp/exit_script.sh");
+        let (status, out, _) = run(&mut shell, "bash /tmp/exit_script.sh");
+        assert_eq!(status, ExitStatus::new(5));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("before"), "expected before: {text:?}");
+        assert!(!text.contains("after"), "after must not print: {text:?}");
+    }
+
+    #[test]
+    fn functions_receive_positional_parameters() {
+        let mut shell = test_shell();
+        run(&mut shell, "greet() { echo \"hello $1 ($# args)\"; }");
+        let (status, out, _) = run(&mut shell, "greet world extra");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(out, b"hello world (2 args)\n");
+    }
+
+    #[test]
+    fn nested_function_calls_restore_outer_parameters() {
+        let mut shell = test_shell();
+        run(&mut shell, "inner() { echo \"inner=$1\"; }");
+        run(&mut shell, "outer() { inner X; echo \"outer=$1\"; }");
+        let (_, out, _) = run(&mut shell, "outer Y");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "inner=X\nouter=Y\n");
+    }
+
+    #[test]
+    fn scripts_receive_positional_parameters() {
+        let mut shell = test_shell();
+        run(
+            &mut shell,
+            "echo 'echo \"$0 got $1 and $2\"' > /tmp/args_script.sh",
+        );
+        let (_, out, _) = run(&mut shell, "bash /tmp/args_script.sh foo bar");
+        assert_eq!(out, b"/tmp/args_script.sh got foo and bar\n");
+    }
+
+    #[test]
+    fn command_substitution_receives_positional_parameters() {
+        let mut shell = test_shell();
+        let (_, out, _) = run(&mut shell, "bash -c 'echo value=$1' prog alpha");
+        assert_eq!(out, b"value=alpha\n");
     }
 
     #[test]

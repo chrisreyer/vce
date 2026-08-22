@@ -79,4 +79,13 @@ pub trait Shell {
         stderr: &mut dyn Output,
         terminal: Option<&mut dyn terminal::Terminal>,
     ) -> ExitStatus;
+
+    /// Takes a pending session-exit request (`exit [N]`), if any.
+    ///
+    /// The application calls this after executing a line: when it returns
+    /// `Some`, the session is over — stop reading input and use the carried
+    /// status as the process exit code. This keeps exit semantics inside
+    /// the shell language (`exit`, `exit 3`, scripts) instead of the
+    /// application matching command strings.
+    fn take_exit_status(&mut self) -> Option<ExitStatus>;
 }

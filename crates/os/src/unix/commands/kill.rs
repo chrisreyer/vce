@@ -51,26 +51,13 @@ impl Command for Kill {
                 return Ok(ExitStatus::FAILURE);
             }
         };
-        let namespace = launcher.processes().id();
         let engine = context.os.engine();
         let actor = Some(context.credentials.actor());
+        let namespace = launcher.processes().id();
         let mut exit_status = ExitStatus::SUCCESS;
 
         for pid in pids {
-            let name = pid.to_string();
-            let path: engine::VirtualPath = format!("/proc/{pid}").parse().unwrap_or_else(|_| {
-                // Fall back to detached namespace lookup: find child by name.
-                engine::VirtualPath::root()
-            });
-
-            // Try to find the process object via the namespace's children by name.
-            let children = engine.children(actor, namespace).unwrap_or_default();
-            let target = children.into_iter().find(|child| {
-                engine
-                    .metadata(actor, *child)
-                    .is_ok_and(|metadata| metadata.name().as_str() == name)
-            });
-
+            let target = crate::process::find_by_pid(engine, actor, namespace, pid)?;
             if let Some(object) = target {
                 if let Err(error) = engine.delete(actor, object) {
                     let _ = context
@@ -79,8 +66,6 @@ impl Command for Kill {
                     exit_status = ExitStatus::FAILURE;
                 }
             } else {
-                // Also try resolving via /proc if it was materialized as filesystem (future).
-                let _ = path;
                 let _ = context
                     .stderr
                     .write(format!("kill: ({pid}) - No such process\n").as_bytes());

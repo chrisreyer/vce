@@ -51,23 +51,28 @@ pub trait Input: Send + Sync {
     /// Reads a line (terminated by `\n`), appending it to `line`.
     ///
     /// The trailing newline is included. Returns `Ok(false)` when the stream
-    /// is exhausted before any byte was read.
+    /// is exhausted before any byte was read. Bytes are buffered to the
+    /// newline and decoded once, so multi-byte UTF-8 sequences survive;
+    /// bytes that are not valid UTF-8 are replaced with the Unicode
+    /// replacement character.
     fn read_line(&mut self, line: &mut String) -> Result<bool, InputError> {
-        let mut byte = [0u8; 1];
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 1];
         let mut any = false;
         loop {
-            match self.read(&mut byte)? {
-                0 => return Ok(any),
+            match self.read(&mut buffer)? {
+                0 => break,
                 _ => {
                     any = true;
-                    let ch = byte[0] as char;
-                    line.push(ch);
-                    if ch == '\n' {
-                        return Ok(true);
+                    bytes.push(buffer[0]);
+                    if buffer[0] == b'\n' {
+                        break;
                     }
                 }
             }
         }
+        line.push_str(&String::from_utf8_lossy(&bytes));
+        Ok(any)
     }
 }
 
@@ -173,5 +178,31 @@ impl Input for PipeInput {
             state.buffer.drain(..count);
             Ok(count)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_line_preserves_multibyte_characters() {
+        let mut input = BytesInput::new("héllo wörld\nsecond\n");
+        let mut line = String::new();
+        assert!(input.read_line(&mut line).unwrap());
+        assert_eq!(line, "héllo wörld\n");
+        line.clear();
+        assert!(input.read_line(&mut line).unwrap());
+        assert_eq!(line, "second\n");
+        line.clear();
+        assert!(!input.read_line(&mut line).unwrap());
+    }
+
+    #[test]
+    fn read_line_returns_final_line_without_newline() {
+        let mut input = BytesInput::new("tail");
+        let mut line = String::new();
+        assert!(input.read_line(&mut line).unwrap());
+        assert_eq!(line, "tail");
     }
 }

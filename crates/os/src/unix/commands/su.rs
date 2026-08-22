@@ -1,4 +1,8 @@
 //! The `su` command (spec §10.1).
+//!
+//! `su [user]` starts the target account's login shell reading from the
+//! session's standard input; `su [user] -c "command"` runs a single command
+//! with the substituted identity.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -7,8 +11,7 @@ use crate::runtime::{Command, CommandContext, ExitStatus};
 ///
 /// Root may switch to any user without a password; other users must provide
 /// the target user's password, which is verified against the OS user
-/// database. With `-c`, the command is launched through the launcher with
-/// the substituted identity.
+/// database.
 pub struct Su;
 
 impl Command for Su {
@@ -53,34 +56,42 @@ impl Command for Su {
             .credentials
             .elevate(target.uid(), target.primary_group())?;
 
-        if let Some(command_index) = context.argv.iter().position(|argument| argument == "-c") {
-            let command_arg = context
-                .argv
-                .get(command_index + 1)
-                .cloned()
-                .unwrap_or_default();
-            if command_arg.is_empty() {
-                return Ok(ExitStatus::SUCCESS);
-            }
-            let launcher = match context.launcher.as_mut() {
-                Some(launcher) => launcher,
-                None => {
-                    let _ = context.stderr.write(b"su: no launcher available\n");
-                    return Ok(ExitStatus::FAILURE);
-                }
-            };
-            let argv = vec!["sh".to_owned(), "-c".to_owned(), command_arg];
-            return launcher.launch(
-                &argv,
-                &elevated,
-                context.cwd,
-                context.environment,
-                context.stdin,
-                context.stdout,
-                context.stderr,
-            );
+        // Extract `-c` state and build the child argv.
+        let command_index = context.argv.iter().position(|argument| argument == "-c");
+        let command_arg = command_index
+            .and_then(|index| context.argv.get(index + 1))
+            .cloned()
+            .unwrap_or_default();
+        // An explicit empty `-c` command runs nothing.
+        if command_index.is_some() && command_arg.is_empty() {
+            return Ok(ExitStatus::SUCCESS);
         }
+        // With `-c`, one command runs through `sh`; otherwise the target
+        // account's login shell starts, reading from standard input like a
+        // real shell whose input is not a terminal. (Interactive terminal
+        // passthrough to launched commands is a known gap: the launcher
+        // does not yet carry a terminal.)
+        let argv: Vec<String> = if command_index.is_some() {
+            vec!["sh".to_owned(), "-c".to_owned(), command_arg]
+        } else {
+            vec![target.shell().to_owned()]
+        };
 
-        Ok(ExitStatus::SUCCESS)
+        let launcher = match context.launcher.as_mut() {
+            Some(launcher) => &mut **launcher,
+            None => {
+                let _ = context.stderr.write(b"su: no launcher available\n");
+                return Ok(ExitStatus::FAILURE);
+            }
+        };
+        launcher.launch(
+            &argv,
+            &elevated,
+            context.cwd,
+            context.environment,
+            context.stdin,
+            context.stdout,
+            context.stderr,
+        )
     }
 }

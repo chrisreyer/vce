@@ -44,6 +44,7 @@
 
 pub mod applications;
 pub mod audit;
+pub mod datetime;
 pub mod environment;
 pub mod error;
 pub mod firewall;
@@ -53,6 +54,7 @@ pub mod linux;
 pub mod macos;
 pub mod network;
 pub mod operating_system;
+pub mod process;
 pub mod runtime;
 pub mod script;
 pub mod security;

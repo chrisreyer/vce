@@ -79,7 +79,7 @@ impl WindowsCommand for Systeminfo {
             .unwrap_or("VCE")
             .to_owned();
         let boot_time = context.os.boot_time();
-        let date = crate::unix::commands::date::format_timestamp(boot_time, "%m/%d/%Y");
+        let date = crate::datetime::format_timestamp(boot_time, "%m/%d/%Y");
         let network = context.os.network()?;
         let address = network
             .interfaces(Some(context.actor))?

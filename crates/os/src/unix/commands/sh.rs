@@ -19,17 +19,18 @@ impl Command for Sh {
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
         let args = &context.argv[1..];
-        if args.is_empty() {
-            let _ = context.stderr.write(b"sh: missing script operand\n");
-            return Ok(ExitStatus::FAILURE);
-        }
 
-        let (script, _script_args) = if args[0] == "-c" {
-            let command = args.get(1).cloned().ok_or(OsError::MissingArgument {
+        // With no operands, sh reads its script from standard input, like
+        // the real interpreter (`cat cmds | sh`, or a nested `su` shell).
+        let script = if args.is_empty() {
+            let mut bytes = Vec::new();
+            let _ = context.stdin.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else if args[0] == "-c" {
+            args.get(1).cloned().ok_or(OsError::MissingArgument {
                 command: "sh".to_owned(),
                 index: 2,
-            })?;
-            (command, &args[2..])
+            })?
         } else {
             let path = context.resolve_path(&args[0])?;
             let object = context
@@ -41,8 +42,12 @@ impl Command for Sh {
                 .engine()
                 .read(Some(context.credentials.actor()), object)?
                 .unwrap_or_default();
-            (String::from_utf8_lossy(&content).into_owned(), &args[1..])
+            String::from_utf8_lossy(&content).into_owned()
         };
+
+        if script.trim().is_empty() {
+            return Ok(ExitStatus::SUCCESS);
+        }
 
         let launcher = match context.launcher.as_mut() {
             Some(launcher) => &mut **launcher,

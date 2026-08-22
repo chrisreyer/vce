@@ -78,7 +78,7 @@ pub(crate) fn create_executable(
         CreateOptions {
             owner: Some(actor),
             authorization: UnixAttrs {
-                mode: FileMode::DIR_755,
+                mode: FileMode::FILE_755,
                 gid: crate::unix::group::GroupId::ROOT,
             }
             .to_authorization(),

@@ -48,6 +48,13 @@
 //! one.
 
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    /// Whether this thread is currently inside [`Engine::dispatch`] (spec
+    /// §12: listeners may re-enter the Engine, so dispatch must be
+    /// reentrant).
+    static DISPATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 use std::time::Duration;
 
 use crate::core::metadata::{Metadata, MetadataPatch, Name};
@@ -109,6 +116,13 @@ pub struct CreateOptions {
 pub struct Engine {
     store: Arc<Mutex<ObjectStore>>,
     bus: Arc<Mutex<EventBus>>,
+    /// Serializes event dispatch. Dispatch runs listeners with the listener
+    /// list taken out of the bus, so two concurrent dispatches would hand
+    /// one of them an empty list and silently drop its event chain; the
+    /// dispatch lock keeps every chain total and ordered. Listeners still
+    /// run outside every other lock (they may re-enter the Engine). The
+    /// lock is shared by all clones of an Engine (like the store and bus).
+    dispatch_lock: Arc<Mutex<()>>,
     policy: Arc<dyn AuthorizationPolicy>,
     clock: Arc<dyn Clock>,
 }
@@ -118,6 +132,7 @@ impl Clone for Engine {
         Self {
             store: Arc::clone(&self.store),
             bus: Arc::clone(&self.bus),
+            dispatch_lock: Arc::clone(&self.dispatch_lock),
             policy: Arc::clone(&self.policy),
             clock: Arc::clone(&self.clock),
         }
@@ -130,6 +145,7 @@ impl Engine {
         Self {
             store: Arc::new(Mutex::new(ObjectStore::new())),
             bus: Arc::new(Mutex::new(EventBus::new())),
+            dispatch_lock: Arc::new(Mutex::new(())),
             policy: Arc::from(policy),
             clock: Arc::from(clock),
         }
@@ -841,6 +857,24 @@ impl Engine {
     }
 
     fn dispatch(&self, event: ObjectEvent) {
+        // One dispatch at a time per Engine (see `dispatch_lock`): dispatch
+        // runs listeners with the listener list taken out of the bus, so
+        // two concurrent dispatches would hand one of them an empty list
+        // and silently drop its event chain. The guard is reentrant: a
+        // listener that mutates Engine state dispatches again on this
+        // thread while the outer dispatch already holds the lock (spec
+        // §12), and must not wait on itself.
+        let reentrant = DISPATCHING.with(|flag| flag.replace(true));
+        if !reentrant {
+            let _dispatching = self.dispatch_lock.lock().expect("dispatch lock poisoned");
+            self.dispatch_inner(event);
+            DISPATCHING.with(|flag| flag.set(false));
+        } else {
+            self.dispatch_inner(event);
+        }
+    }
+
+    fn dispatch_inner(&self, event: ObjectEvent) {
         let mut listeners = self
             .bus
             .lock()
