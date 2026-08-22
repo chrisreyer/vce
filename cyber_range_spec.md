@@ -242,7 +242,18 @@ The problem catalog is a **substantial, growing pool** organized by OS (cross-OS
 - configuration and policy objects (registry/LSA settings, sudoers, login policy)
 - persistence and active threats (Gold/Platinum: scheduled tasks, service restorers, masquerading binaries)
 
-Every entry must state which OS it targets and name the exact supported control and command path, verified against that OS before it enters the pool. Pool tables are filled during content development.
+Representative real items, grounded in actual competition practice and player-made checklists (the pool is not limited to these):
+
+- **Windows:** unauthorized users and admin memberships; blank/weak passwords and password-expiry flags; guest and default accounts; firewall disabled; RDP and Telnet/FTP/UPnP-type services enabled; suspicious installed programs; autorun/startup entries; accidental file shares (default `C$`/`ADMIN$`/`IPC$` shares stay); password and account-lockout policy; audit policy; registry security settings (LM hash, `AlwaysInstallElevated`, `RestrictAnonymous`, UAC); required software versions.
+- **Ubuntu:** unauthorized users and sudo memberships; world-readable `/etc/shadow`, `/etc/passwd`, `/etc/group`; firewall disabled; telnet/vsftpd/sendmail/dovecot/snmp-type services enabled; netcat and other banned tools installed; `/etc/hosts` tampering; PAM password requirements; `sshd_config` hardening; sudoers entries; scheduled tasks and rc.local persistence; log review; missing updates.
+- **macOS:** account and group state; FileVault/security settings where observable; firewall state; launchd persistence; network services; permissions on sensitive files; update state.
+
+The full extracted knowledge — the concrete items, expected states, commands, and pitfalls per OS, grounded in real competition practice and player-made checklists — lives in `cyber_range_problem_catalog.md`, which is the seed content for the pools.
+
+Two design rules follow from real practice:
+
+- **Required services are preserved.** A challenge must never require disabling a service the README requires; the generator rejects scenarios where a required service is also the target of a challenge (the Linux practice of "do not assume all of these need to be stopped").
+- **Remediation must be verifiable through the machine.** Every entry states which OS it targets and names the exact supported control and command path, verified against that OS before it enters the pool. Pool tables are filled during content development.
 
 ---
 
@@ -382,7 +393,8 @@ Silver has 2 forensics questions, Gold has 2, Platinum has 3. Questions are gene
 
 Two design rules:
 
-- **Evidence can be destroyed by remediation, as in the real competition.** The real checklists instruct players to answer forensics first because fixing the system can destroy the evidence; the game models the same consequence — where the artifact itself is the answer, destroying it forfeits the question. The course teaches the "forensics first" habit explicitly.
+- **Evidence can be destroyed by remediation, as in the real competition.** Where the artifact itself is the answer, destroying it forfeits the question. Tier READMEs never mention forensics strategy — the consequence is simply real, exactly as in the competition.
+- **The "forensics first" habit is taught in Training only.** The course teaches that fixing the system can destroy the evidence and that the evidence should be gathered before remediation; no tier communicates this.
 - **Answers are validated from normalized scenario state.** Multiple accepted spellings can be supported where appropriate, but the game must not accept broad answers that bypass the intended investigation.
 
 ---
