@@ -248,7 +248,10 @@ Representative real items, grounded in actual competition practice and player-ma
 - **Ubuntu:** unauthorized users and sudo memberships; world-readable `/etc/shadow`, `/etc/passwd`, `/etc/group`; firewall disabled; telnet/vsftpd/sendmail/dovecot/snmp-type services enabled; netcat and other banned tools installed; `/etc/hosts` tampering; PAM password requirements; `sshd_config` hardening; sudoers entries; scheduled tasks and rc.local persistence; log review; missing updates.
 - **macOS:** account and group state; FileVault/security settings where observable; firewall state; launchd persistence; network services; permissions on sensitive files; update state.
 
-The full extracted knowledge — the concrete items, expected states, commands, and pitfalls per OS, grounded in real competition practice and player-made checklists — lives in `cyber_range_problem_catalog.md`, which is the seed content for the pools.
+The pool has two layers:
+
+- **The default pool** (`cyber_range_problem_catalog.md`): the expected hardening baseline every round draws from — accounts, password policy, firewall, services, software, permissions, autoruns. These are the defaults of a secured machine, and they are the bulk of what a player scores. In the real competition, a team running the full checklist typically completes only about half the points; point allocation is calibrated so partial completion is the normal outcome and full completion is earned, not given.
+- **Tier-native content:** the relationships, policy depth, persistence, and adversarial behavior that define Gold and Platinum (cyber_range_spec.md §3.2–§3.4), selected on top of the default pool.
 
 Two design rules follow from real practice:
 

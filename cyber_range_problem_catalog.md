@@ -1,9 +1,11 @@
-# CyberRange Problem Catalog
+# CyberRange Problem Catalog — the Default Pool
 
-**Status:** Seed content for the problem pools (cyber_range_spec.md §5.2).
+**Status:** Seed content for the **default pool** (cyber_range_spec.md §5.2): the expected hardening baseline every round draws from.
 **Source:** Grounded in real competition practice and public player-made checklists (credited as design grounding; all scenario content is original). Nothing enters a scenario until the exact supported control and command path is verified against VCE's surface for the target OS.
 
 The catalog is organized by OS, then by security control. Each item records what the vulnerable state looks like, what the required state is, and the pitfalls real players learned the hard way.
+
+**What this pool is:** these are the *defaults* — the expected items that appear in most rounds (half of this list is simply the expected state of a secured machine). In the real competition, a team running the full checklist typically completes only about half the points; full completion is the exception, not the norm. The default pool produces that experience on its own, and the tier-native content (relationships, persistence, adversarial behavior — cyber_range_spec.md §3.2–§3.4) layers on top of it.
 
 ---
 
