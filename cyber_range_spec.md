@@ -14,10 +14,12 @@ CyberRange is a command-line game and training platform in which the player is p
 
 The educational progression is the key design principle:
 
-- **Training** teaches navigation and the investigation workflow with a deliberately small fake OS.
+- **Training** is a course: it teaches the craft to specifics — including the knowledge a real CyberPatriot README never provides (password policy, service control, firewall, autoruns), which in the real competition must be learned from outside resources. CyberRange makes that knowledge part of the product.
 - **Silver** introduces a believable full OS and common hardening tasks.
 - **Gold** introduces deeper configuration and relationships between problems.
 - **Platinum** introduces stateful incidents, active persistence, corrupted configurations, and problems that can fight remediation.
+
+**No cheat-sheet dependency:** a player cannot succeed in a tier by following the README alone. Tier READMEs never teach; the knowledge burden is carried by the player, who is expected to have learned the craft in Training (or from outside resources, as in the real competition).
 
 ## 1.1 Relationship to VCE
 
@@ -26,7 +28,11 @@ The educational progression is the key design principle:
 - The machine owns no game concepts (no challenges, scores, tiers, READMEs, penalties). The game is purely an external application over VCE's state and events.
 - The game must never maintain shadow state: every scored condition is read from authoritative machine state, exactly as the player's commands observe it. The scoring engine may subscribe to VCE events, but the machine state is the only truth.
 
-## 1.2 Machine guarantees are VCE's
+## 1.2 Supported OSes
+
+Windows and Ubuntu are the competition OSes (CyberPatriot uses Windows and Ubuntu images). macOS is not a CyberPatriot OS but is supported for Training and the tiers because real IT staff increasingly maintain it; every lesson that has per-OS mechanics teaches all three where they differ.
+
+## 1.3 Machine guarantees are VCE's
 
 VCE already guarantees host isolation, real command behavior (no command is fake), and truthful state (vce_tech_spec.md §46-§48). The game adds no machine surface and no exceptions: anything a player can do through `cr` is exactly what VCE itself provides.
 
@@ -70,15 +76,28 @@ CyberRange reuses the CyberPatriot tier names as game difficulty labels (in the 
 
 ## 3.1 Training
 
-Training is scripted and deliberately small. Only the filesystem, users, commands, and configuration objects required for the lesson exist. The command set is introduced gradually: `ls → cd → pwd → cat → grep → find → sudo → permissions → scoring verification`.
+Training is a **course**, not a mini-OS. Its purpose is to equip the player with the craft the tiers deliberately withhold — so that the player who completes Training is prepared, and the player who skips it is not.
 
-| # | Problem |
-|---|---------|
-| 1 | Locate and read the Desktop README. |
-| 2 | Navigate to a specified path and identify a configuration file. |
-| 3 | Correct a deliberately simple file permission issue. |
-| 4 | Correct a simple user or service setting. |
-| 5 | Verify the resulting score in SCORING_CARD. |
+Each unit is structured the same way:
+
+1. **Lesson:** the concept in plain terms and why a real company cares.
+2. **Per-OS mechanics:** how the control works and is changed on each supported OS, where they differ (Windows and Ubuntu are the competition OSes; macOS is included for real-world IT).
+3. **Guided task:** a practice machine seeded with the specific misconfiguration; the player fixes it with real commands.
+4. **Verification:** the machine-state check passes and the lesson explains what changed and why it satisfied the requirement.
+
+Initial curriculum (each unit ends with machine-state verification):
+
+| Unit | Covers |
+|------|--------|
+| 1. Navigation and investigation | `ls`, `cd`, `find`, `grep`, `cat`; reading logs and configuration files. |
+| 2. Users and groups | creating/removing/modifying accounts and memberships per OS (`useradd`/`userdel`/`usermod`, `net user`/`net localgroup`, `dscl`/`sysadminctl`). |
+| 3. Passwords and password policy | `passwd`; password policy per OS (`net accounts`, `/etc/login.defs`); account lockout; why policy exists. |
+| 4. Permissions and file security | ownership, modes, world-writable files; the OS-specific permission model. |
+| 5. Services and startup | service control (`systemctl`, `sc`) and start types; startup/autorun inspection. |
+| 6. Firewall and network | firewall state and rules (`ufw`, `netsh advfirewall`); exposing vs. protecting services. |
+| 7. Software management | package/software state (`apt`, `dpkg`, `wmic product`); approved vs. banned software. |
+| 8. Persistence and active threats | scheduled tasks, autoruns, service restorers, masquerading binaries; how to find and remove them. |
+| 9. Investigation and forensics | evidence-based questions: reading the machine's own artifacts and answering from state. |
 
 ## 3.2 Silver
 
@@ -248,15 +267,11 @@ Sections:
 - No command names or tool guidance used as instructions.
 - Nothing a competent administrator is expected to already know by default.
 
-## 7.2 Policy generation rule (tier-dependent)
+## 7.2 Policy generation rule
 
-The README describes company-specific requirements and exceptions, not an answer key. The tier controls how much it spells out:
+The README describes company-specific requirements and exceptions, not an answer key — and this is uniform across tiers. Tier READMEs never teach: the password policy, firewall posture, standard hardening, and service defaults are expected knowledge the player brings from Training or outside resources, exactly as in the real competition.
 
-- **Silver** is the most informative: it may state the full password policy, name the expected services, and describe default expectations.
-- **Gold** omits the obvious and states only company-specific requirements.
-- **Platinum** omits expected defaults entirely: the password policy, firewall posture, and standard hardening are never mentioned but still expected.
-
-As in the real competition, the README only includes what is **not** just the default. Example: a company may say *"All workstations must maintain the corporate host firewall"* rather than *"Run command X."* The challenge is to translate business policy into OS state.
+The README only includes what is **not** just the default. Example: a company may say *"All workstations must maintain the corporate host firewall"* rather than *"Run command X."* The challenge is to translate business policy into OS state.
 
 ---
 
