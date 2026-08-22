@@ -378,7 +378,12 @@ Stateful behaviors must be discoverable through evidence — logs, tasks, servic
 
 # 12. Forensics System
 
-Silver has 2 forensics questions, Gold has 2, Platinum has 3. Questions are generated from scenario evidence rather than from a static global bank. Answers are validated from normalized scenario state. Multiple accepted spellings can be supported where appropriate, but the game must not accept broad answers that bypass the intended investigation.
+Silver has 2 forensics questions, Gold has 2, Platinum has 3. Questions are generated from scenario evidence rather than from a static global bank, in the real competition's format: `FORENSICS_QUESTION-N` files on the Desktop, short-answer, scored from machine state. Representative types: what process is listening on a port; what user was created on a given date; what IP accessed the system (from auth/event logs); the full path of a planted file; an unauthorized membership; a machine identifier.
+
+Two design rules:
+
+- **Evidence can be destroyed by remediation, as in the real competition.** The real checklists instruct players to answer forensics first because fixing the system can destroy the evidence; the game models the same consequence — where the artifact itself is the answer, destroying it forfeits the question. The course teaches the "forensics first" habit explicitly.
+- **Answers are validated from normalized scenario state.** Multiple accepted spellings can be supported where appropriate, but the game must not accept broad answers that bypass the intended investigation.
 
 ---
 
