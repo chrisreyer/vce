@@ -26,21 +26,30 @@ impl Command for Sudo {
         }
 
         if !context.credentials.is_root() {
-            let _ = context.stderr.write(
-                format!("[sudo] password for {}: ", context.credentials.username()).as_bytes(),
-            );
-            let mut password = String::new();
+            let prompt = format!("[sudo] password for {}: ", context.credentials.username());
+            let password = {
+                let CommandContext {
+                    terminal,
+                    stdin,
+                    stderr,
+                    ..
+                } = &mut *context;
+                crate::unix::commands::password_prompt::read_password(
+                    terminal.as_mut(),
+                    &mut **stdin,
+                    &prompt,
+                    *stderr,
+                )
+            };
+            let Some(password) = password else {
+                let _ = context.stderr.write(b"\nsudo: incorrect password\n");
+                return Ok(ExitStatus::FAILURE);
+            };
             let authenticated = context
-                .stdin
-                .read_line(&mut password)
-                .is_ok_and(|has_line| {
-                    has_line
-                        && context
-                            .os
-                            .users()
-                            .by_name(context.credentials.username())
-                            .is_some_and(|user| user.password().verify(password.trim()))
-                });
+                .os
+                .users()
+                .by_name(context.credentials.username())
+                .is_some_and(|user| user.password().verify(&password));
             if !authenticated {
                 let _ = context.stderr.write(b"\nsudo: incorrect password\n");
                 return Ok(ExitStatus::FAILURE);

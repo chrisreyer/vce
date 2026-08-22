@@ -1,8 +1,11 @@
 //! Windows-specific commands (spec §18).
 
 pub mod console;
+pub mod netsh;
 pub mod network_console;
 pub mod process;
+pub mod registry;
+pub mod system_admin;
 
 use engine::ObjectId;
 
@@ -26,6 +29,10 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
     let commands: Vec<(&str, std::sync::Arc<dyn WindowsCommand>)> = vec![
         ("ipconfig", std::sync::Arc::new(network_console::Ipconfig)),
         ("netstat", std::sync::Arc::new(network_console::Netstat)),
+        ("netsh", std::sync::Arc::new(netsh::Netsh)),
+        ("reg", std::sync::Arc::new(registry::Reg)),
+        ("wmic", std::sync::Arc::new(system_admin::Wmic)),
+        ("systeminfo", std::sync::Arc::new(system_admin::Systeminfo)),
         ("tasklist", std::sync::Arc::new(process::Tasklist)),
         ("taskkill", std::sync::Arc::new(process::Taskkill)),
         ("net", std::sync::Arc::new(console::Net)),

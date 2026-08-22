@@ -368,6 +368,14 @@ impl<'os> PowerShell<'os> {
             "get-item" => Some(self.builtin_get_item(argv, stdout, stderr)),
             "remove-item" => Some(self.builtin_remove_item(argv, stdout, stderr)),
             "set-content" => Some(self.builtin_set_content(argv, stdout, stderr)),
+            "copy-item" => Some(self.builtin_copy_item(argv, stdout, stderr)),
+            "move-item" => Some(self.builtin_move_item(argv, stdout, stderr)),
+            "new-item" => Some(self.builtin_new_item(argv, stdout, stderr)),
+            "get-process" => Some(self.builtin_get_process(argv, stdout, stderr)),
+            "stop-process" => Some(self.builtin_stop_process(argv, stdout, stderr)),
+            "get-itemproperty" => Some(self.builtin_get_itemproperty(argv, stdout, stderr)),
+            "set-itemproperty" => Some(self.builtin_set_itemproperty(argv, stdout, stderr)),
+            "remove-itemproperty" => Some(self.builtin_remove_itemproperty(argv, stdout, stderr)),
             "exit" => Some(ExitStatus::SUCCESS),
             _ => None,
         }
@@ -432,6 +440,756 @@ impl<'os> PowerShell<'os> {
     fn builtin_clear_host(&self, stdout: &mut dyn Output) -> ExitStatus {
         let _ = stdout.write(b"\x1b[3J\x1b[H\x1b[2J");
         ExitStatus::SUCCESS
+    }
+
+    /// `Copy-Item`: copies a file or directory (`cp`).
+    fn builtin_copy_item(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let mut recursive = false;
+        let mut operands: Vec<&String> = Vec::new();
+        for argument in argv.iter().skip(1) {
+            if argument == "-Recurse" || argument == "-r" {
+                recursive = true;
+            } else if argument.starts_with('-') {
+                continue;
+            } else {
+                operands.push(argument);
+            }
+        }
+        if operands.len() < 2 {
+            let _ = stderr.write(
+                b"Copy-Item : A positional parameter cannot be found that accepts argument ''.\n",
+            );
+            return ExitStatus::FAILURE;
+        }
+        let source_str = operands[0].clone();
+        let destination_str = operands[operands.len() - 1].clone();
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        let source_path = match self.resolve_path(&source_str) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Copy-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&source_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let source_object = match engine.lookup(actor, &source_path) {
+            Ok(object) => object,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Copy-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&source_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let destination_path = match self.resolve_path(&destination_str) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Copy-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&destination_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let is_directory = engine.list(actor, source_object).is_ok();
+        if is_directory && !recursive {
+            let _ = stderr.write(
+                format!(
+                    "Copy-Item : Access to the path '{}' is denied.\n",
+                    self.display_path(&source_path)
+                )
+                .as_bytes(),
+            );
+            return ExitStatus::FAILURE;
+        }
+        let (destination_directory, name) = match engine.lookup(actor, &destination_path) {
+            Ok(object) if engine.list(actor, object).is_ok() => {
+                let name = source_path.name().expect("source has name").to_owned();
+                (object, name)
+            }
+            Ok(_) => {
+                let name = destination_path
+                    .name()
+                    .expect("destination has name")
+                    .to_owned();
+                let parent = destination_path
+                    .parent()
+                    .expect("destination has parent")
+                    .clone();
+                match engine.lookup(actor, &parent) {
+                    Ok(object) => (object, name),
+                    Err(_) => {
+                        let _ = stderr.write(
+                            format!(
+                                "Copy-Item : Cannot find path '{}' because it does not exist.\n",
+                                self.display_path(&parent)
+                            )
+                            .as_bytes(),
+                        );
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+            Err(_) => {
+                let name = destination_path
+                    .name()
+                    .expect("destination has name")
+                    .to_owned();
+                let parent = destination_path
+                    .parent()
+                    .expect("destination has parent")
+                    .clone();
+                match engine.lookup(actor, &parent) {
+                    Ok(object) => (object, name),
+                    Err(_) => {
+                        let _ = stderr.write(
+                            format!(
+                                "Copy-Item : Cannot find path '{}' because it does not exist.\n",
+                                self.display_path(&parent)
+                            )
+                            .as_bytes(),
+                        );
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+        };
+        let name = match engine::Name::new(&name) {
+            Ok(name) => name,
+            Err(_) => {
+                let _ = stderr.write(b"Copy-Item : Illegal characters in path.\n");
+                return ExitStatus::FAILURE;
+            }
+        };
+        match engine.copy_object(actor, source_object, destination_directory, name) {
+            Ok(_) => ExitStatus::SUCCESS,
+            Err(error) => {
+                let _ = stderr.write(format!("Copy-Item : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
+        }
+    }
+
+    /// `Move-Item`: moves or renames a file or directory (`mv`, `mi`).
+    fn builtin_move_item(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let operands: Vec<&String> = argv
+            .iter()
+            .skip(1)
+            .filter(|argument| !argument.starts_with('-'))
+            .collect();
+        if operands.len() < 2 {
+            let _ = stderr.write(
+                b"Move-Item : A positional parameter cannot be found that accepts argument ''.\n",
+            );
+            return ExitStatus::FAILURE;
+        }
+        let source_str = operands[0].clone();
+        let destination_str = operands[operands.len() - 1].clone();
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        let source_path = match self.resolve_path(&source_str) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Move-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&source_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let source_object = match engine.lookup(actor, &source_path) {
+            Ok(object) => object,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Move-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&source_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let destination_path = match self.resolve_path(&destination_str) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "Move-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&destination_str)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let (destination_directory, name) = match engine.lookup(actor, &destination_path) {
+            Ok(object) if engine.list(actor, object).is_ok() => {
+                let name = source_path.name().expect("source has name").to_owned();
+                (object, name)
+            }
+            Ok(_) => {
+                let name = destination_path
+                    .name()
+                    .expect("destination has name")
+                    .to_owned();
+                let parent = destination_path
+                    .parent()
+                    .expect("destination has parent")
+                    .clone();
+                match engine.lookup(actor, &parent) {
+                    Ok(object) => (object, name),
+                    Err(_) => {
+                        let _ = stderr.write(
+                            format!(
+                                "Move-Item : Cannot find path '{}' because it does not exist.\n",
+                                self.display_path(&parent)
+                            )
+                            .as_bytes(),
+                        );
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+            Err(_) => {
+                let name = destination_path
+                    .name()
+                    .expect("destination has name")
+                    .to_owned();
+                let parent = destination_path
+                    .parent()
+                    .expect("destination has parent")
+                    .clone();
+                match engine.lookup(actor, &parent) {
+                    Ok(object) => (object, name),
+                    Err(_) => {
+                        let _ = stderr.write(
+                            format!(
+                                "Move-Item : Cannot find path '{}' because it does not exist.\n",
+                                self.display_path(&parent)
+                            )
+                            .as_bytes(),
+                        );
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+        };
+        let name = match engine::Name::new(&name) {
+            Ok(name) => name,
+            Err(_) => {
+                let _ = stderr.write(b"Move-Item : Illegal characters in path.\n");
+                return ExitStatus::FAILURE;
+            }
+        };
+        match engine.move_object(actor, source_object, destination_directory, Some(name)) {
+            Ok(_) => ExitStatus::SUCCESS,
+            Err(error) => {
+                let _ = stderr.write(format!("Move-Item : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
+        }
+    }
+
+    /// `New-Item`: creates a file or directory (`ni`).
+    fn builtin_new_item(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let mut item_type = "File".to_owned();
+        let mut target: Option<String> = None;
+        for argument in argv.iter().skip(1) {
+            if argument == "-ItemType" {
+                if let Some(value) = argv
+                    .iter()
+                    .skip(1)
+                    .skip(1)
+                    .find(|value| *value != "-ItemType")
+                {
+                    item_type = value.to_owned();
+                }
+            } else if argument.starts_with('-') {
+                continue;
+            } else if target.is_none() {
+                target = Some(argument.clone());
+            }
+        }
+        let Some(target) = target else {
+            let _ = stderr.write(
+                b"New-Item : Cannot bind argument to parameter 'Path' because it is an empty string.\n",
+            );
+            return ExitStatus::FAILURE;
+        };
+        let path = match self.resolve_path(&target) {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "New-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path_of(&target)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        if engine.lookup(actor, &path).is_ok() {
+            let _ = stderr.write(
+                format!(
+                    "New-Item : An item with the specified name '{}' already exists.\n",
+                    self.display_path(&path)
+                )
+                .as_bytes(),
+            );
+            return ExitStatus::FAILURE;
+        }
+        let parent_path = path.parent().expect("path has parent").clone();
+        let parent = match engine.lookup(actor, &parent_path) {
+            Ok(parent) => parent,
+            Err(_) => {
+                let _ = stderr.write(
+                    format!(
+                        "New-Item : Cannot find path '{}' because it does not exist.\n",
+                        self.display_path(&parent_path)
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let name = path.name().expect("path has name").to_owned();
+        let name = match engine::Name::new(&name) {
+            Ok(name) => name,
+            Err(_) => {
+                let _ = stderr.write(b"New-Item : Illegal characters in path.\n");
+                return ExitStatus::FAILURE;
+            }
+        };
+        let directory = item_type.eq_ignore_ascii_case("Directory");
+        let result = if directory {
+            engine.create_directory(actor, parent, name)
+        } else {
+            engine.create_file(actor, parent, name, Some(Vec::new()))
+        };
+        match result {
+            Ok(_) => ExitStatus::SUCCESS,
+            Err(error) => {
+                let _ = stderr.write(format!("New-Item : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
+        }
+    }
+
+    /// `Get-Process`: the process table (`ps`).
+    fn builtin_get_process(
+        &self,
+        _argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let actor = Some(self.actor);
+        let engine = self.os.engine();
+        let processes = match self.os.processes() {
+            Ok(processes) => processes,
+            Err(error) => {
+                let _ = stderr.write(format!("Get-Process : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let mut entries: Vec<(String, u32)> = Vec::new();
+        let children = match engine.list(actor, processes.id()) {
+            Ok(children) => children,
+            Err(error) => {
+                let _ = stderr.write(format!("Get-Process : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        for (name, object) in children {
+            let metadata = match engine.metadata(actor, object) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            let pid = metadata
+                .extension("pid")
+                .and_then(|value| match value {
+                    engine::MetadataValue::Unsigned(pid) => Some(*pid as u32),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let executable = metadata
+                .extension("executable")
+                .and_then(|value| match value {
+                    engine::MetadataValue::String(executable) => Some(executable.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| name.as_str().to_owned());
+            entries.push((executable, pid));
+        }
+        entries.sort_by_key(|entry| entry.1);
+        let _ = stdout.write(
+            b"Handles  NPM(K)    PM(K)      WS(K)     CPU(s)     Id  ProcessName\n-------  ------    -----      -----     ------     --  -----------\n",
+        );
+        for (executable, pid) in entries {
+            let _ = stdout.write(
+                format!("      0       0         0          0       0.00 {pid:>5} {executable}\n",)
+                    .as_bytes(),
+            );
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Stop-Process`: terminates a process (`kill`).
+    fn builtin_stop_process(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let mut id: Option<u32> = None;
+        let mut name: Option<String> = None;
+        for argument in argv.iter().skip(1) {
+            if argument == "-Id" {
+                id = argv
+                    .iter()
+                    .skip(1)
+                    .find(|value| *value != "-Id")
+                    .and_then(|value| value.parse().ok());
+            } else if argument == "-Name" {
+                name = argv.iter().skip(1).find(|value| *value != "-Name").cloned();
+            }
+        }
+        let actor = Some(self.actor);
+        let engine = self.os.engine();
+        let processes = match self.os.processes() {
+            Ok(processes) => processes,
+            Err(error) => {
+                let _ = stderr.write(format!("Stop-Process : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let children = match engine.list(actor, processes.id()) {
+            Ok(children) => children,
+            Err(error) => {
+                let _ = stderr.write(format!("Stop-Process : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let mut terminated = false;
+        for (_name, object) in children {
+            let metadata = match engine.metadata(actor, object) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            let pid = metadata
+                .extension("pid")
+                .and_then(|value| match value {
+                    engine::MetadataValue::Unsigned(pid) => Some(*pid as u32),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let matches = if let Some(id) = id {
+                pid == id
+            } else if let Some(name) = &name {
+                metadata
+                    .extension("executable")
+                    .and_then(|value| match value {
+                        engine::MetadataValue::String(executable) => {
+                            Some(executable.eq_ignore_ascii_case(name))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if matches {
+                terminated = true;
+                let _ = engine.delete(actor, object);
+            }
+        }
+        if !terminated {
+            if let Some(id) = id {
+                let _ = stderr.write(
+                    format!(
+                        "Stop-Process : Cannot find a process with the process identifier {id}. Verify the process identifier and call the cmdlet again.\n"
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                let _ = stderr.write(
+                    format!(
+                        "Stop-Process : Cannot find a process with the name \"{}\". Verify the process name and call the cmdlet again.\n",
+                        name.as_deref().unwrap_or_default()
+                    )
+                    .as_bytes(),
+                );
+            }
+            return ExitStatus::FAILURE;
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// `Get-ItemProperty`: reads a registry key's values (`gp`).
+    fn builtin_get_itemproperty(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let registry = match self.os.registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                let _ = stderr.write(format!("Get-ItemProperty : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let path_arg = argv
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .cloned()
+            .unwrap_or_default();
+        let (hive, path) = match Self::registry_path(&path_arg) {
+            Some(parts) => parts,
+            None => {
+                let _ = stderr.write(
+                    format!(
+                        "Get-ItemProperty : Cannot find path '{path_arg}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let actor = Some(self.actor);
+        let key = match registry.key(actor, &hive, &path) {
+            Ok(Some(key)) => key,
+            _ => {
+                let _ = stderr.write(
+                    format!(
+                        "Get-ItemProperty : Cannot find path '{path_arg}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let values = match registry.values(actor, key) {
+            Ok(values) => values,
+            Err(error) => {
+                let _ = stderr.write(format!("Get-ItemProperty : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let display = format!(
+            "{}\\{}",
+            os::windows::registry::RegistryState::hive_display(&hive),
+            path.replace('/', "\\")
+        );
+        for value in values {
+            let _ = stdout.write(format!("{:<18} : {}\n", value.name, value.data).as_bytes());
+        }
+        let _ = stdout.write(
+            format!(
+                "PSPath         : Microsoft.PowerShell.Core\\Registry::{display}\nPSParentPath  : Microsoft.PowerShell.Core\\Registry::{}\nPSParentChild  : {}\nPSDrive        : {}\nPSProvider     : Microsoft.PowerShell.Core\\Registry\n",
+                parent_of_display(&display),
+                display.rsplit('\\').next().unwrap_or_default(),
+                hive.to_uppercase()
+            )
+            .as_bytes(),
+        );
+        ExitStatus::SUCCESS
+    }
+
+    /// `Set-ItemProperty`: creates or updates a registry value (`sp`).
+    fn builtin_set_itemproperty(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let registry = match self.os.registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                let _ = stderr.write(format!("Set-ItemProperty : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let path_arg = argv
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .cloned()
+            .unwrap_or_default();
+        let (hive, path) = match Self::registry_path(&path_arg) {
+            Some(parts) => parts,
+            None => {
+                let _ = stderr.write(
+                    format!(
+                        "Set-ItemProperty : Cannot find path '{path_arg}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let mut name: Option<String> = None;
+        let mut value: Option<String> = None;
+        let args: Vec<String> = argv.iter().skip(1).cloned().collect();
+        let mut index = 0;
+        while index < args.len() {
+            match args[index].to_ascii_lowercase().as_str() {
+                "-name" => {
+                    index += 1;
+                    name = args.get(index).cloned();
+                }
+                "-value" => {
+                    index += 1;
+                    value = args.get(index).cloned();
+                }
+                "-pathtype" | "-type" => {
+                    index += 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        let (Some(name), Some(value)) = (name, value) else {
+            let _ = stderr.write(b"Set-ItemProperty : Cannot bind argument to parameter 'Name' because it is an empty string.\n");
+            return ExitStatus::FAILURE;
+        };
+        match registry.set_value(Some(self.actor), &hive, &path, &name, "REG_SZ", &value) {
+            Ok(()) => ExitStatus::SUCCESS,
+            Err(error) => {
+                let _ = stderr.write(format!("Set-ItemProperty : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
+        }
+    }
+
+    /// `Remove-ItemProperty`: deletes a registry value (`rp`).
+    fn builtin_remove_itemproperty(
+        &self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        let _ = stdout;
+        let registry = match self.os.registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                let _ = stderr.write(format!("Remove-ItemProperty : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        };
+        let path_arg = argv
+            .iter()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'))
+            .cloned()
+            .unwrap_or_default();
+        let (hive, path) = match Self::registry_path(&path_arg) {
+            Some(parts) => parts,
+            None => {
+                let _ = stderr.write(
+                    format!(
+                        "Remove-ItemProperty : Cannot find path '{path_arg}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        let mut name: Option<String> = None;
+        let args: Vec<String> = argv.iter().skip(1).cloned().collect();
+        let mut index = 0;
+        while index < args.len() {
+            if args[index].eq_ignore_ascii_case("-Name") {
+                index += 1;
+                name = args.get(index).cloned();
+            }
+            index += 1;
+        }
+        let Some(name) = name else {
+            let _ = stderr.write(b"Remove-ItemProperty : Cannot bind argument to parameter 'Name' because it is an empty string.\n");
+            return ExitStatus::FAILURE;
+        };
+        let actor = Some(self.actor);
+        let key = match registry.key(actor, &hive, &path) {
+            Ok(Some(key)) => key,
+            _ => {
+                let _ = stderr.write(
+                    format!(
+                        "Remove-ItemProperty : Cannot find path '{path_arg}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                return ExitStatus::FAILURE;
+            }
+        };
+        match registry.delete_value(actor, key, &name) {
+            Ok(true) => ExitStatus::SUCCESS,
+            Ok(false) => {
+                let _ = stderr.write(
+                    format!(
+                        "Remove-ItemProperty : Cannot find path '{path_arg}\\{name}' because it does not exist.\n"
+                    )
+                    .as_bytes(),
+                );
+                ExitStatus::FAILURE
+            }
+            Err(error) => {
+                let _ = stderr.write(format!("Remove-ItemProperty : {error}\n").as_bytes());
+                ExitStatus::FAILURE
+            }
+        }
+    }
+
+    /// Splits a `HKLM:\SOFTWARE\...` path into `(hive, key_path)`.
+    fn registry_path(path: &str) -> Option<(String, String)> {
+        let (hive, rest) = path.split_once(':')?;
+        if !os::windows::registry::RegistryState::is_hive(hive) {
+            return None;
+        }
+        Some((
+            hive.to_owned(),
+            rest.trim_start_matches('\\').replace('\\', "/"),
+        ))
     }
 
     /// `Get-Alias`: lists the session's aliases (all, or by name).
@@ -588,9 +1346,8 @@ impl<'os> PowerShell<'os> {
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let name_width = self
-            .os
-            .groups()
+        let groups = self.os.groups();
+        let name_width = groups
             .iter()
             .map(|group| group.name.len())
             .max()
@@ -600,9 +1357,7 @@ impl<'os> PowerShell<'os> {
         let header = format!("{:<name_width$}Description\n", "Name");
         let dashes = format!("{:<name_width$}-----------\n", "----");
         if let Some(target) = argv.get(1) {
-            let Some(group) = self
-                .os
-                .groups()
+            let Some(group) = groups
                 .iter()
                 .find(|group| group.name.eq_ignore_ascii_case(target))
             else {
@@ -619,7 +1374,7 @@ impl<'os> PowerShell<'os> {
         }
         let _ = stdout.write(header.as_bytes());
         let _ = stdout.write(dashes.as_bytes());
-        for group in self.os.groups() {
+        for group in groups {
             let _ = stdout.write(format!("{:<name_width$}\n", group.name).as_bytes());
         }
         ExitStatus::SUCCESS
@@ -1147,6 +1902,14 @@ fn split_pipeline(tokens: &[Token]) -> Vec<Vec<Token>> {
 /// Normalizes a Windows path argument to the engine's slash form: backslash
 /// separators become slashes, a drive prefix (`C:`) is dropped, and
 /// trailing separators are stripped.
+/// The parent of a backslash-separated registry display path.
+fn parent_of_display(display: &str) -> String {
+    match display.rfind('\\') {
+        Some(index) => display[..index].to_owned(),
+        None => String::new(),
+    }
+}
+
 fn normalize_path_argument(argument: &str) -> String {
     let mut normalized = argument.replace('\\', "/");
     // Drop a drive prefix like `C:` (any letter).
@@ -1161,7 +1924,7 @@ fn normalize_path_argument(argument: &str) -> String {
 
 /// The PowerShell default alias set (the classic Windows PowerShell 5.1
 /// aliases, mapping short names to their cmdlets).
-fn default_aliases() -> [(&'static str, &'static str); 28] {
+fn default_aliases() -> [(&'static str, &'static str); 35] {
     [
         ("cat", "Get-Content"),
         ("cd", "Set-Location"),
@@ -1180,9 +1943,16 @@ fn default_aliases() -> [(&'static str, &'static str); 28] {
         ("h", "Get-History"),
         ("history", "Get-History"),
         ("ls", "Get-ChildItem"),
+        ("gps", "Get-Process"),
+        ("kill", "Stop-Process"),
         ("mi", "Move-Item"),
         ("mv", "Move-Item"),
+        ("ni", "New-Item"),
+        ("ps", "Get-Process"),
         ("pwd", "Get-Location"),
+        ("gp", "Get-ItemProperty"),
+        ("sp", "Set-ItemProperty"),
+        ("rp", "Remove-ItemProperty"),
         ("rd", "Remove-Item"),
         ("rm", "Remove-Item"),
         ("rmdir", "Remove-Item"),

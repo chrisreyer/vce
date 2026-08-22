@@ -21,6 +21,9 @@ pub const PROTOCOL_KEY: &str = "protocol";
 /// The metadata extension key holding a rule's action (`allow` or `deny`).
 pub const ACTION_KEY: &str = "action";
 
+/// The metadata extension key holding a rule's direction (`in` or `out`).
+pub const DIRECTION_KEY: &str = "direction";
+
 /// A firewall rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -30,6 +33,10 @@ pub struct Rule {
     pub protocol: String,
     /// The action (`allow` or `deny`).
     pub action: String,
+    /// The rule's name (empty for numbered rules such as `ufw`'s).
+    pub name: String,
+    /// The direction (`in` or `out`), for tools that model it.
+    pub direction: String,
 }
 
 /// A view over the OS's virtual firewall state.
@@ -74,7 +81,7 @@ impl<'a> FirewallState<'a> {
     /// All rules, in insertion order.
     pub fn rules(&self, actor: Option<ActorId>) -> Result<Vec<Rule>, OsError> {
         let mut rules = Vec::new();
-        for (_, object) in self.engine.list(actor, self.namespace)? {
+        for (name, object) in self.engine.list(actor, self.namespace)? {
             let metadata = self.engine.metadata(actor, object)?;
             let number = |key: &str| {
                 metadata.extension(key).and_then(|value| match value {
@@ -96,37 +103,63 @@ impl<'a> FirewallState<'a> {
                 port,
                 protocol: text(PROTOCOL_KEY),
                 action: text(ACTION_KEY),
+                name: name.as_str().to_owned(),
+                direction: text(DIRECTION_KEY),
             });
         }
         Ok(rules)
     }
 
-    /// Adds a rule, numbered after the existing rules.
+    /// Adds a rule. A named rule becomes an object with that name (tools like
+    /// `netsh` require names); an unnamed rule is numbered like `ufw`'s.
     pub fn add_rule(&self, actor: Option<ActorId>, rule: &Rule) -> Result<(), OsError> {
-        let next = (self.engine.list(actor, self.namespace)?.len() + 1).to_string();
+        let name = if rule.name.is_empty() {
+            (self.engine.list(actor, self.namespace)?.len() + 1).to_string()
+        } else {
+            rule.name.clone()
+        };
         let object = self
             .engine
-            .create_directory(actor, self.namespace, Name::new(&next)?)?;
+            .create_directory(actor, self.namespace, Name::new(&name)?)?;
+        let mut extensions = [
+            (
+                PORT_KEY.to_owned(),
+                Some(MetadataValue::Unsigned(u64::from(rule.port))),
+            ),
+            (
+                PROTOCOL_KEY.to_owned(),
+                Some(MetadataValue::String(rule.protocol.clone())),
+            ),
+            (
+                ACTION_KEY.to_owned(),
+                Some(MetadataValue::String(rule.action.clone())),
+            ),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        if !rule.direction.is_empty() {
+            extensions.insert(
+                DIRECTION_KEY.to_owned(),
+                Some(MetadataValue::String(rule.direction.clone())),
+            );
+        }
         let patch = MetadataPatch {
-            extensions: [
-                (
-                    PORT_KEY.to_owned(),
-                    Some(MetadataValue::Unsigned(u64::from(rule.port))),
-                ),
-                (
-                    PROTOCOL_KEY.to_owned(),
-                    Some(MetadataValue::String(rule.protocol.clone())),
-                ),
-                (
-                    ACTION_KEY.to_owned(),
-                    Some(MetadataValue::String(rule.action.clone())),
-                ),
-            ]
-            .into(),
+            extensions,
             ..MetadataPatch::default()
         };
         self.engine.update_metadata(actor, object, &patch)?;
         Ok(())
+    }
+
+    /// Removes a rule by name; returns whether it existed.
+    pub fn remove_named_rule(&self, actor: Option<ActorId>, name: &str) -> Result<bool, OsError> {
+        for (entry, object) in self.engine.list(actor, self.namespace)? {
+            if entry.as_str() == name {
+                self.engine.delete(actor, object)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Removes the rule matching a port and protocol, if any.

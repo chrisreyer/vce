@@ -1,6 +1,8 @@
 //! Linux-specific commands (spec §18).
 
+pub mod account;
 pub mod apt;
+pub mod dpkg;
 pub mod ifconfig;
 pub mod ip;
 pub mod netstat;
@@ -38,12 +40,16 @@ pub fn install(
         ("apt", bin, Arc::new(apt::apt())),
         ("useradd", usr_bin, Arc::new(UserAdd)),
         ("usermod", usr_bin, Arc::new(UserMod)),
+        ("userdel", usr_bin, Arc::new(account::UserDel)),
+        ("groupadd", usr_bin, Arc::new(account::GroupAdd)),
+        ("groupdel", usr_bin, Arc::new(account::GroupDel)),
         ("ifconfig", usr_bin, Arc::new(Ifconfig)),
         ("ip", bin, Arc::new(Ip)),
         ("ufw", usr_bin, Arc::new(Ufw)),
         ("systemctl", bin, Arc::new(systemctl::Systemctl)),
         ("route", usr_bin, Arc::new(route::Route)),
         ("netstat", usr_bin, Arc::new(netstat::Netstat)),
+        ("dpkg", usr_bin, Arc::new(dpkg::Dpkg)),
     ];
 
     let mut bindings = BTreeMap::new();

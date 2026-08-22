@@ -167,6 +167,74 @@ impl Linux {
         ))?;
         unix.network()?
             .init_loopback(Some(crate::unix::user::UserId::ROOT.actor_id()))?;
+        // The systemd unit state (spec §46): one object per unit, content
+        // `active` or `inactive`, with the start type and description as
+        // metadata. `systemctl` reads and mutates this.
+        if let Ok(services) = unix.namespace("services") {
+            let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+            for (name, state, start_type, description) in [
+                ("ssh", "inactive", "disabled", "OpenBSD Secure Shell server"),
+                (
+                    "cron",
+                    "active",
+                    "enabled",
+                    "Regular background program processing daemon",
+                ),
+                ("rsyslog", "active", "enabled", "System Logging Service"),
+                (
+                    "systemd-resolved",
+                    "active",
+                    "enabled",
+                    "Network Name Resolution",
+                ),
+                ("ufw", "active", "enabled", "Uncomplicated firewall"),
+                ("cups", "inactive", "enabled", "CUPS Scheduler"),
+                ("bluetooth", "inactive", "disabled", "Bluetooth service"),
+                (
+                    "avahi-daemon",
+                    "inactive",
+                    "disabled",
+                    "Avahi mDNS/DNS-SD Stack",
+                ),
+                ("ModemManager", "inactive", "disabled", "Modem Manager"),
+            ] {
+                let object = unix.engine().create_file_with_options(
+                    actor,
+                    services,
+                    engine::Name::new(name).expect("valid unit name"),
+                    Some(state.as_bytes().to_vec()),
+                    engine::CreateOptions {
+                        owner: actor,
+                        authorization: crate::unix::attrs::UnixAttrs {
+                            mode: crate::unix::mode::FileMode::FILE_644,
+                            gid: crate::unix::group::GroupId::ROOT,
+                        }
+                        .to_authorization(),
+                    },
+                );
+                let Ok(object) = object else {
+                    continue;
+                };
+                let _ = unix.engine().update_metadata(
+                    actor,
+                    object,
+                    &engine::MetadataPatch {
+                        extensions: [
+                            (
+                                "start_type".to_owned(),
+                                Some(engine::MetadataValue::String(start_type.to_owned())),
+                            ),
+                            (
+                                "description".to_owned(),
+                                Some(engine::MetadataValue::String(description.to_owned())),
+                            ),
+                        ]
+                        .into(),
+                        ..engine::MetadataPatch::default()
+                    },
+                );
+            }
+        }
         // Audit logging over the Engine event stream (spec §44): every
         // mutation lands in the virtual log file, observable by commands.
         crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);

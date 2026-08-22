@@ -16,6 +16,7 @@ pub mod man;
 pub mod mkdir;
 pub mod mv;
 pub mod nano;
+pub mod password_prompt;
 pub mod pathname;
 pub mod printf;
 pub mod ps;

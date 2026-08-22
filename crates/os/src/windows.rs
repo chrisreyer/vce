@@ -24,6 +24,7 @@ use super::{Environment, HostIdentity, OperatingSystem, OsError};
 
 pub mod command;
 pub mod commands;
+pub mod registry;
 
 /// The RID of the built-in `Administrator` account.
 const ADMINISTRATOR_RID: u32 = 500;
@@ -76,6 +77,9 @@ pub struct WindowsUser {
     /// Whether the account is enabled (built-in accounts such as
     /// `Administrator` are disabled by default, like real Windows).
     enabled: bool,
+    /// The account's password, stored as a deterministic digest (no
+    /// plaintext is kept in virtual memory).
+    password: String,
 }
 
 impl WindowsUser {
@@ -85,12 +89,19 @@ impl WindowsUser {
             name: name.into(),
             rid,
             enabled: true,
+            password: password_digest(""),
         }
     }
 
     /// Marks the account enabled or disabled (builder form).
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Sets the account's password (builder form).
+    pub fn with_password(mut self, password: &str) -> Self {
+        self.password = password_digest(password);
         self
     }
 
@@ -108,6 +119,26 @@ impl WindowsUser {
     pub fn rid(&self) -> u32 {
         self.rid
     }
+
+    /// Sets the account's password.
+    pub fn set_password(&mut self, password: &str) {
+        self.password = password_digest(password);
+    }
+
+    /// Sets whether the account is enabled.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+}
+
+/// A deterministic digest of a password, in place of a real hash.
+fn password_digest(password: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in password.bytes().chain([0xff]) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// The Windows user database.
@@ -170,6 +201,96 @@ impl WindowsUserDatabase {
             .cloned()
             .collect()
     }
+
+    /// Removes a user by name; returns whether the account existed.
+    pub fn delete(&self, name: &str) -> bool {
+        let mut users = self
+            .users
+            .lock()
+            .expect("windows user database lock poisoned");
+        let Some(rid) = users
+            .values()
+            .find(|user| user.name().eq_ignore_ascii_case(name))
+            .map(|user| user.rid())
+        else {
+            return false;
+        };
+        users.remove(&rid);
+        true
+    }
+
+    /// Sets a user's password; returns whether the account exists.
+    pub fn set_password(&self, name: &str, password: &str) -> bool {
+        let mut users = self
+            .users
+            .lock()
+            .expect("windows user database lock poisoned");
+        let Some(user) = users
+            .values_mut()
+            .find(|user| user.name().eq_ignore_ascii_case(name))
+        else {
+            return false;
+        };
+        user.set_password(password);
+        true
+    }
+
+    /// Enables or disables a user; returns whether the account exists.
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
+        let mut users = self
+            .users
+            .lock()
+            .expect("windows user database lock poisoned");
+        let Some(user) = users
+            .values_mut()
+            .find(|user| user.name().eq_ignore_ascii_case(name))
+        else {
+            return false;
+        };
+        user.set_enabled(enabled);
+        true
+    }
+
+    /// The next free RID, starting after the highest in use (standard users
+    /// begin at 1001, like real Windows).
+    pub fn next_rid(&self) -> u32 {
+        let users = self
+            .users
+            .lock()
+            .expect("windows user database lock poisoned");
+        (users.keys().next_back().copied().unwrap_or(1000) + 1).max(1001)
+    }
+}
+
+/// The Windows password policy (`net accounts`), as a shared cell so
+/// `net accounts /minpwlen:8` takes effect immediately.
+#[derive(Clone, Debug)]
+pub struct PasswordPolicy {
+    /// Minimum password length (0 by default, like a fresh install).
+    pub min_length: u32,
+    /// Maximum password age in days (42 by default).
+    pub max_age_days: u32,
+    /// Minimum password age in days.
+    pub min_age_days: u32,
+    /// Lockout threshold: failed logons before lockout (0 is never).
+    pub lockout_threshold: u32,
+    /// Lockout duration in minutes.
+    pub lockout_duration: u32,
+    /// Lockout observation window in minutes.
+    pub lockout_window: u32,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self {
+            min_length: 0,
+            max_age_days: 42,
+            min_age_days: 0,
+            lockout_threshold: 10,
+            lockout_duration: 10,
+            lockout_window: 10,
+        }
+    }
 }
 
 impl Default for WindowsUserDatabase {
@@ -222,8 +343,10 @@ pub struct Windows {
     environment: Environment,
     commands: Arc<Mutex<BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>>>,
     boot_time: Timestamp,
-    /// The local groups (spec §18: OS state commands observe).
-    groups: Vec<WindowsGroup>,
+    /// The local groups (spec §18: OS state commands observe and mutate).
+    groups: Arc<Mutex<Vec<WindowsGroup>>>,
+    /// The password policy (`net accounts`).
+    policy: Arc<Mutex<PasswordPolicy>>,
     /// The cached detached namespaces.
     namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
     /// The next process id to allocate (spec §38).
@@ -290,7 +413,8 @@ impl Windows {
             environment,
             commands: Arc::new(Mutex::new(BTreeMap::new())),
             boot_time,
-            groups,
+            groups: Arc::new(Mutex::new(groups)),
+            policy: Arc::new(Mutex::new(PasswordPolicy::default())),
             namespaces: Mutex::new(BTreeMap::new()),
             next_pid: AtomicU32::new(1024),
         };
@@ -301,10 +425,11 @@ impl Windows {
         // account of the real service.
         if let Ok(services) = windows.namespace("services") {
             let admin = engine::ActorId::new(500);
-            for (name, state, display, binary, account) in [
+            for (name, state, display, binary, account, start_type) in [
                 (
                     "PlugPlay",
                     "running",
+                    "auto",
                     "Plug and Play",
                     "C:\\Windows\\system32\\services.exe",
                     "LocalSystem",
@@ -312,6 +437,7 @@ impl Windows {
                 (
                     "Power",
                     "running",
+                    "auto",
                     "Power",
                     "C:\\Windows\\system32\\services.exe",
                     "LocalSystem",
@@ -319,6 +445,7 @@ impl Windows {
                 (
                     "RpcSs",
                     "running",
+                    "auto",
                     "Remote Procedure Call (RPC)",
                     "C:\\Windows\\system32\\svchost.exe -k rpcss",
                     "LocalSystem",
@@ -326,6 +453,7 @@ impl Windows {
                 (
                     "DcomLaunch",
                     "running",
+                    "auto",
                     "DCOM Server Process Launcher",
                     "C:\\Windows\\system32\\svchost.exe -k DcomLaunch",
                     "LocalSystem",
@@ -333,6 +461,7 @@ impl Windows {
                 (
                     "EventLog",
                     "running",
+                    "auto",
                     "Windows Event Log",
                     "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
                     "LocalService",
@@ -340,6 +469,7 @@ impl Windows {
                 (
                     "LanmanWorkstation",
                     "running",
+                    "auto",
                     "Workstation",
                     "C:\\Windows\\System32\\svchost.exe -k NetworkService",
                     "NetworkService",
@@ -347,6 +477,7 @@ impl Windows {
                 (
                     "LanmanServer",
                     "running",
+                    "auto",
                     "Server",
                     "C:\\Windows\\System32\\svchost.exe -k netsvcs",
                     "LocalSystem",
@@ -354,6 +485,7 @@ impl Windows {
                 (
                     "Dhcp",
                     "running",
+                    "auto",
                     "DHCP Client",
                     "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
                     "LocalService",
@@ -361,6 +493,7 @@ impl Windows {
                 (
                     "Dnscache",
                     "running",
+                    "auto",
                     "DNS Client",
                     "C:\\Windows\\System32\\svchost.exe -k NetworkService",
                     "NetworkService",
@@ -368,6 +501,7 @@ impl Windows {
                 (
                     "Spooler",
                     "stopped",
+                    "auto",
                     "Print Spooler",
                     "C:\\Windows\\System32\\spoolsv.exe",
                     "LocalSystem",
@@ -375,6 +509,7 @@ impl Windows {
                 (
                     "W32Time",
                     "stopped",
+                    "demand",
                     "Windows Time",
                     "C:\\Windows\\System32\\svchost.exe -k LocalService",
                     "LocalService",
@@ -382,6 +517,7 @@ impl Windows {
                 (
                     "TermService",
                     "running",
+                    "demand",
                     "Remote Desktop Services",
                     "C:\\Windows\\System32\\svchost.exe -k NetworkService",
                     "NetworkService",
@@ -421,12 +557,86 @@ impl Windows {
                                 "account".to_owned(),
                                 Some(MetadataValue::String(account.to_owned())),
                             ),
+                            (
+                                "start_type".to_owned(),
+                                Some(MetadataValue::String(start_type.to_owned())),
+                            ),
                         ]
                         .into(),
                         ..MetadataPatch::default()
                     },
                 );
             }
+        }
+        // The registry: a detached namespace of keys (directories) and
+        // values (files with a `type` extension), seeded with the standard
+        // Windows entries teams inspect in a CyberPatriot image.
+        if let Ok(registry) = windows.namespace("registry") {
+            let state = crate::windows::registry::RegistryState::new(&windows.engine, registry);
+            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            let run = "SOFTWARE/Microsoft/Windows/CurrentVersion/Run";
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                run,
+                "SecurityHealth",
+                "REG_SZ",
+                "C:\\Program Files\\Windows Defender\\MSASCuiL.exe",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                run,
+                "RTHDVCPL",
+                "REG_SZ",
+                "C:\\Program Files\\Realtek\\Audio\\HDA\\RAVBg64.exe",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                "SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System",
+                "EnableLUA",
+                "REG_DWORD",
+                "1",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                "SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System",
+                "ConsentPromptBehaviorAdmin",
+                "REG_DWORD",
+                "5",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                "SYSTEM/CurrentControlSet/Control/Lsa",
+                "RestrictAnonymous",
+                "REG_DWORD",
+                "0",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                "SYSTEM/CurrentControlSet/Control/Lsa",
+                "LimitBlankPasswordUse",
+                "REG_DWORD",
+                "1",
+            );
+            let _ = state.set_value(
+                admin,
+                "HKLM",
+                "SYSTEM/CurrentControlSet/Control/Lsa",
+                "NoLMHash",
+                "REG_DWORD",
+                "1",
+            );
+        }
+        // The firewall (spec §41): enabled by default, like a fresh install.
+        if let Ok(firewall) = windows.namespace("firewall") {
+            let state = crate::firewall::FirewallState::new(&windows.engine, firewall);
+            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            let _ = state.set_enabled(admin, true);
         }
         // The network state: a virtual Ethernet adapter (the VM's NIC) and
         // the standard service listeners (spec §40), so `ipconfig` and
@@ -448,6 +658,39 @@ impl Windows {
             }
         }
         windows.bootstrap_filesystem(standard_user.as_deref())?;
+        // Installed programs: the real programs under `C:\Program Files`,
+        // each carrying its version as metadata (`wmic product` reads it).
+        let admin_actor = ActorId::new(ADMINISTRATOR_RID as u64);
+        if let Ok(program_files) = windows.engine.lookup(
+            Some(admin_actor),
+            &"/Program Files".parse().expect("valid path"),
+        ) {
+            for (name, version) in [
+                ("Google Chrome", "122.0.6261.129"),
+                ("Mozilla Firefox", "123.0"),
+                ("Adobe Acrobat Reader DC", "24.001.20604"),
+            ] {
+                if let Ok(object) = windows.engine.create_directory(
+                    Some(admin_actor),
+                    program_files,
+                    engine::Name::new(name).expect("valid program name"),
+                ) {
+                    let _ = windows.engine.update_metadata(
+                        Some(admin_actor),
+                        object,
+                        &MetadataPatch {
+                            extensions: [(
+                                "version".to_owned(),
+                                Some(MetadataValue::String(version.to_owned())),
+                            )]
+                            .into(),
+                            ..MetadataPatch::default()
+                        },
+                    );
+                }
+            }
+        }
+
         // Install Windows-specific commands (spec §18).
         if let Ok(bindings) = crate::windows::commands::install(&windows) {
             let mut commands = windows
@@ -467,8 +710,67 @@ impl Windows {
     }
 
     /// The local groups.
-    pub fn groups(&self) -> &[WindowsGroup] {
-        &self.groups
+    pub fn groups(&self) -> Vec<WindowsGroup> {
+        self.groups
+            .lock()
+            .expect("windows groups lock poisoned")
+            .clone()
+    }
+
+    /// The group membership operation: adds or removes a member.
+    pub fn set_group_member(
+        &self,
+        group_name: &str,
+        user_name: &str,
+        member: bool,
+    ) -> Result<bool, OsError> {
+        let mut groups = self.groups.lock().expect("windows groups lock poisoned");
+        let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.name.eq_ignore_ascii_case(group_name))
+        else {
+            return Ok(false);
+        };
+        let present = group
+            .members
+            .iter()
+            .any(|member_name| member_name.eq_ignore_ascii_case(user_name));
+        if member && !present {
+            group.members.push(user_name.to_owned());
+        } else if !member && present {
+            group
+                .members
+                .retain(|member_name| !member_name.eq_ignore_ascii_case(user_name));
+        }
+        Ok(true)
+    }
+
+    /// The password policy.
+    pub fn policy(&self) -> PasswordPolicy {
+        self.policy
+            .lock()
+            .expect("windows policy lock poisoned")
+            .clone()
+    }
+
+    /// Updates the password policy (`net accounts`).
+    pub fn set_policy(&self, policy: PasswordPolicy) {
+        *self.policy.lock().expect("windows policy lock poisoned") = policy;
+    }
+
+    /// The registry state (spec §46).
+    pub fn registry(&self) -> Result<crate::windows::registry::RegistryState<'_>, OsError> {
+        let namespace = self.namespace("registry")?;
+        Ok(crate::windows::registry::RegistryState::new(
+            &self.engine,
+            namespace,
+        ))
+    }
+
+    /// The firewall state (spec §41).
+    pub fn firewall(&self) -> Result<crate::firewall::FirewallState<'_>, OsError> {
+        let namespace = self.namespace("firewall")?;
+        Ok(crate::firewall::FirewallState::new(&self.engine, namespace))
     }
 
     /// Returns (creating if needed) a detached namespace by name.

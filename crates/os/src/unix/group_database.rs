@@ -59,6 +59,26 @@ impl UnixGroupDatabase {
             .cloned()
     }
 
+    /// Removes a group by name (`groupdel`); returns whether it existed.
+    pub fn delete(&self, name: &str) -> bool {
+        let mut groups = self.groups.lock().expect("group database lock poisoned");
+        let Some(gid) = groups
+            .values()
+            .find(|group| group.name() == name)
+            .map(|group| group.gid())
+        else {
+            return false;
+        };
+        groups.remove(&gid);
+        true
+    }
+
+    /// The next free gid above 1000.
+    pub fn next_gid(&self) -> u32 {
+        let groups = self.groups.lock().expect("group database lock poisoned");
+        (groups.keys().next_back().map(|id| id.get()).unwrap_or(1000) + 1).max(1001)
+    }
+
     /// All groups, sorted by id.
     pub fn groups(&self) -> Vec<UnixGroup> {
         self.groups

@@ -149,7 +149,6 @@ impl<'os> InteractiveSession<'os> {
                 pending.push_str(&next);
                 pending.push('\n');
             }
-
             self.in_command.store(true, Ordering::Relaxed);
             let mut command_stdout = self.output.clone();
             let mut command_stderr = self.output.clone();

@@ -406,7 +406,12 @@ impl<'os> ShellCore<'os> {
                     let mut pipe_out = pipes[index].output();
                     self.execute_command(command, &mut pipe_in, &mut pipe_out, stderr, None, false)
                 };
-                terminal = returned_terminal;
+                // Only the last stage's return matters: earlier stages ran
+                // without the terminal and must not clobber the one held
+                // for the interactive stage.
+                if is_last {
+                    terminal = returned_terminal;
+                }
                 status = stage_status;
             }
         }
@@ -1289,7 +1294,6 @@ impl<'os> ShellCore<'os> {
             let status = self.execute(&line, stdin, stdout, stderr);
             return (status, terminal);
         }
-
         let environment = command_environment.as_ref().unwrap_or(&self.environment);
         let (result, returned_terminal) = if background {
             self.runtime.execute_background(

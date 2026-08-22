@@ -25,13 +25,25 @@ impl Command for Su {
             .ok_or_else(|| OsError::UnknownUser(target_user.to_owned()))?;
 
         if !context.credentials.is_root() && target.uid() != context.credentials.effective_uid() {
-            let _ = context.stderr.write(b"Password: ");
-            let mut password = String::new();
-            let authenticated = context
-                .stdin
-                .read_line(&mut password)
-                .is_ok_and(|has_line| has_line && target.password().verify(password.trim()));
-            if !authenticated {
+            let password = {
+                let CommandContext {
+                    terminal,
+                    stdin,
+                    stderr,
+                    ..
+                } = &mut *context;
+                crate::unix::commands::password_prompt::read_password(
+                    terminal.as_mut(),
+                    &mut **stdin,
+                    "Password: ",
+                    *stderr,
+                )
+            };
+            let Some(password) = password else {
+                let _ = context.stderr.write(b"su: Authentication failure\n");
+                return Ok(ExitStatus::FAILURE);
+            };
+            if !target.password().verify(&password) {
                 let _ = context.stderr.write(b"su: Authentication failure\n");
                 return Ok(ExitStatus::FAILURE);
             }

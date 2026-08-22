@@ -50,11 +50,6 @@ impl Terminal for HostTerminal {
     }
 
     fn next_key(&mut self) -> Option<KeyEvent> {
-        // Interactive commands poll the model's key queue; the key pump
-        // thread fills it. Block until a key arrives, so `man`, `nano`, and
-        // friends genuinely wait for input instead of exiting immediately.
-        // The model itself stays pure state; blocking is host-adapter
-        // behavior.
         loop {
             if let Some(key) = self.model.lock().expect("model lock poisoned").next_key() {
                 return Some(key);

@@ -127,5 +127,7 @@ fn parse_rule_spec(spec: &str, action: &str) -> Result<Rule, OsError> {
         port,
         protocol,
         action: action.to_owned(),
+        name: String::new(),
+        direction: String::new(),
     })
 }

@@ -62,6 +62,27 @@ impl UnixUserDatabase {
             .cloned()
     }
 
+    /// Removes a user by name (`userdel`); returns whether the account
+    /// existed.
+    pub fn delete(&self, name: &str) -> bool {
+        let mut users = self.users.lock().expect("user database lock poisoned");
+        let Some(uid) = users
+            .values()
+            .find(|user| user.name() == name)
+            .map(|user| user.uid())
+        else {
+            return false;
+        };
+        users.remove(&uid);
+        true
+    }
+
+    /// The next free uid above 1000 (system accounts occupy 0-999).
+    pub fn next_uid(&self) -> u32 {
+        let users = self.users.lock().expect("user database lock poisoned");
+        (users.keys().next_back().map(|id| id.get()).unwrap_or(1000) + 1).max(1001)
+    }
+
     /// Replaces a user's password state (the `passwd` command).
     ///
     /// Returns `None` when no such user exists.
