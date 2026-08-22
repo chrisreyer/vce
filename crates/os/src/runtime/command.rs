@@ -85,28 +85,7 @@ impl CommandContext<'_, '_, '_, '_> {
     /// `../x`, and multi-component relative paths, resolved against the
     /// working directory.
     pub fn resolve_path_name(&self, name: &str) -> Result<VirtualPath, OsError> {
-        if name.starts_with('/') {
-            return name
-                .parse::<VirtualPath>()
-                .map_err(|_| OsError::InvalidPathArgument(name.to_owned()));
-        }
-        let mut path = self.cwd.clone();
-        for component in name.split('/') {
-            match component {
-                "" | "." => {}
-                ".." => {
-                    if let Some(parent) = path.parent() {
-                        path = parent;
-                    }
-                }
-                _ => {
-                    let segment = engine::Name::new(component)
-                        .map_err(|_| OsError::InvalidPathArgument(name.to_owned()))?;
-                    path = path.join(&segment);
-                }
-            }
-        }
-        Ok(path)
+        crate::runtime::resolution::resolve_path_name(name, self.cwd)
     }
 
     /// Returns the argument at `index`, or a usage error.

@@ -1360,34 +1360,16 @@ impl<'os> PowerShell<'os> {
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let Ok(services) = self.os.namespace("services") else {
-            return ExitStatus::FAILURE;
-        };
         let actor = Some(self.actor);
-        if let Some(target) = argv.get(1) {
-            let mut found = false;
-            for (entry, object) in self.os.engine().list(actor, services).unwrap_or_default() {
-                if entry.as_str().eq_ignore_ascii_case(target) {
-                    let state = self
-                        .os
-                        .engine()
-                        .read(actor, object)
-                        .ok()
-                        .flatten()
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                        .unwrap_or_else(|| "Unknown".to_owned());
-                    let _ = stdout.write(
-                        format!(
-                            "Status   Name               DisplayName\n------   ----               -----------\n{:<7} {:<18} {}\n",
-                            state, entry.as_str(), entry.as_str()
-                        )
-                        .as_bytes(),
-                    );
-                    found = true;
-                    break;
-                }
+        let services = match self.os.service_state() {
+            Ok(services) => services,
+            Err(error) => {
+                let _ = stderr.write(format!("Get-Service : {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
             }
-            if !found {
+        };
+        if let Some(target) = argv.get(1) {
+            let Some(object) = services.find(actor, target).unwrap_or(None) else {
                 let _ = stderr.write(
                     format!(
                         "Get-Service : Cannot find any service with service name '{target}'.\n"
@@ -1395,24 +1377,29 @@ impl<'os> PowerShell<'os> {
                     .as_bytes(),
                 );
                 return ExitStatus::FAILURE;
-            }
+            };
+            let (name, state) = services
+                .entries(actor)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(_, entry_object)| *entry_object == object)
+                .map(|(name, _)| (name, services.state(actor, object)))
+                .unwrap_or_else(|| (target.to_owned(), services.state(actor, object)));
+            let _ = stdout.write(
+                format!(
+                    "Status   Name               DisplayName\n------   ----               -----------\n{:<7} {:<18} {}\n",
+                    state, name, name
+                )
+                .as_bytes(),
+            );
             return ExitStatus::SUCCESS;
         }
         let _ = stdout.write(
             b"Status   Name               DisplayName\n------   ----               -----------\n",
         );
-        for (entry, object) in self.os.engine().list(actor, services).unwrap_or_default() {
-            let state = self
-                .os
-                .engine()
-                .read(actor, object)
-                .ok()
-                .flatten()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_else(|| "Unknown".to_owned());
-            let _ = stdout.write(
-                format!("{:<7} {:<18} {}\n", state, entry.as_str(), entry.as_str()).as_bytes(),
-            );
+        for (entry, object) in services.entries(actor).unwrap_or_default() {
+            let state = services.state(actor, object);
+            let _ = stdout.write(format!("{:<7} {:<18} {}\n", state, entry, entry).as_bytes());
         }
         ExitStatus::SUCCESS
     }

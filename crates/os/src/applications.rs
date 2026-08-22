@@ -5,9 +5,7 @@
 //! stateless view over the Engine, so application state is real Engine state
 //! rather than a separate registry.
 
-use engine::{
-    ActorId, CreateOptions, Engine, MetadataPatch, MetadataValue, Name, ObjectId, VirtualPath,
-};
+use engine::{ActorId, CreateOptions, Engine, ObjectId, VirtualPath};
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -44,9 +42,6 @@ impl Command for ApplicationCommand {
 
 /// The directory holding installed applications.
 pub const APPLICATIONS_PATH: &str = "/Applications";
-
-/// The metadata extension key holding an application's version.
-pub const VERSION_KEY: &str = "version";
 
 /// An installed application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,32 +83,19 @@ impl ApplicationRegistry {
         let path: VirtualPath = format!("{APPLICATIONS_PATH}/{bundle_name}").parse()?;
         let parent_path = path.parent().expect("bundle has parent").clone();
         let parent = engine.lookup(actor, &parent_path)?;
-        let object = match engine.lookup(actor, &path) {
-            Ok(object) => object,
-            Err(_) => engine.create_directory_with_options(
-                actor,
-                parent,
-                Name::new(&bundle_name)?,
-                CreateOptions {
-                    owner: actor,
-                    authorization: crate::unix::attrs::UnixAttrs {
-                        mode: crate::unix::mode::FileMode::DIR_755,
-                        gid: crate::unix::group::GroupId::ROOT,
-                    }
-                    .to_authorization(),
-                },
-            )?,
-        };
-        engine.update_metadata(
+        let _object = crate::programs::install(
+            engine,
             actor,
-            object,
-            &MetadataPatch {
-                extensions: [(
-                    VERSION_KEY.to_owned(),
-                    Some(MetadataValue::String(version.to_owned())),
-                )]
-                .into(),
-                ..MetadataPatch::default()
+            parent,
+            &bundle_name,
+            version,
+            &CreateOptions {
+                owner: actor,
+                authorization: crate::unix::attrs::UnixAttrs {
+                    mode: crate::unix::mode::FileMode::DIR_755,
+                    gid: crate::unix::group::GroupId::ROOT,
+                }
+                .to_authorization(),
             },
         )?;
         // The bundle's main executable, so launching the application
@@ -170,14 +152,8 @@ impl ApplicationRegistry {
             if !name.as_str().ends_with(".app") {
                 continue;
             }
-            let metadata = engine.metadata(actor, object)?;
-            let version = metadata
-                .extension(VERSION_KEY)
-                .and_then(|value| match value {
-                    MetadataValue::String(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "1.0".to_owned());
+            let version =
+                crate::programs::version(engine, actor, object).unwrap_or_else(|| "1.0".to_owned());
             applications.push(Application {
                 name: name.as_str().to_owned(),
                 version,

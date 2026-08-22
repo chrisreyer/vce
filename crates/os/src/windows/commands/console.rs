@@ -378,41 +378,15 @@ impl WindowsCommand for Sc {
 }
 
 impl Sc {
-    /// The state of a service: the content of its state object.
-    fn service_state(
+    /// The `services` namespace view of this OS.
+    ///
+    /// The view borrows only the OS, never the whole context, so commands
+    /// can hold it while writing to the context's streams.
+    fn services<'os>(
         &self,
-        engine: &engine::Engine,
-        actor: Option<engine::ActorId>,
-        object: engine::ObjectId,
-    ) -> String {
-        engine
-            .read(actor, object)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_else(|| "unknown".to_owned())
-    }
-
-    /// The start type of a service, from its metadata.
-    fn start_type(
-        &self,
-        engine: &engine::Engine,
-        actor: Option<engine::ActorId>,
-        object: engine::ObjectId,
-    ) -> String {
-        engine
-            .metadata(actor, object)
-            .ok()
-            .and_then(|metadata| {
-                metadata
-                    .extension("start_type")
-                    .cloned()
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(text) => Some(text),
-                        _ => None,
-                    })
-            })
-            .unwrap_or_else(|| "auto".to_owned())
+        context: &WindowsCommandContext<'os>,
+    ) -> Result<crate::service_state::ServiceState<'os>, OsError> {
+        context.os.service_state()
     }
 
     /// The `START_TYPE` line of a status block.
@@ -448,8 +422,9 @@ impl Sc {
         blank_line: bool,
     ) -> Result<String, OsError> {
         let name = engine.metadata(actor, object)?.name().as_str().to_owned();
-        let state = self.service_state(engine, actor, object);
-        let start_type = self.start_type(engine, actor, object);
+        let services = self.services(context)?;
+        let state = services.state(actor, object);
+        let start_type = services.start_type(actor, object);
         let mut block = format!("SERVICE_NAME: {name}\n");
         block.push_str("        TYPE               : 20  WIN32_SHARE_PROCESS\n");
         block.push_str(self.start_type_line(&start_type));
@@ -494,17 +469,11 @@ impl Sc {
     fn find_service(
         &self,
         context: &WindowsCommandContext<'_>,
-        engine: &engine::Engine,
+        _engine: &engine::Engine,
         actor: Option<engine::ActorId>,
         name: &str,
     ) -> Result<Option<engine::ObjectId>, OsError> {
-        let services = context.os.namespace("services")?;
-        for (entry, object) in engine.list(actor, services)? {
-            if entry.as_str().eq_ignore_ascii_case(name) {
-                return Ok(Some(object));
-            }
-        }
-        Ok(None)
+        self.services(context)?.find(actor, name)
     }
 
     /// `sc query` and `sc queryex`: all services, or one by name.
@@ -535,9 +504,8 @@ impl Sc {
             let _ = context.stdout.write(block.as_bytes());
             return Ok(ExitStatus::SUCCESS);
         }
-        let services = context.os.namespace("services")?;
         let mut output = String::new();
-        for (_entry, object) in engine.list(actor, services)? {
+        for (_entry, object) in self.services(context)?.entries(actor)? {
             output.push_str(&self.status_block(context, engine, actor, object, extended, true)?);
         }
         let _ = context.stdout.write(output.as_bytes());
@@ -558,19 +526,20 @@ impl Sc {
             );
             return Ok(ExitStatus::FAILURE);
         };
-        if self.start_type(engine, actor, object) == "disabled" {
+        if self.services(context)?.start_type(actor, object) == "disabled" {
             let _ = context.stderr.write(
                 b"[SC] StartService FAILED 1058:\n\nThe service cannot be started, either because it is disabled or because it has no enabled devices associated with it.\n",
             );
             return Ok(ExitStatus::FAILURE);
         }
-        if self.service_state(engine, actor, object) == "running" {
+        if self.services(context)?.state(actor, object) == "running" {
             let _ = context.stderr.write(
                 b"[SC] StartService FAILED 1056:\n\nAn instance of the service is already running.\n",
             );
             return Ok(ExitStatus::FAILURE);
         }
-        let _ = engine.write(actor, object, b"running".to_vec());
+        self.services(context)?
+            .set_state(actor, object, "running")?;
         let block = self.status_block(context, engine, actor, object, false, false)?;
         let _ = context.stdout.write(block.as_bytes());
         Ok(ExitStatus::SUCCESS)
@@ -590,13 +559,14 @@ impl Sc {
             );
             return Ok(ExitStatus::FAILURE);
         };
-        if self.service_state(engine, actor, object) == "stopped" {
+        if self.services(context)?.state(actor, object) == "stopped" {
             let _ = context
                 .stderr
                 .write(b"[SC] ControlService FAILED 1062:\n\nThe service has not been started.\n");
             return Ok(ExitStatus::FAILURE);
         }
-        let _ = engine.write(actor, object, b"stopped".to_vec());
+        self.services(context)?
+            .set_state(actor, object, "stopped")?;
         let block = self.status_block(context, engine, actor, object, false, false)?;
         let _ = context.stdout.write(block.as_bytes());
         Ok(ExitStatus::SUCCESS)
@@ -640,15 +610,8 @@ impl Sc {
                 return Ok(ExitStatus::FAILURE);
             }
         };
-        let patch = engine::MetadataPatch {
-            extensions: [(
-                "start_type".to_owned(),
-                Some(engine::MetadataValue::String(canonical.to_owned())),
-            )]
-            .into(),
-            ..engine::MetadataPatch::default()
-        };
-        engine.update_metadata(actor, object, &patch)?;
+        self.services(context)?
+            .set_start_type(actor, object, canonical)?;
         let _ = context
             .stdout
             .write(b"[SC] ChangeServiceConfig SUCCESS\n\nThe operation completed successfully.\n");

@@ -702,16 +702,13 @@ impl Engine {
         object: ObjectId,
         owner: Option<ActorId>,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeOwner, object)?;
-        let now = self.now();
-        let event = {
-            let mut store = self.store.lock().expect("store lock poisoned");
-            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
-            data.metadata.set_owner(owner);
-            ObjectEvent::new(EventType::OwnerChanged, object, actor, now)
-        };
-        self.dispatch(event);
-        Ok(())
+        self.set_owner_and_authorization(
+            actor,
+            object,
+            Some(owner),
+            None,
+            EventType::AuthorizationChanged,
+        )
     }
 
     /// Sets an object's opaque authorization data.
@@ -721,16 +718,13 @@ impl Engine {
         object: ObjectId,
         authorization: AuthorizationData,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
-        let now = self.now();
-        let event = {
-            let mut store = self.store.lock().expect("store lock poisoned");
-            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
-            data.metadata.set_authorization(authorization);
-            ObjectEvent::new(EventType::AuthorizationChanged, object, actor, now)
-        };
-        self.dispatch(event);
-        Ok(())
+        self.set_owner_and_authorization(
+            actor,
+            object,
+            None,
+            Some(authorization),
+            EventType::AuthorizationChanged,
+        )
     }
 
     /// Sets an object's permissions (generic, e.g., Unix mode bits).
@@ -744,16 +738,13 @@ impl Engine {
         object: ObjectId,
         authorization: AuthorizationData,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
-        let now = self.now();
-        let event = {
-            let mut store = self.store.lock().expect("store lock poisoned");
-            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
-            data.metadata.set_authorization(authorization);
-            ObjectEvent::new(EventType::PermissionsChanged, object, actor, now)
-        };
-        self.dispatch(event);
-        Ok(())
+        self.set_owner_and_authorization(
+            actor,
+            object,
+            None,
+            Some(authorization),
+            EventType::PermissionsChanged,
+        )
     }
 
     /// Sets an object's group (generic).
@@ -766,16 +757,13 @@ impl Engine {
         object: ObjectId,
         authorization: AuthorizationData,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
-        let now = self.now();
-        let event = {
-            let mut store = self.store.lock().expect("store lock poisoned");
-            let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
-            data.metadata.set_authorization(authorization);
-            ObjectEvent::new(EventType::GroupChanged, object, actor, now)
-        };
-        self.dispatch(event);
-        Ok(())
+        self.set_owner_and_authorization(
+            actor,
+            object,
+            None,
+            Some(authorization),
+            EventType::GroupChanged,
+        )
     }
 
     /// Atomically sets owner and authorization in one mutation.

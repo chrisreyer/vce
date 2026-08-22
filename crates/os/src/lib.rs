@@ -55,9 +55,11 @@ pub mod macos;
 pub mod network;
 pub mod operating_system;
 pub mod process;
+pub mod programs;
 pub mod runtime;
 pub mod script;
 pub mod security;
+pub mod service_state;
 pub mod unix;
 pub mod windows;
 

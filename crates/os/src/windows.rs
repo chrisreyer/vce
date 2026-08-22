@@ -665,29 +665,23 @@ impl Windows {
             Some(admin_actor),
             &"/Program Files".parse().expect("valid path"),
         ) {
+            let options = CreateOptions {
+                owner: Some(admin_actor),
+                ..CreateOptions::default()
+            };
             for (name, version) in [
                 ("Google Chrome", "122.0.6261.129"),
                 ("Mozilla Firefox", "123.0"),
                 ("Adobe Acrobat Reader DC", "24.001.20604"),
             ] {
-                if let Ok(object) = windows.engine.create_directory(
+                let _ = crate::programs::install(
+                    &windows.engine,
                     Some(admin_actor),
                     program_files,
-                    engine::Name::new(name).expect("valid program name"),
-                ) {
-                    let _ = windows.engine.update_metadata(
-                        Some(admin_actor),
-                        object,
-                        &MetadataPatch {
-                            extensions: [(
-                                "version".to_owned(),
-                                Some(MetadataValue::String(version.to_owned())),
-                            )]
-                            .into(),
-                            ..MetadataPatch::default()
-                        },
-                    );
-                }
+                    name,
+                    version,
+                    &options,
+                );
             }
         }
 
@@ -771,6 +765,16 @@ impl Windows {
     pub fn firewall(&self) -> Result<crate::firewall::FirewallState<'_>, OsError> {
         let namespace = self.namespace("firewall")?;
         Ok(crate::firewall::FirewallState::new(&self.engine, namespace))
+    }
+
+    /// The service state (spec §46): the `services` namespace view shared
+    /// by `sc` and `Get-Service`.
+    pub fn service_state(&self) -> Result<crate::service_state::ServiceState<'_>, OsError> {
+        let namespace = self.namespace("services")?;
+        Ok(crate::service_state::ServiceState::new(
+            &self.engine,
+            namespace,
+        ))
     }
 
     /// Returns (creating if needed) a detached namespace by name.

@@ -220,6 +220,16 @@ impl UnixOs {
         Ok(FirewallState::new(&self.engine, namespace))
     }
 
+    /// The service state (spec §46): the `services` namespace view shared
+    /// by `systemctl` and its friends.
+    pub fn service_state(&self) -> Result<crate::service_state::ServiceState<'_>, OsError> {
+        let namespace = self.namespace("services")?;
+        Ok(crate::service_state::ServiceState::new(
+            &self.engine,
+            namespace,
+        ))
+    }
+
     /// Allocates a process id for this OS.
     ///
     /// Pid space is per-OS so that `ps` output is consistent across sessions

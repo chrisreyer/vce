@@ -73,62 +73,31 @@ impl Systemctl {
         argument: &str,
     ) -> Result<Option<(engine::ObjectId, String)>, OsError> {
         let actor = Some(context.credentials.actor());
-        let engine = context.os.engine();
-        let services = context.os.namespace("services")?;
-        for (entry, object) in engine.list(actor, services)? {
-            if entry.as_str() == argument {
-                return Ok(Some((object, entry.as_str().to_owned())));
-            }
-            if let Some(base) = argument.strip_suffix(".service")
-                && entry.as_str() == base
-            {
-                return Ok(Some((object, entry.as_str().to_owned())));
-            }
-            if entry.as_str() == format!("{argument}.service") {
-                return Ok(Some((object, entry.as_str().to_owned())));
-            }
-        }
-        Ok(None)
+        let services = context.os.service_state()?;
+        // The suffix is tolerated: `systemctl status ssh.service` and
+        // `systemctl status ssh` name the same unit.
+        let name = argument.strip_suffix(".service").unwrap_or(argument);
+        let Some(object) = services.find(actor, name)? else {
+            return Ok(None);
+        };
+        let canonical = services
+            .entries(actor)?
+            .into_iter()
+            .find(|(_, entry_object)| *entry_object == object)
+            .map(|(entry, _)| entry)
+            .unwrap_or_else(|| name.to_owned());
+        Ok(Some((object, canonical)))
     }
 
-    /// Reads a unit's content (`active`/`inactive`).
-    fn unit_state(
+    /// The `services` namespace view of this OS.
+    ///
+    /// The view borrows only the OS, never the whole context, so commands
+    /// can hold it while writing to the context's streams.
+    fn services<'os>(
         &self,
-        context: &CommandContext<'_, '_, '_, '_>,
-        object: engine::ObjectId,
-    ) -> String {
-        context
-            .os
-            .engine()
-            .read(Some(context.credentials.actor()), object)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_else(|| "inactive".to_owned())
-    }
-
-    /// Reads a unit's metadata extension.
-    fn unit_extension(
-        &self,
-        context: &CommandContext<'_, '_, '_, '_>,
-        object: engine::ObjectId,
-        key: &str,
-    ) -> String {
-        context
-            .os
-            .engine()
-            .metadata(Some(context.credentials.actor()), object)
-            .ok()
-            .and_then(|metadata| {
-                metadata
-                    .extension(key)
-                    .cloned()
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(text) => Some(text),
-                        _ => None,
-                    })
-            })
-            .unwrap_or_default()
+        context: &CommandContext<'os, '_, '_, '_>,
+    ) -> Result<crate::service_state::ServiceState<'os>, OsError> {
+        context.os.service_state()
     }
 
     /// `systemctl status [unit]`: one unit, or the whole table.
@@ -144,31 +113,32 @@ impl Systemctl {
                 );
                 return Ok(ExitStatus::FAILURE);
             };
+            let services = self.services(context)?;
+            let actor = Some(context.credentials.actor());
             let _ = context.stdout.write(
                 format!(
                     "● {}.service - {}\n     Loaded: loaded (/etc/systemd/system/{}.service; {}; preset: enabled)\n     Active: {} ({}) since Mon 2026-08-21 12:00:00 UTC; 1h 0min ago\n",
                     name,
-                    self.unit_extension(context, object, "description"),
+                    services.description(actor, object),
                     name,
-                    self.unit_extension(context, object, "start_type"),
-                    if self.unit_state(context, object) == "active" { "active" } else { "inactive" },
-                    if self.unit_state(context, object) == "active" { "running" } else { "dead" }
+                    services.start_type(actor, object),
+                    if services.state(actor, object) == "active" { "active" } else { "inactive" },
+                    if services.state(actor, object) == "active" { "running" } else { "dead" }
                 )
                 .as_bytes(),
             );
             return Ok(ExitStatus::SUCCESS);
         }
         let actor = Some(context.credentials.actor());
-        let engine = context.os.engine();
-        let services = context.os.namespace("services")?;
+        let services = self.services(context)?;
         let mut output = String::new();
-        for (entry, object) in engine.list(actor, services)? {
-            let name = entry.as_str().trim_end_matches(".service");
-            let state = self.unit_state(context, object);
+        for (entry, object) in services.entries(actor)? {
+            let name = entry.trim_end_matches(".service");
+            let state = services.state(actor, object);
             output.push_str(&format!(
                 "● {name}.service - {}\n     Loaded: loaded (/etc/systemd/system/{name}.service; {}; preset: enabled)\n     Active: {} ({}) since Mon 2026-08-21 12:00:00 UTC; 1h 0min ago\n\n",
-                self.unit_extension(context, object, "description"),
-                self.unit_extension(context, object, "start_type"),
+                services.description(actor, object),
+                services.start_type(actor, object),
                 if state == "active" { "active" } else { "inactive" },
                 if state == "active" { "running" } else { "dead" }
             ));
@@ -201,11 +171,8 @@ impl Systemctl {
             );
             return Ok(ExitStatus::FAILURE);
         };
-        context.os.engine().write(
-            Some(context.credentials.actor()),
-            object,
-            target.as_bytes().to_vec(),
-        )?;
+        self.services(context)?
+            .set_state(Some(context.credentials.actor()), object, target)?;
         Ok(ExitStatus::SUCCESS)
     }
 
@@ -232,18 +199,11 @@ impl Systemctl {
             return Ok(ExitStatus::FAILURE);
         };
         let start_type = if enable { "enabled" } else { "disabled" };
-        let patch = engine::MetadataPatch {
-            extensions: [(
-                "start_type".to_owned(),
-                Some(engine::MetadataValue::String(start_type.to_owned())),
-            )]
-            .into(),
-            ..engine::MetadataPatch::default()
-        };
-        context
-            .os
-            .engine()
-            .update_metadata(Some(context.credentials.actor()), object, &patch)?;
+        self.services(context)?.set_start_type(
+            Some(context.credentials.actor()),
+            object,
+            start_type,
+        )?;
         let _ = name;
         let unit = context
             .argv
@@ -284,10 +244,12 @@ impl Systemctl {
             );
             return Ok(ExitStatus::FAILURE);
         };
+        let services = self.services(context)?;
+        let actor = Some(context.credentials.actor());
         let value = if key == "active" {
-            self.unit_state(context, object)
+            services.state(actor, object)
         } else {
-            self.unit_extension(context, object, "start_type")
+            services.start_type(actor, object)
         };
         let _ = context.stdout.write(format!("{value}\n").as_bytes());
         if value == key {
@@ -303,17 +265,16 @@ impl Systemctl {
         context: &mut CommandContext<'_, '_, '_, '_>,
     ) -> Result<ExitStatus, OsError> {
         let actor = Some(context.credentials.actor());
-        let engine = context.os.engine();
-        let services = context.os.namespace("services")?;
+        let services = self.services(context)?;
         let _ = context
             .stdout
             .write(b"UNIT FILE                              STATE   \n");
-        for (entry, object) in engine.list(actor, services)? {
+        for (entry, object) in services.entries(actor)? {
             let _ = context.stdout.write(
                 format!(
                     "{:<40} {}\n",
-                    format!("{}.service", entry.as_str().trim_end_matches(".service")),
-                    self.unit_extension(context, object, "start_type")
+                    format!("{}.service", entry.trim_end_matches(".service")),
+                    services.start_type(actor, object)
                 )
                 .as_bytes(),
             );

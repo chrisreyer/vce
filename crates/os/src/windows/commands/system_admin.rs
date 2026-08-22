@@ -36,19 +36,7 @@ impl WindowsCommand for Wmic {
         };
         let mut programs: Vec<(String, String)> = Vec::new();
         for (name, object) in engine.list(actor, program_files)? {
-            let version = engine
-                .metadata(actor, object)
-                .ok()
-                .and_then(|metadata| {
-                    metadata
-                        .extension("version")
-                        .cloned()
-                        .and_then(|value| match value {
-                            engine::MetadataValue::String(version) => Some(version),
-                            _ => None,
-                        })
-                })
-                .unwrap_or_default();
+            let version = crate::programs::version(engine, actor, object).unwrap_or_default();
             programs.push((name.as_str().to_owned(), version));
         }
         programs.sort();
