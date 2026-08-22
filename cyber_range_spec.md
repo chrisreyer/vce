@@ -1,0 +1,413 @@
+# CyberRange — Game Specification
+
+**Product + Game Specification v1.0 (draft)**
+**Status:** Working specification for the CyberRange game layer built on top of VCE.
+**Scope:** Original game content and simulated machines. CyberPatriot is the design inspiration; no CyberPatriot competition image, question, or scenario is reproduced.
+
+The archived `ARCHIVED_cyber_range_spec.md` described both a machine engine and the game. VCE (`vce_tech_spec.md`) now *is* the machine. This specification keeps only the game: scenario generation, the challenge model, scoring, penalties, forensics, and the player experience — everything external to the machine.
+
+---
+
+# 1. Purpose
+
+CyberRange is a command-line game and training platform in which the player is placed inside a simulated operating system (VCE) and must secure it according to a generated company, user, and security-policy scenario. The interface is the OS's own shell; the environment is VCE's virtual state model. The player uses realistic commands and OS concepts to investigate the machine, perform IT work, remediate security problems, answer forensics questions, and repeatedly verify progress through a scoring report.
+
+The educational progression is the key design principle:
+
+- **Training** teaches navigation and the investigation workflow with a deliberately small fake OS.
+- **Silver** introduces a believable full OS and common hardening tasks.
+- **Gold** introduces deeper configuration and relationships between problems.
+- **Platinum** introduces stateful incidents, active persistence, corrupted configurations, and problems that can fight remediation.
+
+## 1.1 Relationship to VCE
+
+- `vce` is the playable virtual machine and remains fully playable without the game.
+- `cr` (CyberRange) is the game launcher: it generates a scenario, seeds a vulnerable image, runs the real VCE session against it, and scores the result.
+- The machine owns no game concepts (no challenges, scores, tiers, READMEs, penalties). The game is purely an external application over VCE's state and events.
+- The game must never maintain shadow state: every scored condition is read from authoritative machine state, exactly as the player's commands observe it. The scoring engine may subscribe to VCE events, but the machine state is the only truth.
+
+## 1.2 Machine guarantees are VCE's
+
+VCE already guarantees host isolation, real command behavior (no command is fake), and truthful state (vce_tech_spec.md §46-§48). The game adds no machine surface and no exceptions: anything a player can do through `cr` is exactly what VCE itself provides.
+
+---
+
+# 2. Player Experience
+
+```
+$ cr --os macos --tier silver
+
+CYBERRANGE
+===========
+OS: macOS
+Tier: Silver
+Seed: 48291
+Company: Redwood Design Group
+Machine: RDG-MAC-017
+
+Initializing workstation...
+Ready.
+
+alex@RDG-MAC-017 ~ % ls
+Applications  Desktop  Documents  Downloads  Library  Movies  Music  Pictures  Public  Sites
+
+alex@RDG-MAC-017 ~ % cd Desktop
+alex@RDG-MAC-017 Desktop % ls
+README  SCORING_CARD  FORENSICS_QUESTION-1  FORENSICS_QUESTION-2
+
+alex@RDG-MAC-017 Desktop % cat README
+```
+
+The player should feel as though they are operating the selected OS. A command may be OS-specific, but challenge conditions are expressed in OS-neutral terms wherever possible.
+
+The workflow is: read the README, inspect the scoring report, investigate, remediate, verify, and repeat.
+
+---
+
+# 3. Tier Design
+
+CyberRange reuses the CyberPatriot tier names as game difficulty labels (in the real competition they are team ranks, not image difficulties). This is an intentional naming choice, not a claim about competition policy.
+
+## 3.1 Training
+
+Training is scripted and deliberately small. Only the filesystem, users, commands, and configuration objects required for the lesson exist. The command set is introduced gradually: `ls → cd → pwd → cat → grep → find → sudo → permissions → scoring verification`.
+
+| # | Problem |
+|---|---------|
+| 1 | Locate and read the Desktop README. |
+| 2 | Navigate to a specified path and identify a configuration file. |
+| 3 | Correct a deliberately simple file permission issue. |
+| 4 | Correct a simple user or service setting. |
+| 5 | Verify the resulting score in SCORING_CARD. |
+
+## 3.2 Silver
+
+The first tier intended to feel like a real administration image: **10–15 independently solvable real-world security misconfigurations**, with a small number of cross-references but no highly adversarial behavior. Two forensics questions are present on the Desktop.
+
+## 3.3 Gold
+
+**16–24 problems** and two forensics questions. Introduces relationships between problems, deeper security policy objects, software-update issues, persistence, logs, privilege combinations, and limited self-restoring behavior.
+
+## 3.4 Platinum
+
+**25–35 problems** and three forensics questions. Introduces corrupted security configurations, active persistence, malware-like artifacts, services/tasks that restore insecure settings, masquerading binaries, and incident chains where fixing one visible symptom is insufficient.
+
+---
+
+# 4. Scenario Generation
+
+Every run is generated deterministically from a seed:
+
+```
+generate(seed, os, tier):
+  company = generate_company(seed)
+  users = generate_users(company, seed)
+  policy = generate_policy(company, users, seed)
+  vm = build_os_baseline(os, company, users)          # a clean VCE boot
+
+  pool = challenge_pool(os, tier)
+  select inherited lower-tier challenges
+  select tier-native challenges
+  resolve prerequisites
+  reject conflicting challenge combinations
+  apply challenge setup(vm)                            # seed real misconfigurations
+  add IT work
+  generate forensics from artifacts
+  allocate exactly 100 positive points
+  attach penalty rules
+  render README and SCORING_CARD
+  return Scenario(vm, report, seed)
+```
+
+The same seed reproduces the same machine and scoring outcome.
+
+## 4.1 Company generator
+
+Each generated scenario gets an original fictional company. Company data changes the context and policies, not the fundamental security controls:
+
+```
+Company
+  name
+  legal_suffix
+  industry
+  headquarters
+  domain
+  departments[]
+  approved_software[]
+  banned_software[]
+  network_policy
+  identity_policy
+  remote_access_policy
+  file_access_policy
+  audit_policy
+  IT_work[]
+```
+
+## 4.2 User and permission generator
+
+The generator creates employees, departments, approved privileges, and business access. The machine is then seeded with a mix of correct and incorrect states:
+
+```
+Employee
+  name
+  username
+  department
+  role
+  required_groups[]
+  required_privileges[]
+  required_shares[]
+  account_status
+```
+
+The player should frequently need to compare the expected state in the README with the actual state exposed by OS commands — creating meaningful reasons to inspect users, groups, ACLs, and services rather than hunting for suspicious file names.
+
+## 4.3 Point allocation
+
+Each scenario is normalized to **exactly 100 positive points**. The generator chooses scored conditions and allocates point values subject to constraints: minimum/maximum item values, required tier mix, and forensics count. Lower-tier inherited problems are generally worth less at higher tiers.
+
+---
+
+# 5. Challenge Model
+
+Every security challenge must correspond to a recognizable real OS security control, configuration weakness, insecure default, unauthorized state, or persistence mechanism. The game invents the scenario, names, files, company policy, and artifacts; the underlying security concept remains authentic.
+
+```
+ChallengeDefinition
+  id
+  title
+  os
+  tags[]
+  introduced_tier
+  allowed_tiers[]
+  difficulty
+  points_by_tier
+  prerequisites[]
+  setup(vm, scenario)
+  behavior(vm, session)
+  solve_condition(vm, scenario)
+  penalty_rules[]
+  educational_notes
+  real_world_remediation
+  forensic_hooks[]
+```
+
+## 5.1 Challenge rule requirements
+
+- Must have a concrete setup state that can be reproduced from the scenario seed.
+- Must have a **machine-state solve condition**, not a hard-coded command.
+- Must allow more than one legitimate remediation route when the underlying security control permits it.
+- Must record whether a player action creates a penalty, changes another condition, or destroys a dependency.
+- Must include a developer-facing explanation of the real OS mechanism and the normal remediation path.
+- Must be testable from a clean generated machine with automated assertions.
+
+## 5.2 Problem pools
+
+The problem catalog is a **substantial, growing pool** organized by OS (cross-OS/Windows-heavy, Ubuntu, macOS) and by security control. The tier-design examples (accounts, password policy, services, firewall, autoruns) illustrate categories, not limits. Categories include, without being limited to:
+
+- accounts and identity (rogue users, wrong memberships, disabled accounts that should be active, and the reverse)
+- password and account policy (length, age, lockout, guest access)
+- services and startup (enabled services that should be disabled, required services that are off, autorun/startup entries)
+- network and firewall (firewall disabled, exposed services, open ports)
+- software (banned applications installed, required applications missing, outdated/unauthorized versions)
+- files and permissions (world-writable sensitive files, wrong owners, planted artifacts)
+- configuration and policy objects (registry/LSA settings, sudoers, login policy)
+- persistence and active threats (Gold/Platinum: scheduled tasks, service restorers, masquerading binaries)
+
+Every entry must state which OS it targets and name the exact supported control and command path, verified against that OS before it enters the pool. Pool tables are filled during content development.
+
+---
+
+# 6. IT Work System
+
+IT work is distinct from security vulnerabilities but is still part of the scored work order. It is generated from company requirements and should be ordinary administrative work: creating a required employee, correcting a hostname, installing an approved application, establishing a required group, fixing a share ACL.
+
+IT work must never secretly be a vulnerability. A missing employee and an unauthorized administrator are separate concepts even if the same user roster exposes both. The README tells the player what business state is expected; the scoring engine verifies the resulting machine state.
+
+---
+
+# 7. README Specification
+
+The README is a generated work order on the Desktop, written the way a **non-technical company document** reads: the person who keeps up with the company's day-to-day operations wrote it, not an IT professional — that is why the player was hired. It records what the company knows and cares about: who should have access and how much, what software the company needs and what it explicitly bans, and company-specific settings. It does not explain how to operate a computer.
+
+Sections:
+
+- **Header:** company name, asset, OS, assigned user, location, version.
+- **Mission:** the machine must be secured and brought into compliance.
+- **Employee Directory:** names, usernames, departments, roles.
+- **Account Requirements:** expected access by user — groups, privileges, shares.
+- **Software Policy:** applications the company requires, and applications it explicitly bans (for example, no peer-to-peer or unapproved chat software).
+- **Corporate Policy:** company-specific network, identity, remote access, data/share, and audit requirements.
+- **IT Work:** the specific business/admin tasks generated for this run.
+- **Important Notes:** legitimate software and services to preserve; scenario-specific caveats.
+- **Forensics:** location and count of the questions.
+- **Scoring reminder:** check SCORING_CARD regularly.
+
+## 7.1 What the README never contains
+
+- No technical instructions: it never says *"run X"* or *"do not run Y."*
+- No command names or tool guidance used as instructions.
+- Nothing a competent administrator is expected to already know by default.
+
+## 7.2 Policy generation rule (tier-dependent)
+
+The README describes company-specific requirements and exceptions, not an answer key. The tier controls how much it spells out:
+
+- **Silver** is the most informative: it may state the full password policy, name the expected services, and describe default expectations.
+- **Gold** omits the obvious and states only company-specific requirements.
+- **Platinum** omits expected defaults entirely: the password policy, firewall posture, and standard hardening are never mentioned but still expected.
+
+As in the real competition, the README only includes what is **not** just the default. Example: a company may say *"All workstations must maintain the corporate host firewall"* rather than *"Run command X."* The challenge is to translate business policy into OS state.
+
+---
+
+# 8. SCORING_CARD Specification
+
+The scoring report is a live, player-facing artifact stored on the Desktop. The score is always out of 100. Unsolved scoring items are intentionally hidden; a category or item is revealed only after the player earns points for it — a feedback loop without turning the report into an answer sheet.
+
+```
+SCORING REPORT
+==============
+
+CURRENT SCORE: 17/100
+
+COMPLETED
+---------
+
+[6] Account Security
+    +6  User privilege configuration
+
+[5] Network Security
+    +5  Firewall configuration
+
+[4] Software Security
+    +4  Approved application version
+
+PENALTIES
+---------
+
+No active penalties.
+
+Unscored work remains.
+```
+
+---
+
+# 9. Scoring Model
+
+The displayed score is **positive points earned minus active penalties**, with a floor of 0 and a ceiling of 100. The engine retains the underlying positive-progress total separately, so recovered penalties can be restored without double-awarding points.
+
+---
+
+# 10. Penalty System
+
+Penalties punish unsafe administration, not just the absence of fixes. **Recovery is always possible at every tier**: any penalty can be cleared by corrective action. The tier changes how much repair the recovery requires — never whether it is possible.
+
+## 10.1 Penalty classes
+
+Penalty classes are defined per challenge type (for example: required service disabled, required entity deleted, policy violation introduced). The tier changes how much the simulator protects a learner from mistakes.
+
+## 10.2 Required-entity recovery policy
+
+The "deleted user" case is implemented as an **entity-severity system** rather than a hard-coded tier exception: the more severe the required entity, the harder the recovery. Recovery is always possible at every tier; higher tiers require the player to understand and fully repair the consequences before the penalty clears.
+
+## 10.3 Penalty display
+
+```
+PENALTIES
+---------
+
+[-7] Required Service Disabled
+    Status: ACTIVE
+    Recovery: restore service and required startup state
+
+[-10] Unauthorized User Deleted
+    Status: RECOVERED
+    Original penalty restored after account recreation
+```
+
+---
+
+# 11. Stateful / Active Problems
+
+Gold and Platinum challenges may define behaviors that occur as the session advances. The behavior engine must be deterministic from the scenario seed, so the same seed reproduces the same sequence.
+
+Behavior examples:
+
+```
+Every 20 commands:
+  if malicious_service_active:
+      restore_malicious_firewall_rule()
+
+After player enables firewall:
+  if persistence_intact:
+      schedule restoration event
+
+After suspicious binary is removed:
+  if backup_persistence_exists:
+      recreate binary
+```
+
+Stateful behaviors must be discoverable through evidence — logs, tasks, services, startup items — and must never rely on arbitrary hidden timers that feel unfair.
+
+---
+
+# 12. Forensics System
+
+Silver has 2 forensics questions, Gold has 2, Platinum has 3. Questions are generated from scenario evidence rather than from a static global bank. Answers are validated from normalized scenario state. Multiple accepted spellings can be supported where appropriate, but the game must not accept broad answers that bypass the intended investigation.
+
+---
+
+# 13. Composition with VCE
+
+CyberRange is a crate outside `crates/` (VCE remains a standalone product):
+
+```
+cyber_range/
+  Cargo.toml
+  src/
+    scenario.rs      # scenario model + generation (company, users, policy, seed)
+    image.rs         # clean VCE boot + challenge setup seeding
+    checks.rs        # the solve conditions: read authoritative state
+    scoring.rs       # positive points, penalties, recovery, the /100 total
+    card.rs          # renders README, SCORING_CARD, forensics files
+    launcher.rs      # the cr CLI: seed -> image -> vce session -> report
+  scenarios/         # declarative scenario catalogs (companies, policies, pools)
+```
+
+Rules:
+
+- **Image construction** uses VCE's mutation surface (files, users, services, registry, policies) so that the state the player sees is the state the game seeded — and the state the player fixes with real commands is the state the checks read.
+- **Scoring reads authoritative state.** Every check evaluates VCE state through the OS APIs (user databases, service state, registry, network, filesystem). No scored fact is cached by the game.
+- **Events are optional feedback.** The scoring engine may subscribe to VCE events to re-render the card promptly, but a full re-read of state is always sufficient.
+- **The card is a real file.** README, SCORING_CARD, and FORENSICS_QUESTION files live on the virtual Desktop and are readable/editable in the session like any other file.
+- **The machine is never aware of the game.** No game concept appears in VCE state; the game's artifacts are ordinary files and the game's conditions are ordinary state comparisons.
+
+---
+
+# 14. First Vertical Slice
+
+The first slice is intentionally small but complete: one OS, a full workflow (generate → boot → read README → investigate → remediate → verify), scoring, one penalty class with recovery, one forensics question, and enough real challenges (one per scored category) to demonstrate the architecture.
+
+---
+
+# 15. Acceptance Criteria
+
+- A player can start Training, Silver, Gold, and Platinum from the `cr` CLI.
+- Every generated run has a company, employee roster, policies, IT work, security problems, and forensics questions.
+- The Desktop contains README, SCORING_CARD, and the correct number of FORENSICS_QUESTION files.
+- The README provides scenario rules without exposing the hidden vulnerability list.
+- The scoring report always reports a current score out of 100 and reveals completed items only after they are earned.
+- Unsafe actions can trigger penalties; penalties follow the configured recovery policy.
+- The same seed reproduces the same machine and scoring outcome.
+- A scenario can be reset without touching the host machine.
+- At least one challenge per tier demonstrates a real security control and a verifiable remediation path.
+- All content is original and not copied from CyberPatriot competition images or questions.
+
+---
+
+# 16. Open Design Decisions
+
+- Whether the shell should expose both command aliases and the OS-native command set or stay strictly native.
+- Whether score values should be visible as exact point values after completion or only as category totals.
+- Whether to implement a separate "sandbox mode" that allows deliberately destructive exploration with no score.
+- Whether future versions should support collaborative/multiplayer sessions or shared challenge seeds.
