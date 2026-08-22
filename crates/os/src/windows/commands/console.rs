@@ -31,6 +31,7 @@ impl WindowsCommand for Net {
             "user" => self.user(context),
             "localgroup" => self.localgroup(context),
             "accounts" => self.accounts(context),
+            "share" => self.share(context),
             _ => {
                 let _ = context
                     .stderr
@@ -102,9 +103,10 @@ impl Net {
             .collect();
         let _ = context.stdout.write(
             format!(
-                "User name                    {}\nFull Name                    \nComment                      \nUser's comment                \nCountry/region code          000 (System Default)\nAccount active                {}\nAccount expires              Never\n\nPassword last set            1/1/2026 12:00:00 AM\nPassword expires             Never\nPassword changeable          1/1/2026 12:00:00 AM\nPassword required            No\n\nUser may change password      Yes\n\nWorkstations allowed         All\nLogon script                 \nUser profile                 \nHome directory               \nLast logon                   Never\nLogon hours allowed          All\n\nLocal Group Memberships      {}\nGlobal Group memberships     *None\n\nThe command completed successfully.\n",
+                "User name                    {}\nFull Name                    \nComment                      \nUser's comment                \nCountry/region code          000 (System Default)\nAccount active                {}\nAccount expires              Never\n\nPassword last set            1/1/2026 12:00:00 AM\nPassword expires             {}\nPassword changeable          1/1/2026 12:00:00 AM\nPassword required            No\n\nUser may change password      Yes\n\nWorkstations allowed         All\nLogon script                 \nUser profile                 \nHome directory               \nLast logon                   Never\nLogon hours allowed          All\n\nLocal Group Memberships      {}\nGlobal Group memberships     *None\n\nThe command completed successfully.\n",
                 user.name(),
                 if user.enabled() { "Yes" } else { "No" },
+                if user.password_expires() { "1/1/2027 12:00:00 AM" } else { "Never" },
                 memberships
                     .iter()
                     .map(|group| format!("*{group}"))
@@ -310,6 +312,8 @@ impl Net {
                 policy.max_age_days = value;
             } else if let Some(value) = set("/minpwage:") {
                 policy.min_age_days = value;
+            } else if let Some(value) = set("/uniquepw:") {
+                policy.history = value;
             } else if let Some(value) = set("/lockoutthreshold:") {
                 policy.lockout_threshold = value;
             } else if let Some(value) = set("/lockoutduration:") {
@@ -337,13 +341,109 @@ impl Net {
                 policy.min_age_days,
                 policy.max_age_days,
                 policy.min_length,
-                0,
+                policy.history,
                 if policy.lockout_threshold == 0 { "Never".to_owned() } else { policy.lockout_threshold.to_string() },
                 if policy.lockout_duration == 0 { "Forever".to_owned() } else { policy.lockout_duration.to_string() },
                 policy.lockout_window
             )
             .as_bytes(),
         );
+        Ok(ExitStatus::SUCCESS)
+    }
+
+    /// `net share`: the share table and its mutations.
+    fn share(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        let actor = Some(context.actor);
+        let engine = context.os.engine();
+        let namespace = context.os.namespace("shares")?;
+        let entries = engine.list(actor, namespace)?;
+        let args: Vec<String> = context.argv.iter().skip(2).cloned().collect();
+        let Some(argument) = args.first() else {
+            let _ = context.stdout.write(
+                b"Share name   Resource                        Remark\n-------------------------------------------------------------------------------\n",
+            );
+            for (name, object) in &entries {
+                let metadata = engine.metadata(actor, *object)?;
+                let text = |key: &str| {
+                    metadata
+                        .extension(key)
+                        .and_then(|value| match value {
+                            engine::MetadataValue::String(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
+                let _ = context.stdout.write(
+                    format!(
+                        "{:<12} {:<30} {}\n",
+                        name.as_str(),
+                        text("resource"),
+                        text("remark")
+                    )
+                    .as_bytes(),
+                );
+            }
+            let _ = context
+                .stdout
+                .write(b"\nThe command completed successfully.\n");
+            return Ok(ExitStatus::SUCCESS);
+        };
+        if args.iter().any(|arg| arg.eq_ignore_ascii_case("/delete")) {
+            let Some((name, object)) = entries
+                .iter()
+                .find(|(name, _)| name.as_str().eq_ignore_ascii_case(argument))
+            else {
+                let _ = context.stderr.write(b"The share name was not found.\n");
+                return Ok(ExitStatus::FAILURE);
+            };
+            engine.delete(actor, *object)?;
+            let _ = context
+                .stdout
+                .write(format!("{name} was deleted successfully.\n").as_bytes());
+            return Ok(ExitStatus::SUCCESS);
+        }
+        let Some((name, resource)) = argument.split_once('=') else {
+            let _ = context.stderr.write(
+                b"The syntax of this command is:\n\nNET SHARE\n      sharename=drive:path [options]\n      sharename /DELETE\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        };
+        if entries
+            .iter()
+            .any(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+        {
+            let _ = context.stderr.write(b"The share name is already in use.\n");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let remark = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("/remark:"))
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        let object = engine.create_directory(
+            actor,
+            namespace,
+            engine::Name::new(name)
+                .map_err(|_| crate::error::OsError::InvalidPathArgument(name.to_owned()))?,
+        )?;
+        let patch = engine::MetadataPatch {
+            extensions: [
+                (
+                    "resource".to_owned(),
+                    Some(engine::MetadataValue::String(resource.to_owned())),
+                ),
+                (
+                    "remark".to_owned(),
+                    Some(engine::MetadataValue::String(remark)),
+                ),
+            ]
+            .into(),
+            ..engine::MetadataPatch::default()
+        };
+        engine.update_metadata(actor, object, &patch)?;
+        let _ = context
+            .stdout
+            .write(b"The command completed successfully.\n");
         Ok(ExitStatus::SUCCESS)
     }
 }

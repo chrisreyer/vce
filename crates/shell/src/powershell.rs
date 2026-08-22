@@ -323,23 +323,18 @@ impl<'os> PowerShell<'os> {
         if argument.is_empty() {
             return Err(os::OsError::InvalidPathArgument(argument.to_owned()));
         }
-        let normalized = normalize_path_argument(argument);
+        let normalized = os::windows::path::normalize(argument);
         os::runtime::resolve_path_name(&normalized, &self.cwd)
     }
 
     /// The Windows display form of an engine path: `C:\Users\Rey`.
     fn display_path(&self, path: &engine::VirtualPath) -> String {
-        let mut display = "C:".to_owned();
-        for segment in path.segments() {
-            display.push('\\');
-            display.push_str(segment);
-        }
-        display
+        os::windows::path::display(path)
     }
 
     /// The display form of a raw path argument, for error messages.
     fn display_path_of(&self, argument: &str) -> String {
-        let normalized = normalize_path_argument(argument);
+        let normalized = os::windows::path::normalize(argument);
         match os::runtime::resolve_path_name(&normalized, &self.cwd) {
             Ok(path) => self.display_path(&path),
             Err(_) => argument.to_owned(),
@@ -1906,18 +1901,6 @@ fn parent_of_display(display: &str) -> String {
         Some(index) => display[..index].to_owned(),
         None => String::new(),
     }
-}
-
-fn normalize_path_argument(argument: &str) -> String {
-    let mut normalized = argument.replace('\\', "/");
-    // Drop a drive prefix like `C:` (any letter).
-    if normalized.len() >= 2
-        && normalized.as_bytes()[0].is_ascii_alphabetic()
-        && normalized.as_bytes()[1] == b':'
-    {
-        normalized.drain(..2);
-    }
-    normalized.trim_end_matches('/').to_owned()
 }
 
 /// The PowerShell default alias set (the classic Windows PowerShell 5.1

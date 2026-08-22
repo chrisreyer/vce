@@ -24,6 +24,7 @@ use super::{Environment, HostIdentity, OperatingSystem, OsError};
 
 pub mod command;
 pub mod commands;
+pub mod path;
 pub mod registry;
 
 /// The RID of the built-in `Administrator` account.
@@ -80,6 +81,8 @@ pub struct WindowsUser {
     /// The account's password, stored as a deterministic digest (no
     /// plaintext is kept in virtual memory).
     password: String,
+    /// Whether the account's password expires per the policy.
+    password_expires: bool,
 }
 
 impl WindowsUser {
@@ -90,6 +93,7 @@ impl WindowsUser {
             rid,
             enabled: true,
             password: password_digest(""),
+            password_expires: true,
         }
     }
 
@@ -134,6 +138,16 @@ impl WindowsUser {
     /// Sets whether the account is enabled.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    /// Whether the account's password expires according to the policy.
+    pub fn password_expires(&self) -> bool {
+        self.password_expires
+    }
+
+    /// Sets whether the account's password expires.
+    pub fn set_password_expires(&mut self, expires: bool) {
+        self.password_expires = expires;
     }
 }
 
@@ -241,6 +255,23 @@ impl WindowsUserDatabase {
         true
     }
 
+    /// Sets whether a user's password expires; returns whether the
+    /// account exists.
+    pub fn set_password_expires(&self, name: &str, expires: bool) -> bool {
+        let mut users = self
+            .users
+            .lock()
+            .expect("windows user database lock poisoned");
+        let Some(user) = users
+            .values_mut()
+            .find(|user| user.name().eq_ignore_ascii_case(name))
+        else {
+            return false;
+        };
+        user.set_password_expires(expires);
+        true
+    }
+
     /// Enables or disables a user; returns whether the account exists.
     pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
         let mut users = self
@@ -278,6 +309,12 @@ pub struct PasswordPolicy {
     pub max_age_days: u32,
     /// Minimum password age in days.
     pub min_age_days: u32,
+    /// Length of password history maintained.
+    pub history: u32,
+    /// Whether passwords must meet complexity requirements.
+    pub complexity: bool,
+    /// Whether passwords are stored using reversible encryption.
+    pub reversible_encryption: bool,
     /// Lockout threshold: failed logons before lockout (0 is never).
     pub lockout_threshold: u32,
     /// Lockout duration in minutes.
@@ -292,11 +329,35 @@ impl Default for PasswordPolicy {
             min_length: 0,
             max_age_days: 42,
             min_age_days: 0,
+            history: 0,
+            complexity: false,
+            reversible_encryption: false,
             lockout_threshold: 10,
             lockout_duration: 10,
             lockout_window: 10,
         }
     }
+}
+
+/// The audit policy (secpol "Audit Policy", spec §46): which categories
+/// record success and/or failure events. `secedit` exports it and
+/// `auditpol` reads and sets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditPolicy {
+    /// System: security state change, system integrity, and so on.
+    pub system: (bool, bool),
+    /// Logon and logoff events.
+    pub logon: (bool, bool),
+    /// Account management (user and group changes).
+    pub account_management: (bool, bool),
+    /// Account logon events (credential validation, Kerberos).
+    pub account_logon: (bool, bool),
+    /// Policy change.
+    pub policy_change: (bool, bool),
+    /// Privilege use.
+    pub privilege_use: (bool, bool),
+    /// Object access (file share, registry, removable storage).
+    pub object_access: (bool, bool),
 }
 
 impl Default for WindowsUserDatabase {
@@ -353,6 +414,8 @@ pub struct Windows {
     groups: Arc<Mutex<Vec<WindowsGroup>>>,
     /// The password policy (`net accounts`).
     policy: Arc<Mutex<PasswordPolicy>>,
+    /// The audit policy (`auditpol`, `secedit`).
+    audit_policy: Arc<Mutex<AuditPolicy>>,
     /// The cached detached namespaces.
     namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
     /// The next process id to allocate (spec §38).
@@ -421,6 +484,7 @@ impl Windows {
             boot_time,
             groups: Arc::new(Mutex::new(groups)),
             policy: Arc::new(Mutex::new(PasswordPolicy::default())),
+            audit_policy: Arc::new(Mutex::new(AuditPolicy::default())),
             namespaces: Mutex::new(BTreeMap::new()),
             next_pid: AtomicU32::new(1024),
         };
@@ -638,6 +702,42 @@ impl Windows {
                 "1",
             );
         }
+        // The share state (spec §46): the default administrative shares of
+        // a fresh install. Each share is an object with its resource path
+        // and remark as metadata; `net share` lists and mutates them.
+        if let Ok(shares) = windows.namespace("shares") {
+            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            for (name, resource, remark) in [
+                ("C$", "C:\\", "Default share"),
+                ("ADMIN$", "C:\\Windows", "Remote Admin"),
+                ("IPC$", "", "Remote IPC"),
+            ] {
+                if let Ok(object) = windows.engine.create_directory(
+                    admin,
+                    shares,
+                    engine::Name::new(name).expect("valid share name"),
+                ) {
+                    let _ = windows.engine.update_metadata(
+                        admin,
+                        object,
+                        &MetadataPatch {
+                            extensions: [
+                                (
+                                    "resource".to_owned(),
+                                    Some(MetadataValue::String(resource.to_owned())),
+                                ),
+                                (
+                                    "remark".to_owned(),
+                                    Some(MetadataValue::String(remark.to_owned())),
+                                ),
+                            ]
+                            .into(),
+                            ..MetadataPatch::default()
+                        },
+                    );
+                }
+            }
+        }
         // The firewall (spec §41): enabled by default, like a fresh install.
         if let Ok(firewall) = windows.namespace("firewall") {
             let state = crate::firewall::FirewallState::new(&windows.engine, firewall);
@@ -756,6 +856,22 @@ impl Windows {
     /// Updates the password policy (`net accounts`).
     pub fn set_policy(&self, policy: PasswordPolicy) {
         *self.policy.lock().expect("windows policy lock poisoned") = policy;
+    }
+
+    /// The audit policy.
+    pub fn audit_policy(&self) -> AuditPolicy {
+        self.audit_policy
+            .lock()
+            .expect("windows audit policy lock poisoned")
+            .clone()
+    }
+
+    /// Replaces the audit policy (`auditpol`, `secedit`).
+    pub fn set_audit_policy(&self, policy: AuditPolicy) {
+        *self
+            .audit_policy
+            .lock()
+            .expect("windows audit policy lock poisoned") = policy;
     }
 
     /// The registry state (spec §46).

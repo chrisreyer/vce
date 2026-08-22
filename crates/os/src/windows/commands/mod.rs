@@ -3,6 +3,7 @@
 pub mod console;
 pub mod netsh;
 pub mod network_console;
+pub mod policy;
 pub mod process;
 pub mod registry;
 pub mod system_admin;
@@ -33,6 +34,8 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
         ("reg", std::sync::Arc::new(registry::Reg)),
         ("wmic", std::sync::Arc::new(system_admin::Wmic)),
         ("systeminfo", std::sync::Arc::new(system_admin::Systeminfo)),
+        ("secedit", std::sync::Arc::new(policy::Secedit)),
+        ("auditpol", std::sync::Arc::new(policy::Auditpol)),
         ("tasklist", std::sync::Arc::new(process::Tasklist)),
         ("taskkill", std::sync::Arc::new(process::Taskkill)),
         ("net", std::sync::Arc::new(console::Net)),
