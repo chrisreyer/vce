@@ -115,8 +115,8 @@ The first tier intended to feel like a real administration image: **10–15 inde
 
 A tier scenario may declare a time limit in **real wall-clock minutes** (the player's host time). Training has no time limit.
 
-- Silver, Gold, and Platinum default to **240 minutes (4 hours)** — a deliberate design choice, shorter than the competition's 6-hour window to keep a round completable in one sitting. The default is configurable.
-- `--time-limit MINUTES` overrides the scenario default; `--time-limit 0` (or `none`) disables the limit for untimed practice.
+- Silver, Gold, and Platinum default to **240 minutes (4 hours)**. In the real competition, teams move between OS images within a time window and are scored on how much they complete; 4 hours is sized so a team (or a class period with afterschool time) can work through multiple images without the 6-hour marathon. The default is configurable per deployment.
+- `--time MINUTES` overrides the scenario default; `--time 0` (or `none`) disables the limit for untimed practice.
 - The timer is tracked by the game only — the machine never knows it exists, and determinism is unaffected (the seed still reproduces the same machine and scoring outcome).
 - Remaining time is shown on the SCORING_CARD.
 - When the limit expires, the session ends and the final SCORING_CARD is presented.
@@ -437,3 +437,4 @@ The first slice is intentionally small but complete: one OS, a full workflow (ge
 - Whether score values should be visible as exact point values after completion or only as category totals.
 - Whether to implement a separate "sandbox mode" that allows deliberately destructive exploration with no score.
 - Whether future versions should support collaborative/multiplayer sessions or shared challenge seeds.
+- Whether a "round" should group multiple images (for example Windows + Ubuntu) under one shared time window with an aggregate score, matching how competition teams move between OSes.
