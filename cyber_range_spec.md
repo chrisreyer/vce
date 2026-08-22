@@ -192,7 +192,11 @@ The player should frequently need to compare the expected state in the README wi
 
 ## 4.3 Point allocation
 
-Each scenario is normalized to **exactly 100 positive points**. The generator chooses scored conditions and allocates point values subject to constraints: minimum/maximum item values, required tier mix, and forensics count. Lower-tier inherited problems are generally worth less at higher tiers.
+Each scenario is normalized to **exactly 100 positive points** (forensics questions are scored within the 100; the checklist ceilings below are the *non-forensics* points reachable by checklist knowledge alone). The generator allocates point values subject to constraints:
+
+- **The checklist layer's ceiling per tier:** the sum of all checklist-covered items must not exceed ~80 points on Silver, ~60 on Gold, ~40 on Platinum. This is the calibration law from competition play: a team that knows the checklists cold should reach those scores and no more, because the remaining points require investigation the checklists cannot provide.
+- Minimum/maximum item values, required tier mix, and forensics count.
+- Lower-tier inherited problems are generally worth less at higher tiers.
 
 ---
 
@@ -250,8 +254,8 @@ Representative real items, grounded in actual competition practice and player-ma
 
 The pool has two layers:
 
-- **The default pool** (`cyber_range_problem_catalog.md`): the expected hardening baseline every round draws from — accounts, password policy, firewall, services, software, permissions, autoruns. These are the defaults of a secured machine, and they are the bulk of what a player scores. In the real competition, a team running the full checklist typically completes only about half the points; point allocation is calibrated so partial completion is the normal outcome and full completion is earned, not given.
-- **Tier-native content:** the relationships, policy depth, persistence, and adversarial behavior that define Gold and Platinum (cyber_range_spec.md §3.2–§3.4), selected on top of the default pool.
+- **The checklist layer** (`cyber_range_problem_catalog.md`): the general baseline that public checklists cover — accounts, password policy, firewall, common services, software, permissions, autoruns. Public checklists never enumerate the full problem space (they omit most services, most applications, and scenario-specific state), so this layer is roughly *half* the pool. It is the layer a checklist-driven player scores with, and it caps at the tier ceilings: **Silver ~70–80 points, Gold ~60, Platinum ~40** (excluding forensics). These are real calibration numbers from competition play — a full-checklist run lands there, and the remaining points are the game.
+- **Beyond-checklist content:** the broad, scenario-specific, real-vulnerability-grounded problems a checklist cannot predict — specific services and applications, configuration relationships, hidden persistence, corrupted state, incident chains (cyber_range_spec.md §3.2–§3.4). This is where the rest of the points live, and it is why the only data for the pool can never be the checklists: checklist knowledge is a ceiling, not the content.
 
 Two design rules follow from real practice:
 
