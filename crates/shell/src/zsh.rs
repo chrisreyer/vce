@@ -22,7 +22,7 @@
 use engine::{Input, Output, Terminal, VirtualPath};
 use os::{Credentials, ExitStatus, UnixOs};
 
-use crate::core::{ShellCore, ShellDialect, interpret_escapes};
+use crate::core::{ShellCore, ShellDialect};
 
 /// The Zsh-flavored shell.
 pub struct Zsh<'os> {
@@ -77,6 +77,9 @@ fn zsh_dialect() -> ShellDialect {
         run_builtin: zsh_run_builtin,
         system_rc: "/etc/zshrc",
         user_rc: ".zshrc",
+        echo_escapes_default: true,
+        export_prefix: "export ",
+        alias_prefix: "",
     }
 }
 
@@ -137,13 +140,14 @@ fn zsh_run_builtin(
         "source" | "." => core.source_file(argv, stdin, stdout, stderr),
         "clear" => core.clear_screen(stdout),
         ":" => core.null_command(),
-        // Zsh-owned semantics.
-        "echo" => zsh_echo(argv, stdout),
+        // Zsh-owned semantics on shared mechanisms (the dialect carries the
+        // phrasing).
+        "echo" => core.builtin_echo(argv, stdout),
         "print" => zsh_print(argv, stdout),
-        "export" => zsh_export(core, argv, stdout, stderr),
-        "history" => zsh_history(core, stdout),
-        "alias" => zsh_alias(core, argv, stdout, stderr),
-        "unalias" => zsh_unalias(core, argv, stderr),
+        "export" => core.builtin_export(argv, stdout, stderr),
+        "history" => core.builtin_history(stdout),
+        "alias" => core.builtin_alias(argv, stdout, stderr),
+        "unalias" => core.builtin_unalias(argv, stderr),
         "whence" => zsh_whence(core, argv, stdout, stderr),
         "which" => zsh_which(core, argv, stdout, stderr),
         "where" => zsh_where(core, argv, stdout, stderr),
@@ -152,44 +156,6 @@ fn zsh_run_builtin(
         _ => return None,
     };
     Some(status)
-}
-
-/// The Zsh `echo` builtin: like the BSD echo, it interprets backslash
-/// escapes by default; `-n` suppresses the newline, `-e`/`-E` toggle escape
-/// processing explicitly.
-fn zsh_echo(argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
-    let mut no_newline = false;
-    let mut escapes = true;
-    let mut start = 1;
-    while let Some(argument) = argv.get(start) {
-        if argument == "-n" && !no_newline {
-            no_newline = true;
-            start += 1;
-        } else if argument == "-e" {
-            escapes = true;
-            start += 1;
-        } else if argument == "-E" && escapes {
-            escapes = false;
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    let mut output = String::new();
-    for (index, argument) in argv.iter().skip(start).enumerate() {
-        if index > 0 {
-            output.push(' ');
-        }
-        output.push_str(argument);
-    }
-    if escapes {
-        output = interpret_escapes(&output);
-    }
-    if !no_newline {
-        output.push('\n');
-    }
-    let _ = stdout.write(output.as_bytes());
-    ExitStatus::SUCCESS
 }
 
 /// The Zsh `print` builtin: like `echo`, with `-n` (no newline) and `-r`
@@ -221,87 +187,6 @@ fn zsh_print(argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
     ExitStatus::SUCCESS
 }
 
-/// The Zsh `export` builtin: assignments set the environment; with no
-/// arguments Zsh prints `export NAME=value`.
-fn zsh_export(
-    core: &mut ShellCore,
-    argv: &[String],
-    stdout: &mut dyn Output,
-    stderr: &mut dyn Output,
-) -> ExitStatus {
-    if argv.len() < 2 {
-        for (key, value) in core.environment().iter() {
-            let line = format!("export {key}={value}\n");
-            let _ = stdout.write(line.as_bytes());
-        }
-        return ExitStatus::SUCCESS;
-    }
-    for assignment in argv.iter().skip(1) {
-        if let Some((key, value)) = assignment.split_once('=') {
-            core.environment_mut().set(key, value);
-        } else {
-            let _ = stderr.write(format!("export: invalid argument '{assignment}'\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The Zsh `history` builtin: prints the numbered command history.
-fn zsh_history(core: &ShellCore, stdout: &mut dyn Output) -> ExitStatus {
-    for (index, line) in core.history().iter().enumerate() {
-        let _ = stdout.write(format!("{:5}  {}\n", index + 1, line).as_bytes());
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The Zsh `alias` builtin: definitions set aliases; with no arguments Zsh
-/// prints `name='expansion'` without a prefix.
-fn zsh_alias(
-    core: &mut ShellCore,
-    argv: &[String],
-    stdout: &mut dyn Output,
-    stderr: &mut dyn Output,
-) -> ExitStatus {
-    if argv.len() == 1 {
-        for (name, expansion) in core.aliases() {
-            let _ = stdout.write(format!("{name}='{expansion}'\n").as_bytes());
-        }
-        return ExitStatus::SUCCESS;
-    }
-    for definition in argv.iter().skip(1) {
-        if let Some((name, expansion)) = definition.split_once('=') {
-            let expansion = expansion.trim_matches('\'').trim_matches('"').to_owned();
-            core.aliases_mut().insert(name.to_owned(), expansion);
-        } else if let Some(expansion) = core.aliases().get(definition) {
-            let _ = stdout.write(format!("{definition}='{expansion}'\n").as_bytes());
-        } else {
-            let _ = stderr.write(format!("alias: {definition}: not found\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The `unalias` builtin.
-fn zsh_unalias(core: &mut ShellCore, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
-    if argv.len() < 2 {
-        let _ = stderr.write(b"unalias: not enough arguments\n");
-        return ExitStatus::FAILURE;
-    }
-    for name in argv.iter().skip(1) {
-        if name == "-a" {
-            core.aliases_mut().clear();
-            continue;
-        }
-        if core.aliases_mut().remove(name).is_none() {
-            let _ = stderr.write(format!("unalias: {name}: not found\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
-}
-
 /// The Zsh `whence` builtin: prints how the name resolves — the alias
 /// expansion, the name for a builtin or function, or the first path.
 fn zsh_whence(
@@ -312,14 +197,12 @@ fn zsh_whence(
 ) -> ExitStatus {
     let mut exit_status = ExitStatus::SUCCESS;
     for name in argv.iter().skip(1) {
-        if let Some(alias) = core.aliases().get(name.as_str()) {
+        let resolution = core.resolve_name(name, zsh_is_builtin);
+        if let Some(alias) = resolution.alias {
             let _ = stdout.write(format!("{alias}\n").as_bytes());
             continue;
         }
-        if core.functions_mut().contains_key(name.as_str())
-            || zsh_is_builtin(name)
-            || core.resolve_external_path(name).is_some()
-        {
+        if resolution.function || resolution.builtin || !resolution.paths.is_empty() {
             let _ = stdout.write(format!("{name}\n").as_bytes());
             continue;
         }
@@ -340,26 +223,24 @@ fn zsh_which(
 ) -> ExitStatus {
     let mut exit_status = ExitStatus::SUCCESS;
     for name in argv.iter().skip(1) {
-        if let Some(alias) = core.aliases().get(name.as_str()) {
+        let resolution = core.resolve_name(name, zsh_is_builtin);
+        if let Some(alias) = resolution.alias {
             let _ = stdout.write(format!("{name}: aliased to {alias}\n").as_bytes());
             continue;
         }
-        if core.functions_mut().contains_key(name.as_str()) {
+        if resolution.function {
             let _ = stdout.write(format!("{name}: shell function\n").as_bytes());
             continue;
         }
-        if zsh_is_builtin(name) {
+        if resolution.builtin {
             let _ = stdout.write(format!("{name}: shell built-in command\n").as_bytes());
             continue;
         }
-        match core.resolve_external_path(name) {
-            Some(path) => {
-                let _ = stdout.write(format!("{path}\n").as_bytes());
-            }
-            None => {
-                let _ = stderr.write(format!("{name} not found\n").as_bytes());
-                exit_status = ExitStatus::FAILURE;
-            }
+        if let Some(path) = resolution.paths.into_iter().next() {
+            let _ = stdout.write(format!("{path}\n").as_bytes());
+        } else {
+            let _ = stderr.write(format!("{name} not found\n").as_bytes());
+            exit_status = ExitStatus::FAILURE;
         }
     }
     exit_status
@@ -376,20 +257,21 @@ fn zsh_where(
 ) -> ExitStatus {
     let mut exit_status = ExitStatus::SUCCESS;
     for name in argv.iter().skip(1) {
+        let resolution = core.resolve_name(name, zsh_is_builtin);
         let mut found = false;
-        if let Some(alias) = core.aliases().get(name.as_str()) {
+        if let Some(alias) = &resolution.alias {
             let _ = stdout.write(format!("{name}: aliased to {alias}\n").as_bytes());
             found = true;
         }
-        if core.functions_mut().contains_key(name.as_str()) {
+        if resolution.function {
             let _ = stdout.write(format!("{name}: shell function\n").as_bytes());
             found = true;
         }
-        if zsh_is_builtin(name) {
+        if resolution.builtin {
             let _ = stdout.write(format!("{name}: shell built-in command\n").as_bytes());
             found = true;
         }
-        for path in core.resolve_external_paths(name) {
+        for path in resolution.paths {
             let _ = stdout.write(format!("{path}\n").as_bytes());
             found = true;
         }
@@ -411,26 +293,24 @@ fn zsh_type(
 ) -> ExitStatus {
     let mut exit_status = ExitStatus::SUCCESS;
     for name in argv.iter().skip(1) {
-        if let Some(alias) = core.aliases().get(name.as_str()) {
+        let resolution = core.resolve_name(name, zsh_is_builtin);
+        if let Some(alias) = resolution.alias {
             let _ = stdout.write(format!("{name} is an alias for {alias}\n").as_bytes());
             continue;
         }
-        if core.functions_mut().contains_key(name.as_str()) {
+        if resolution.function {
             let _ = stdout.write(format!("{name} is a shell function\n").as_bytes());
             continue;
         }
-        if zsh_is_builtin(name) {
+        if resolution.builtin {
             let _ = stdout.write(format!("{name} is a shell builtin\n").as_bytes());
             continue;
         }
-        match core.resolve_external_path(name) {
-            Some(path) => {
-                let _ = stdout.write(format!("{name} is {path}\n").as_bytes());
-            }
-            None => {
-                let _ = stderr.write(format!("{name} not found\n").as_bytes());
-                exit_status = ExitStatus::FAILURE;
-            }
+        if let Some(path) = resolution.paths.into_iter().next() {
+            let _ = stdout.write(format!("{name} is {path}\n").as_bytes());
+        } else {
+            let _ = stderr.write(format!("{name} not found\n").as_bytes());
+            exit_status = ExitStatus::FAILURE;
         }
     }
     exit_status

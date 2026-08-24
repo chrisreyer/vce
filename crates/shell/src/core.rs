@@ -78,6 +78,29 @@ pub struct ShellDialect {
     /// The user startup file name inside the home directory (for example
     /// `.zshrc`), or an empty string when none.
     pub user_rc: &'static str,
+    /// Whether `echo` interprets backslash escapes by default (Bash: off;
+    /// Zsh and the BSD echo: on).
+    pub echo_escapes_default: bool,
+    /// The prefix `export` uses when listing the environment (`declare -x `
+    /// in Bash, `export ` in Zsh).
+    pub export_prefix: &'static str,
+    /// The prefix `alias` uses when listing aliases (`alias ` in Bash,
+    /// nothing in Zsh).
+    pub alias_prefix: &'static str,
+}
+
+/// How a name resolves in the shell: the shared precedence walk behind
+/// `type`, `which`, `where`, and `whence`. Each shell's reporter owns the
+/// phrasing; this owns the order (alias → function → builtin → PATH).
+pub struct NameResolution {
+    /// The alias expansion, when the name is an alias.
+    pub alias: Option<String>,
+    /// Whether the name is a function.
+    pub function: bool,
+    /// Whether the name is a builtin of this shell.
+    pub builtin: bool,
+    /// Every PATH hit, in order.
+    pub paths: Vec<String>,
 }
 
 /// Runs an interpreter invocation (`/bin/sh`, `/bin/bash`, `/bin/zsh`)
@@ -764,12 +787,26 @@ impl<'os> ShellCore<'os> {
                     Bp::StringDoesNotExactlyMatchPattern => {
                         !crate::expansion::glob_match(&left, &right)
                     }
-                    Bp::ArithmeticEqualTo => arithmetic(&left) == arithmetic(&right),
-                    Bp::ArithmeticNotEqualTo => arithmetic(&left) != arithmetic(&right),
-                    Bp::ArithmeticLessThan => arithmetic(&left) < arithmetic(&right),
-                    Bp::ArithmeticLessThanOrEqualTo => arithmetic(&left) <= arithmetic(&right),
-                    Bp::ArithmeticGreaterThan => arithmetic(&left) > arithmetic(&right),
-                    Bp::ArithmeticGreaterThanOrEqualTo => arithmetic(&left) >= arithmetic(&right),
+                    // Arithmetic operands are full expressions, as in real
+                    // shells: `[[ 1+1 -eq 2 ]]` holds.
+                    Bp::ArithmeticEqualTo => {
+                        self.arithmetic_operand(&left) == self.arithmetic_operand(&right)
+                    }
+                    Bp::ArithmeticNotEqualTo => {
+                        self.arithmetic_operand(&left) != self.arithmetic_operand(&right)
+                    }
+                    Bp::ArithmeticLessThan => {
+                        self.arithmetic_operand(&left) < self.arithmetic_operand(&right)
+                    }
+                    Bp::ArithmeticLessThanOrEqualTo => {
+                        self.arithmetic_operand(&left) <= self.arithmetic_operand(&right)
+                    }
+                    Bp::ArithmeticGreaterThan => {
+                        self.arithmetic_operand(&left) > self.arithmetic_operand(&right)
+                    }
+                    Bp::ArithmeticGreaterThanOrEqualTo => {
+                        self.arithmetic_operand(&left) >= self.arithmetic_operand(&right)
+                    }
                     _ => false,
                 }
             }
@@ -784,6 +821,13 @@ impl<'os> ShellCore<'os> {
                 .lookup(Some(self.credentials.actor()), &path)
                 .is_ok()
         })
+    }
+
+    /// Evaluates a `[[ ]]` arithmetic operand: a full arithmetic
+    /// expression, so `[[ 1+1 -eq 2 ]]` holds like it does in real shells.
+    /// Garbage reads as 0.
+    fn arithmetic_operand(&mut self, value: &str) -> i64 {
+        self.evaluate_arithmetic(value.trim()).unwrap_or(0)
     }
 
     /// Executes a compound command: groups, conditionals, and loops.
@@ -2295,6 +2339,149 @@ impl<'os> ShellCore<'os> {
         last
     }
 
+    /// The `echo` builtin, shared by Bash and Zsh: `-n` suppresses the
+    /// newline, `-e`/`-E` enable and disable escape processing. The default
+    /// escape behavior is the dialect's (Bash off, Zsh on).
+    pub fn builtin_echo(&self, argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
+        let mut no_newline = false;
+        let mut escapes = self.dialect.echo_escapes_default;
+        let mut start = 1;
+        while let Some(argument) = argv.get(start) {
+            if argument == "-n" && !no_newline {
+                no_newline = true;
+                start += 1;
+            } else if argument == "-e" {
+                escapes = true;
+                start += 1;
+            } else if argument == "-E" {
+                escapes = false;
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        let mut output = String::new();
+        for (index, argument) in argv.iter().skip(start).enumerate() {
+            if index > 0 {
+                output.push(' ');
+            }
+            output.push_str(argument);
+        }
+        if escapes {
+            output = interpret_escapes(&output);
+        }
+        if !no_newline {
+            output.push('\n');
+        }
+        let _ = stdout.write(output.as_bytes());
+        ExitStatus::SUCCESS
+    }
+
+    /// The `export` builtin, shared by Bash and Zsh: assignments set the
+    /// environment; with no arguments the listing prefix is the dialect's
+    /// (`declare -x ` in Bash, `export ` in Zsh).
+    pub fn builtin_export(
+        &mut self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        if argv.len() < 2 {
+            for (key, value) in self.environment().iter() {
+                let line = format!("{}{key}={value}\n", self.dialect.export_prefix);
+                let _ = stdout.write(line.as_bytes());
+            }
+            return ExitStatus::SUCCESS;
+        }
+        for assignment in argv.iter().skip(1) {
+            if let Some((key, value)) = assignment.split_once('=') {
+                self.environment_mut().set(key, value);
+            } else {
+                let _ =
+                    stderr.write(format!("export: invalid argument '{assignment}'\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// The `history` builtin, identical in Bash and Zsh: prints the
+    /// numbered command history.
+    pub fn builtin_history(&self, stdout: &mut dyn Output) -> ExitStatus {
+        for (index, line) in self.history().iter().enumerate() {
+            let _ = stdout.write(format!("{:5}  {}\n", index + 1, line).as_bytes());
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// The `alias` builtin, shared by Bash and Zsh: definitions set
+    /// aliases; with no arguments the listing prefix is the dialect's
+    /// (`alias ` in Bash, nothing in Zsh).
+    pub fn builtin_alias(
+        &mut self,
+        argv: &[String],
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+    ) -> ExitStatus {
+        if argv.len() == 1 {
+            for (name, expansion) in self.aliases() {
+                let _ = stdout.write(
+                    format!("{}{name}='{expansion}'\n", self.dialect.alias_prefix).as_bytes(),
+                );
+            }
+            return ExitStatus::SUCCESS;
+        }
+        for definition in argv.iter().skip(1) {
+            if let Some((name, expansion)) = definition.split_once('=') {
+                let expansion = expansion.trim_matches('\'').trim_matches('"').to_owned();
+                self.aliases_mut().insert(name.to_owned(), expansion);
+            } else if let Some(expansion) = self.aliases().get(definition) {
+                let _ = stdout.write(
+                    format!("{}{definition}='{expansion}'\n", self.dialect.alias_prefix).as_bytes(),
+                );
+            } else {
+                let _ = stderr.write(format!("alias: {definition}: not found\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// The `unalias` builtin, identical in Bash and Zsh.
+    pub fn builtin_unalias(&mut self, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
+        if argv.len() < 2 {
+            let _ = stderr.write(b"unalias: not enough arguments\n");
+            return ExitStatus::FAILURE;
+        }
+        for name in argv.iter().skip(1) {
+            if name == "-a" {
+                self.aliases_mut().clear();
+                continue;
+            }
+            if self.aliases_mut().remove(name).is_none() {
+                let _ = stderr.write(format!("unalias: {name}: not found\n").as_bytes());
+                return ExitStatus::FAILURE;
+            }
+        }
+        ExitStatus::SUCCESS
+    }
+
+    /// How a name resolves for the `type`/`which`/`where`/`whence` family:
+    /// one shared precedence walk (alias → function → builtin → PATH), with
+    /// the phrasing owned by each shell's reporter.
+    pub fn resolve_name(&mut self, name: &str, is_builtin: fn(&str) -> bool) -> NameResolution {
+        let alias = self.aliases().get(name).cloned();
+        let function = self.functions_mut().contains_key(name);
+        let builtin = is_builtin(name);
+        let paths = self.resolve_external_paths(name);
+        NameResolution {
+            alias,
+            function,
+            builtin,
+            paths,
+        }
+    }
+
     /// The `hash` builtin: manages the command hash table.
     pub fn hash_table(
         &mut self,
@@ -2583,11 +2770,6 @@ impl AssignmentNameString for ast::AssignmentName {
             }
         }
     }
-}
-
-/// Parses an arithmetic comparison operand; non-numeric operands read as 0.
-fn arithmetic(value: &str) -> i64 {
-    value.trim().parse::<i64>().unwrap_or(0)
 }
 
 /// Formats a virtual timestamp as a Unix-style "Last login" line, for

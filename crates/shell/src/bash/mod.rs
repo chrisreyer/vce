@@ -23,7 +23,7 @@
 use engine::{Input, Output, Terminal, VirtualPath};
 use os::{Credentials, ExitStatus, UnixOs};
 
-use crate::core::{ShellCore, ShellDialect, interpret_escapes};
+use crate::core::{ShellCore, ShellDialect};
 
 /// The Bash shell.
 pub struct Bash<'os> {
@@ -80,6 +80,9 @@ pub(crate) fn bash_dialect() -> ShellDialect {
         run_builtin: bash_run_builtin,
         system_rc: "/etc/bashrc",
         user_rc: ".bashrc",
+        echo_escapes_default: false,
+        export_prefix: "declare -x ",
+        alias_prefix: "alias ",
     }
 }
 
@@ -136,135 +139,18 @@ fn bash_run_builtin(
         "source" | "." => core.source_file(argv, stdin, stdout, stderr),
         "clear" => core.clear_screen(stdout),
         ":" => core.null_command(),
-        // Bash-owned semantics.
-        "echo" => bash_echo(argv, stdout),
-        "export" => bash_export(core, argv, stdout, stderr),
-        "history" => bash_history(core, stdout),
-        "alias" => bash_alias(core, argv, stdout, stderr),
-        "unalias" => bash_unalias(core, argv, stderr),
+        // Bash-owned semantics on shared mechanisms (the dialect carries
+        // the phrasing).
+        "echo" => core.builtin_echo(argv, stdout),
+        "export" => core.builtin_export(argv, stdout, stderr),
+        "history" => core.builtin_history(stdout),
+        "alias" => core.builtin_alias(argv, stdout, stderr),
+        "unalias" => core.builtin_unalias(argv, stderr),
         "type" => bash_type(core, argv, stdout, stderr),
         "exit" => core.request_exit(argv.get(1).map(String::as_str)),
         _ => return None,
     };
     Some(status)
-}
-
-/// The Bash `echo` builtin: `-n` suppresses the newline, `-e` enables
-/// escape processing (off by default in Bash).
-fn bash_echo(argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
-    let mut no_newline = false;
-    let mut escapes = false;
-    let mut start = 1;
-    while let Some(argument) = argv.get(start) {
-        if argument == "-n" && !no_newline {
-            no_newline = true;
-            start += 1;
-        } else if argument == "-e" && !escapes {
-            escapes = true;
-            start += 1;
-        } else if argument == "-E" {
-            escapes = false;
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    let mut output = String::new();
-    for (index, argument) in argv.iter().skip(start).enumerate() {
-        if index > 0 {
-            output.push(' ');
-        }
-        output.push_str(argument);
-    }
-    if escapes {
-        output = interpret_escapes(&output);
-    }
-    if !no_newline {
-        output.push('\n');
-    }
-    let _ = stdout.write(output.as_bytes());
-    ExitStatus::SUCCESS
-}
-
-/// The Bash `export` builtin: assignments set the environment; with no
-/// arguments Bash prints `declare -x NAME=value`.
-fn bash_export(
-    core: &mut ShellCore,
-    argv: &[String],
-    stdout: &mut dyn Output,
-    stderr: &mut dyn Output,
-) -> ExitStatus {
-    if argv.len() < 2 {
-        for (key, value) in core.environment().iter() {
-            let line = format!("declare -x {key}={value}\n");
-            let _ = stdout.write(line.as_bytes());
-        }
-        return ExitStatus::SUCCESS;
-    }
-    for assignment in argv.iter().skip(1) {
-        if let Some((key, value)) = assignment.split_once('=') {
-            core.environment_mut().set(key, value);
-        } else {
-            let _ = stderr.write(format!("export: invalid argument '{assignment}'\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The `history` builtin: prints the numbered command history.
-fn bash_history(core: &ShellCore, stdout: &mut dyn Output) -> ExitStatus {
-    for (index, line) in core.history().iter().enumerate() {
-        let _ = stdout.write(format!("{:5}  {}\n", index + 1, line).as_bytes());
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The Bash `alias` builtin: definitions set aliases; with no arguments
-/// Bash prints `alias name='expansion'`.
-fn bash_alias(
-    core: &mut ShellCore,
-    argv: &[String],
-    stdout: &mut dyn Output,
-    stderr: &mut dyn Output,
-) -> ExitStatus {
-    if argv.len() == 1 {
-        for (name, expansion) in core.aliases() {
-            let _ = stdout.write(format!("alias {name}='{expansion}'\n").as_bytes());
-        }
-        return ExitStatus::SUCCESS;
-    }
-    for definition in argv.iter().skip(1) {
-        if let Some((name, expansion)) = definition.split_once('=') {
-            let expansion = expansion.trim_matches('\'').trim_matches('"').to_owned();
-            core.aliases_mut().insert(name.to_owned(), expansion);
-        } else if let Some(expansion) = core.aliases().get(definition) {
-            let _ = stdout.write(format!("alias {definition}='{expansion}'\n").as_bytes());
-        } else {
-            let _ = stderr.write(format!("alias: {definition}: not found\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
-}
-
-/// The `unalias` builtin.
-fn bash_unalias(core: &mut ShellCore, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
-    if argv.len() < 2 {
-        let _ = stderr.write(b"unalias: not enough arguments\n");
-        return ExitStatus::FAILURE;
-    }
-    for name in argv.iter().skip(1) {
-        if name == "-a" {
-            core.aliases_mut().clear();
-            continue;
-        }
-        if core.aliases_mut().remove(name).is_none() {
-            let _ = stderr.write(format!("unalias: {name}: not found\n").as_bytes());
-            return ExitStatus::FAILURE;
-        }
-    }
-    ExitStatus::SUCCESS
 }
 
 /// The Bash `type` builtin: reports how a name would be resolved.
@@ -276,26 +162,24 @@ fn bash_type(
 ) -> ExitStatus {
     let mut exit_status = ExitStatus::SUCCESS;
     for name in argv.iter().skip(1) {
-        if core.functions_mut().contains_key(name.as_str()) {
-            let _ = stdout.write(format!("{name} is a function\n").as_bytes());
-            continue;
-        }
-        if let Some(alias) = core.aliases().get(name.as_str()) {
+        let resolution = core.resolve_name(name, bash_is_builtin);
+        if let Some(alias) = resolution.alias {
             let _ = stdout.write(format!("{name} is aliased to `{alias}'\n").as_bytes());
             continue;
         }
-        if bash_is_builtin(name) {
+        if resolution.function {
+            let _ = stdout.write(format!("{name} is a function\n").as_bytes());
+            continue;
+        }
+        if resolution.builtin {
             let _ = stdout.write(format!("{name} is a shell builtin\n").as_bytes());
             continue;
         }
-        match core.resolve_external_path(name) {
-            Some(path) => {
-                let _ = stdout.write(format!("{name} is {path}\n").as_bytes());
-            }
-            None => {
-                exit_status = ExitStatus::FAILURE;
-                let _ = stderr.write(format!("bash: type: {name}: not found\n").as_bytes());
-            }
+        if let Some(path) = resolution.paths.into_iter().next() {
+            let _ = stdout.write(format!("{name} is {path}\n").as_bytes());
+        } else {
+            exit_status = ExitStatus::FAILURE;
+            let _ = stderr.write(format!("bash: type: {name}: not found\n").as_bytes());
         }
     }
     exit_status
