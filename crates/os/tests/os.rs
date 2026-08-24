@@ -673,17 +673,6 @@ fn windows_services_shares_users_and_firewall_are_registry_state() {
         c_share.data
     );
 
-    // Users: the account database is rendered into the SAM registry.
-    let demo = registry
-        .key(admin, "HKLM", "SAM/SAM/Domains/Account/Users/Names/demo")
-        .unwrap()
-        .expect("demo SAM key exists");
-    let rid = registry
-        .value(admin, demo, "RID")
-        .unwrap()
-        .expect("RID exists");
-    assert_eq!(rid.data, "1001");
-
     // Firewall: the policy is the registry EnableFirewall value.
     let profile = registry
         .key(

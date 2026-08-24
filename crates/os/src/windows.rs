@@ -208,6 +208,12 @@ fn password_digest(password: &str) -> String {
 }
 
 /// The Windows user database.
+///
+/// The store is deliberately opaque, like the real SAM: there is no
+/// registry or file home an IT professional reads for accounts (the SAM
+/// is ACL-protected even from administrators). Accounts are observed
+/// through the commands — `net user`, `Get-LocalUser`, `wmic useraccount`
+/// — which all read this one store.
 pub struct WindowsUserDatabase {
     users: Mutex<BTreeMap<u32, WindowsUser>>,
 }
@@ -480,10 +486,6 @@ const AUDIT_KEY: &str = "SECURITY/Policy/PolAdtEv";
 /// The registry value holding a group's member account names, one per line.
 const MEMBERS_VALUE: &str = "Members";
 
-/// The registry path of the SAM user store: one key per account name, the
-/// shape forensics tools and `reg query` inspect.
-const SAM_USERS_KEY: &str = "SAM/SAM/Domains/Account/Users/Names";
-
 impl Windows {
     /// Boots a Windows system at the given virtual time, mirroring the host
     /// machine's user and computer name.
@@ -543,9 +545,6 @@ impl Windows {
         // policy — the same facts a fresh install's SAM and SECURITY
         // hives carry.
         let _ = windows.seed_registry_state(&all_users);
-        // The account database rendered into the SAM, so the accounts
-        // `net user` reports are the facts `reg query` shows.
-        let _ = windows.render_sam();
         // The service state model: the standard Windows services, stored
         // in the registry service database (`sc` reads and mutates these
         // facts, and so does `reg query`). The tuples are
@@ -993,48 +992,6 @@ impl Windows {
             ("IPC$", "", "Remote IPC"),
         ] {
             shares.add(None, name, path, remark)?;
-        }
-        Ok(())
-    }
-
-    /// Renders the account database into the SAM registry store, so the
-    /// accounts `net user` reports are the same facts `reg query
-    /// HKLM\SAM\SAM\Domains\Account\Users\Names` shows.
-    ///
-    /// The database remains authoritative (it is the authentication
-    /// source); the SAM values are its rendered projection, exactly as the
-    /// Unix account files are rendered from the user database. Mutating
-    /// account commands re-render after every change.
-    pub fn render_sam(&self) -> Result<(), OsError> {
-        let registry = self.registry()?;
-        let actor = Some(Self::admin_actor());
-        for user in self.users.users() {
-            let path = format!("{SAM_USERS_KEY}/{}", user.name());
-            let flags = if user.enabled() { 0 } else { 2 };
-            registry.set_value(
-                actor,
-                "HKLM",
-                &path,
-                "RID",
-                "REG_DWORD",
-                &user.rid().to_string(),
-            )?;
-            registry.set_value(
-                actor,
-                "HKLM",
-                &path,
-                "UserFlags",
-                "REG_DWORD",
-                &flags.to_string(),
-            )?;
-            registry.set_value(
-                actor,
-                "HKLM",
-                &path,
-                "PasswordExpires",
-                "REG_DWORD",
-                if user.password_expires() { "1" } else { "0" },
-            )?;
         }
         Ok(())
     }

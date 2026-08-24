@@ -140,7 +140,6 @@ impl Net {
         let _ = context
             .stdout
             .write(b"The command completed successfully.\n");
-        let _ = context.os.render_sam();
         Ok(ExitStatus::SUCCESS)
     }
 
@@ -185,7 +184,6 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
-            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if add {
@@ -209,7 +207,6 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
-            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if let Some(enabled) = active {
@@ -220,7 +217,6 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
-            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if let Some(password) = password {
