@@ -46,6 +46,33 @@ pub struct Session<'os> {
     shell: Box<dyn Shell + 'os>,
 }
 
+/// Why a session could not be built.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The shell implementation failed to start (the OS reported an error).
+    Shell(String),
+    /// The requested shell does not exist on the booted OS.
+    ShellNotAvailable {
+        /// The requested shell.
+        shell: ShellChoice,
+        /// The OS it was requested on.
+        os: &'static str,
+    },
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::Shell(message) => write!(f, "shell failed: {message}"),
+            SessionError::ShellNotAvailable { shell, os } => {
+                write!(f, "the {shell:?} shell is not available on {os}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
 impl<'os> Session<'os> {
     /// Builds a Unix session: a shell over the given credentials.
     ///
@@ -55,18 +82,21 @@ impl<'os> Session<'os> {
         unix: &'os UnixOs,
         credentials: Credentials,
         choice: ShellChoice,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SessionError> {
         let shell: Box<dyn Shell + 'os> = match choice {
             ShellChoice::Bash => Box::new(
-                Bash::new(unix, credentials).map_err(|error| format!("shell failed: {error}"))?,
+                Bash::new(unix, credentials)
+                    .map_err(|error| SessionError::Shell(error.to_string()))?,
             ),
             ShellChoice::Zsh => Box::new(
-                Zsh::new(unix, credentials).map_err(|error| format!("shell failed: {error}"))?,
+                Zsh::new(unix, credentials)
+                    .map_err(|error| SessionError::Shell(error.to_string()))?,
             ),
             other => {
-                return Err(format!(
-                    "shell {other:?} is not available on Unix (bash, zsh)"
-                ));
+                return Err(SessionError::ShellNotAvailable {
+                    shell: other,
+                    os: "Unix",
+                });
             }
         };
         Ok(Self { shell })
@@ -78,20 +108,21 @@ impl<'os> Session<'os> {
         windows: &'os Windows,
         actor: engine::ActorId,
         choice: ShellChoice,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SessionError> {
         let shell: Box<dyn Shell + 'os> = match choice {
             ShellChoice::PowerShell => Box::new(
                 PowerShell::new(windows, actor, windows.environment().clone())
-                    .map_err(|error| format!("shell failed: {error}"))?,
+                    .map_err(|error| SessionError::Shell(error.to_string()))?,
             ),
             ShellChoice::Cmd => Box::new(
                 Cmd::new(windows, actor, windows.environment().clone())
-                    .map_err(|error| format!("shell failed: {error}"))?,
+                    .map_err(|error| SessionError::Shell(error.to_string()))?,
             ),
             other => {
-                return Err(format!(
-                    "--os windows only supports --shell powershell or --shell cmd (requested: {other:?})"
-                ));
+                return Err(SessionError::ShellNotAvailable {
+                    shell: other,
+                    os: "Windows",
+                });
             }
         };
         Ok(Self { shell })
