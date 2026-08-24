@@ -1,9 +1,16 @@
-//! Generic input/output primitives (spec §2.1).
+//! Generic input/output primitives.
 //!
-//! The Engine provides the *mechanisms* for streams and pipes; it does not
-//! assign them operating-system meaning. The Shell layer routes command
-//! stdin/stdout/stderr through these primitives, the OS commands consume and
-//! produce them, and the Terminal layer plugs its screen in as an output.
+//! The Engine provides the *mechanisms* for streams, pipes, and interactive
+//! screens; it does not assign them operating-system meaning. The Shell
+//! layer routes command stdin/stdout/stderr through these primitives, the OS
+//! commands consume and produce them, and the Terminal layer plugs its
+//! screen in as an output.
+//!
+//! The [`Terminal`] interface is an Engine primitive for the same reason
+//! [`Input`] and [`Output`] are: a rectangular screen, a cursor, and a key
+//! stream are generic abstractions usable by editors, games, and any other
+//! stateful application — not operating-system concepts. Concrete rendering
+//! (ANSI parsing, screen buffers) lives above the Engine.
 //!
 //! # Notes
 //!
@@ -11,17 +18,19 @@
 //!   coordinate *sequential* virtual command execution (producer finishes,
 //!   then consumer reads); it is not a host OS pipe and does not claim host
 //!   concurrency semantics. The Shell runtime layer decides how commands are
-//!   scheduled (spec §27).
+//!   scheduled.
 //! - Streams are `Send + Sync` so the Shell may move them between command
 //!   invocations.
 
 mod input;
 mod output;
 mod pipe;
+mod terminal;
 
 pub use input::{BytesInput, EmptyInput, Input, InputError, StringInput};
 pub use output::{BytesOutput, Output, OutputError, SinkOutput};
 pub use pipe::Pipe;
+pub use terminal::{InputMode, Key, KeyEvent, Size, Terminal};
 
 #[cfg(test)]
 mod tests {

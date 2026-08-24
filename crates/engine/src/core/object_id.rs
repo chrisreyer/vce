@@ -1,6 +1,6 @@
 //! Object identity.
 //!
-//! Object identity is independent of object location (spec §5). Every Engine
+//! Object identity is independent of object location. Every Engine
 //! object carries an [`ObjectId`] that never changes, even when the object is
 //! moved or renamed.
 

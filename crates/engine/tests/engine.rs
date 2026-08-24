@@ -1,4 +1,4 @@
-//! Integration tests for the Engine (spec §5, §12, §45, §52).
+//! Integration tests for the Engine.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use engine::{
     AuthorizationData, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult,
-    CreateOptions, Engine, Error, EventType, MetadataPatch, MetadataValue, Name, Timestamp,
-    VirtualPath,
+    CreateOptions, Engine, Error, EventType, MetadataPatch, MetadataValue, Name, SubscriptionId,
+    Timestamp, VirtualPath,
 };
 
 fn new_engine() -> Arc<Engine> {
@@ -31,7 +31,7 @@ impl AuthorizationPolicy for DenyAll {
 }
 
 // ----------------------------------------------------------------------
-// Object model and filesystem (spec §5, §6)
+// Object model and filesystem
 // ----------------------------------------------------------------------
 
 #[test]
@@ -123,6 +123,161 @@ fn move_rejects_name_conflicts() {
         engine.move_object(None, b, dir, Some(name("a"))),
         Err(Error::NameAlreadyExists { .. })
     ));
+}
+
+// ----------------------------------------------------------------------
+// Attach safety
+// ----------------------------------------------------------------------
+
+#[test]
+fn attach_rejects_an_attached_object() {
+    // An object with a parent must not be attachable elsewhere: that would
+    // leave it listed under two parents and dangle when deleted from one.
+    let engine = new_engine();
+    let root = engine.root();
+    let p = engine.create_directory(None, root, name("p")).unwrap();
+    let q = engine.create_directory(None, root, name("q")).unwrap();
+    let f = engine.create_file(None, p, name("f"), None).unwrap();
+
+    assert!(matches!(
+        engine.attach_object(None, f, q),
+        Err(Error::AttachedObject(_))
+    ));
+
+    // The tree is intact: both directories list exactly their own child.
+    assert_eq!(engine.children(None, p).unwrap(), vec![f]);
+    assert!(engine.children(None, q).unwrap().is_empty());
+}
+
+#[test]
+fn attach_rejects_cycles() {
+    let engine = new_engine();
+    let root = engine.root();
+    let a = engine.create_directory(None, root, name("a")).unwrap();
+    let b = engine.create_directory(None, a, name("b")).unwrap();
+
+    engine.detach_object(None, a).unwrap();
+    assert!(matches!(
+        engine.attach_object(None, a, b),
+        Err(Error::CyclicAttach(_))
+    ));
+    assert!(matches!(
+        engine.attach_object(None, a, a),
+        Err(Error::CyclicAttach(_))
+    ));
+
+    // Attaching into a *descendant-free* target still works afterwards.
+    engine.attach_object(None, a, root).unwrap();
+}
+
+#[test]
+fn moving_onto_itself_is_a_noop() {
+    let engine = new_engine();
+    let root = engine.root();
+    let dir = engine.create_directory(None, root, name("dir")).unwrap();
+    let f = engine.create_file(None, dir, name("f"), None).unwrap();
+
+    // Pure same-parent move, explicit same-name rename: both succeed.
+    engine.move_object(None, f, dir, None).unwrap();
+    engine.move_object(None, f, dir, Some(name("f"))).unwrap();
+    assert_eq!(engine.metadata(None, f).unwrap().name().as_str(), "f");
+}
+
+// ----------------------------------------------------------------------
+// Event bus semantics
+// ----------------------------------------------------------------------
+
+#[test]
+fn unsubscribing_during_dispatch_takes_effect_afterwards() {
+    use std::sync::{Arc, Mutex};
+
+    let engine = new_engine();
+    let root = engine.root();
+    let seen: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let id_slot: Arc<Mutex<Option<SubscriptionId>>> = Arc::new(Mutex::new(None));
+
+    let seen_handle = Arc::clone(&seen);
+    let id_handle = Arc::clone(&id_slot);
+    let engine_handle = Arc::clone(&engine);
+    let subscription = engine.subscribe(None, move |_event| {
+        *seen_handle.lock().unwrap() += 1;
+        if let Some(id) = *id_handle.lock().unwrap() {
+            engine_handle.unsubscribe(id);
+        }
+    });
+    *id_slot.lock().unwrap() = Some(subscription);
+
+    engine.create_file(None, root, name("first"), None).unwrap();
+    engine
+        .create_file(None, root, name("second"), None)
+        .unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        1,
+        "the self-unsubscribing listener fires exactly once"
+    );
+    assert_eq!(engine.listener_count(), 0, "the unsubscribe took effect");
+}
+
+#[test]
+fn a_panicking_listener_is_contained() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let engine = new_engine();
+    let root = engine.root();
+
+    let _poison = engine.subscribe(None, |_event| panic!("a broken listener"));
+    let good_count = Arc::new(AtomicUsize::new(0));
+    let good = {
+        let count = Arc::clone(&good_count);
+        engine.subscribe(None, move |_event| {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    let _ = good;
+
+    // Neither dispatch nor the Engine is damaged by the panicking listener.
+    engine.create_file(None, root, name("f"), None).unwrap();
+    assert_eq!(
+        good_count.load(Ordering::Relaxed),
+        1,
+        "listeners after the broken one still observe events"
+    );
+    assert_eq!(
+        engine.listener_count(),
+        1,
+        "only the broken listener is evicted"
+    );
+}
+
+// ----------------------------------------------------------------------
+// Metadata atomicity
+// ----------------------------------------------------------------------
+
+#[test]
+fn an_invalid_extension_key_applies_nothing() {
+    let engine = new_engine();
+    let root = engine.root();
+    let file = engine.create_file(None, root, name("f"), None).unwrap();
+
+    // Seed a known state with a valid patch.
+    let seed = MetadataPatch {
+        version: Some(Some("1.0".to_owned())),
+        ..MetadataPatch::default()
+    };
+    engine.update_metadata(None, file, &seed).unwrap();
+
+    // A patch mixing a version change and an invalid key applies nothing.
+    let patch = MetadataPatch {
+        version: Some(Some("2.0".to_owned())),
+        extensions: [(String::new(), Some(MetadataValue::Unsigned(1)))].into(),
+        ..MetadataPatch::default()
+    };
+
+    assert!(engine.update_metadata(None, file, &patch).is_err());
+    let metadata = engine.metadata(None, file).unwrap();
+    assert_eq!(metadata.version(), Some("1.0"), "version untouched");
 }
 
 #[test]
@@ -244,7 +399,7 @@ fn metadata_only_files_report_declared_size() {
 }
 
 // ----------------------------------------------------------------------
-// Events (spec §12, §45)
+// Events
 // ----------------------------------------------------------------------
 
 #[test]
@@ -374,7 +529,7 @@ fn metadata_events_fire_for_patches() {
 }
 
 // ----------------------------------------------------------------------
-// Authorization (spec §10)
+// Authorization
 // ----------------------------------------------------------------------
 
 #[test]
@@ -399,6 +554,45 @@ fn denied_operations_fail_without_mutating_state() {
         assert!(matches!(result, Err(Error::NotAuthorized { .. })));
     }
     assert_eq!(events.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn lookup_authorizes_traversal_before_the_final_object() {
+    // A policy that denies only directory-execute: path resolution must
+    // consult it for every component stepped through, before any check of
+    // the final object.
+    struct DenyTraversal;
+    impl AuthorizationPolicy for DenyTraversal {
+        fn authorize(&self, request: &AuthorizationRequest<'_>) -> AuthorizationResult {
+            match request.operation {
+                engine::Operation::Execute => AuthorizationResult::Denied {
+                    reason: Some("traversal forbidden".to_owned()),
+                },
+                _ => AuthorizationResult::Allowed,
+            }
+        }
+    }
+
+    let engine = Arc::new(Engine::with_virtual_clock(Box::new(DenyTraversal)));
+    let root = engine.root();
+    let dir = engine.create_directory(None, root, name("dir")).unwrap();
+    engine.create_file(None, dir, name("f"), None).unwrap();
+
+    // Resolving / itself steps through nothing.
+    engine
+        .lookup(None, &"/".parse::<VirtualPath>().unwrap())
+        .expect("the root has no components to traverse");
+
+    let error = engine
+        .lookup(None, &"/dir/f".parse::<VirtualPath>().unwrap())
+        .expect_err("traversal through dir is denied");
+    assert!(matches!(
+        error,
+        Error::NotAuthorized {
+            operation: engine::Operation::Execute,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -486,7 +680,7 @@ fn copy_events_carry_the_source() {
 }
 
 // ----------------------------------------------------------------------
-// Detached namespaces (spec §7)
+// Detached namespaces
 // ----------------------------------------------------------------------
 
 #[test]
@@ -566,4 +760,64 @@ fn read_does_not_update_access_time() {
 
     let metadata = engine.metadata(None, file).unwrap();
     assert_eq!(metadata.accessed(), metadata.created());
+}
+
+#[test]
+fn suspended_time_advances_locally_but_not_the_shared_timeline() {
+    // A background-style launch: work runs synchronously, but
+    // the virtual time it consumes is booked against the work itself, so
+    // the machine-wide timeline never moves backwards.
+    let engine = new_engine();
+    engine.set_time(Timestamp::from_nanos(1_000));
+
+    let (observed, consumed) = Engine::suspend_time(|| {
+        engine.advance_time(Duration::from_secs(30));
+        engine.time()
+    });
+    assert_eq!(observed, Timestamp::from_nanos(30_000_001_000));
+    assert_eq!(consumed, Duration::from_secs(30));
+
+    // The shared clock is exactly where it was before the launch.
+    assert_eq!(engine.time(), Timestamp::from_nanos(1_000));
+}
+
+#[test]
+fn nested_suspensions_each_report_their_own_consumed_time() {
+    let engine = new_engine();
+
+    let (outer_result, outer_elapsed) = Engine::suspend_time(|| {
+        engine.advance_time(Duration::from_secs(5));
+        let (inner_result, inner_elapsed) = Engine::suspend_time(|| {
+            engine.advance_time(Duration::from_secs(2));
+            engine.time()
+        });
+        assert_eq!(inner_result, Timestamp::from_nanos(7_000_000_000));
+        assert_eq!(inner_elapsed, Duration::from_secs(2));
+        engine.advance_time(Duration::from_secs(1));
+        "outer"
+    });
+    assert_eq!(outer_result, "outer");
+    assert_eq!(
+        outer_elapsed,
+        Duration::from_secs(8),
+        "the enclosing scope also covers the time its inner scope ran"
+    );
+
+    assert_eq!(engine.time(), Timestamp::ZERO);
+}
+
+#[test]
+fn suspension_does_not_leak_when_the_closure_panics() {
+    let engine = new_engine();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = Engine::suspend_time(|| {
+            engine.advance_time(Duration::from_secs(9));
+            panic!("a crashing command must not strand the timeline");
+        });
+    }));
+    assert!(result.is_err());
+
+    // The book was folded back and discarded: time advances normally.
+    engine.advance_time(Duration::from_secs(1));
+    assert_eq!(engine.time(), Timestamp::from_nanos(1_000_000_000));
 }

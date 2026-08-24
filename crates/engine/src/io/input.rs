@@ -110,6 +110,9 @@ impl Input for BytesInput {
 pub struct StringInput {
     lines: Vec<String>,
     position: usize,
+    /// Byte offset into the current line, when the caller's buffer was too
+    /// small to take the whole line in one read.
+    offset: usize,
 }
 
 impl StringInput {
@@ -119,6 +122,7 @@ impl StringInput {
         Self {
             lines: lines.into_iter().map(Into::into).collect(),
             position: 0,
+            offset: 0,
         }
     }
 }
@@ -129,10 +133,19 @@ impl Input for StringInput {
             return Ok(0);
         }
         let line = format!("{}\n", self.lines[self.position]);
-        self.position += 1;
         let bytes = line.as_bytes();
-        let count = buffer.len().min(bytes.len());
-        buffer[..count].copy_from_slice(&bytes[..count]);
+        let offset = self.offset;
+        let count = buffer.len().min(bytes.len() - offset);
+        buffer[..count].copy_from_slice(&bytes[offset..offset + count]);
+        // Advance within the line first; only a fully consumed line moves
+        // to the next one, so no text is ever dropped when the caller's
+        // buffer is smaller than the line.
+        if offset + count == bytes.len() {
+            self.position += 1;
+            self.offset = 0;
+        } else {
+            self.offset = offset + count;
+        }
         Ok(count)
     }
 }

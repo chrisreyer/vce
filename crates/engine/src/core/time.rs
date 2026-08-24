@@ -66,13 +66,25 @@ impl Clock for VirtualClock {
 
     fn advance_by(&self, duration: Duration) {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let current = self.current.load(Ordering::Relaxed);
-        self.current
-            .store(current.saturating_add(nanos), Ordering::Relaxed);
+        // Atomic read-modify-write: two concurrent advances must compose,
+        // never overwrite one another (which could move time backwards).
+        let _ = self
+            .current
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(nanos))
+            });
     }
 
     fn set(&self, timestamp: Timestamp) {
-        self.current.store(timestamp.as_nanos(), Ordering::Relaxed);
+        let nanos = timestamp.as_nanos();
+        // Seeding a fresh clock is the only sanctioned absolute set; an
+        // already-running timeline must never move backwards.
+        let _ = self
+            .current
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                debug_assert!(nanos >= current, "virtual time must never move backwards");
+                Some(nanos)
+            });
     }
 }
 

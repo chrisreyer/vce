@@ -1,6 +1,6 @@
 //! Object metadata.
 //!
-//! Metadata is generic (spec §8): names, timestamps, a reference to an owning
+//! Metadata is generic: names, timestamps, a reference to an owning
 //! principal, opaque authorization data, and an extensible key/value store.
 //! The Engine stores extension values without understanding their meaning;
 //! the OS assigns semantics.
@@ -87,7 +87,7 @@ pub enum MetadataValue {
 /// Metadata for an Engine object.
 ///
 /// Metadata is owned by the object and moves with it; it is not tied to the
-/// object's path (spec §5).
+/// object's path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metadata {
     name: Name,
@@ -206,7 +206,13 @@ impl Metadata {
     }
 
     /// Applies a patch. Fields not present in the patch are left unchanged.
+    ///
+    /// The whole patch is validated before anything is applied, so a patch
+    /// with any invalid key leaves the metadata exactly as it was.
     pub(crate) fn apply(&mut self, patch: &MetadataPatch) -> Result<(), Error> {
+        for key in patch.extensions.keys() {
+            validate_metadata_key(key)?;
+        }
         if let Some(version) = &patch.version {
             self.version = version.clone();
         }
@@ -214,7 +220,6 @@ impl Metadata {
             self.declared_size = *declared_size;
         }
         for (key, value) in &patch.extensions {
-            validate_metadata_key(key)?;
             match value {
                 Some(value) => {
                     self.extensions.insert(key.clone(), value.clone());
@@ -249,6 +254,13 @@ pub struct MetadataPatch {
     pub declared_size: Option<Option<u64>>,
     /// Extension changes: key to new value, or `None` to remove the key.
     pub extensions: BTreeMap<String, Option<MetadataValue>>,
+}
+
+impl MetadataPatch {
+    /// Returns `true` when the patch changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.version.is_none() && self.declared_size.is_none() && self.extensions.is_empty()
+    }
 }
 
 #[cfg(test)]

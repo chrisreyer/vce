@@ -2,7 +2,7 @@
 //!
 //! The Engine provides the *mechanism*: operations, actor references, and an
 //! injectable policy. It does not bake in Unix mode bits, UID/GID numbers, or
-//! any OS-specific security model (spec §10). The OS installs a policy that
+//! any OS-specific security model. The OS installs a policy that
 //! gives its permission representation meaning.
 
 use std::collections::BTreeMap;

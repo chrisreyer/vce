@@ -48,7 +48,7 @@ impl EventData {
     }
 }
 
-/// A single event in the Engine's synchronous event chain (spec §11, §12).
+/// A single event in the Engine's synchronous event chain.
 ///
 /// Events are historical records: the referenced object may already be gone
 /// by the time a listener sees an `ObjectDeleted` event.

@@ -53,6 +53,15 @@ pub enum Error {
     #[error("object {0} cannot be copied into itself or one of its descendants")]
     CyclicCopy(ObjectId),
 
+    /// The object still has a parent; detach it before attaching elsewhere.
+    #[error("object {0} is already attached")]
+    AttachedObject(ObjectId),
+
+    /// Attaching the object beneath itself (or one of its descendants) would
+    /// create a parent cycle.
+    #[error("object {0} cannot be attached beneath itself or one of its descendants")]
+    CyclicAttach(ObjectId),
+
     /// The root object cannot be moved.
     #[error("the root object cannot be moved")]
     RootMove,
@@ -66,7 +75,7 @@ pub enum Error {
     RootDetach,
 
     /// The current actor is not authorized to perform the operation.
-    #[error("operation {operation:?} by actor {actor:?} on object {object} is not authorized")]
+    #[error("Operation not permitted")]
     NotAuthorized {
         /// The object the operation targeted.
         object: ObjectId,

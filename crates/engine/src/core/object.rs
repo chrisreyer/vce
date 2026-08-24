@@ -1,7 +1,7 @@
 //! Object kinds.
 //!
 //! The Engine models two kinds of objects: files and directories. A file may
-//! carry real content (`Some(bytes)`) or be metadata-only (`None`, spec §9).
+//! carry real content (`Some(bytes)`) or be metadata-only (`None`).
 //! Detached namespaces are ordinary directories that are simply not reachable
 //! from the filesystem root.
 

@@ -2,8 +2,8 @@
 
 //! The generic state substrate for the Virtual Computing Engine.
 //!
-//! This crate implements the **Engine** layer of the architecture described in
-//! `vce_tech_spec.md`. It provides generic mechanisms only: object identity,
+//! This crate implements the **Engine** layer of the Virtual Computing
+//! Engine. It provides generic mechanisms only: object identity,
 //! metadata, a filesystem, detached namespaces, generic authorization, and a
 //! synchronous event system. It must never know about processes, networking,
 //! firewalls, package managers, or any operating system.
@@ -16,15 +16,24 @@
 //! - [`filesystem`] — the generic filesystem tree, paths, detached namespaces.
 //! - [`security`] — principals/actors, generic authorization mechanisms.
 //! - [`events`] — the synchronous event system and event bus.
-//! - [`io`] — generic input/output primitives (streams and pipes).
+//! - [`io`] — generic input/output primitives (streams, pipes, and the
+//!   interactive terminal interface).
 //! - [`engine`] — the [`Engine`] facade combining everything.
 //!
 //! # Event model
 //!
 //! A state mutation commits atomically, then synchronously dispatches its
-//! event chain (spec §12). Listeners observe the completed state and may
+//! event chain. Listeners observe the completed state and may
 //! re-enter the Engine (for example, to derive state). Dispatch never holds
 //! the store lock, so listener re-entry is safe.
+//!
+//! # Time
+//!
+//! The shared timeline is monotonic once seeded: it only ever moves
+//! forward ([`VirtualClock::set`] asserts this in debug builds). Work that
+//! must *appear* asynchronous (a background job) runs under
+//! [`Engine::suspend_time`], which books the virtual time it consumes
+//! against that work instead of moving the machine-wide clock backwards.
 
 pub mod core;
 pub mod engine;
@@ -47,8 +56,8 @@ pub use crate::events::subscription::SubscriptionId;
 pub use crate::filesystem::detached_namespace::DetachedNamespace;
 pub use crate::filesystem::path::VirtualPath;
 pub use crate::io::{
-    BytesInput, BytesOutput, EmptyInput, Input, InputError, Output, OutputError, Pipe, SinkOutput,
-    StringInput,
+    BytesInput, BytesOutput, EmptyInput, Input, InputError, InputMode, Key, KeyEvent, Output,
+    OutputError, Pipe, SinkOutput, Size, StringInput, Terminal,
 };
 pub use crate::security::actor::ActorId;
 pub use crate::security::authorization::{

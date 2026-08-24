@@ -1,7 +1,7 @@
 //! The [`Engine`] facade.
 //!
 //! The Engine owns the object store, the event bus, the authorization policy,
-//! and the clock. Every operation follows the same shape (spec §12):
+//! and the clock. Every operation follows the same shape:
 //!
 //! ```text
 //! authorize the actor
@@ -50,10 +50,89 @@
 use std::sync::{Arc, Mutex};
 
 thread_local! {
-    /// Whether this thread is currently inside [`Engine::dispatch`] (spec
-    /// §12: listeners may re-enter the Engine, so dispatch must be
-    /// reentrant).
-    static DISPATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Identity tokens (the `dispatch_lock` addresses) of the Engines this
+    /// thread is currently dispatching on. Keyed per Engine: a listener
+    /// re-entering the *same* Engine takes the reentrant path, while a
+    /// listener touching a *different* Engine on this thread correctly
+    /// acquires that Engine's lock (two Engines must not run concurrent
+    /// dispatches just because they share a thread).
+    static ACTIVE_DISPATCHES: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// One time book per active [`Engine::suspend_time`] scope on this
+    /// thread, innermost last: the virtual time each scope has consumed
+    /// but not yet published to the shared clock (nanoseconds).
+    static SUSPENDED_BOOKS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks the thread as inside [`Engine::dispatch`] *for one specific
+/// Engine*, so a listener that re-enters that Engine takes the reentrant
+/// path instead of blocking on the dispatch lock it already holds. Clears
+/// the mark when dropped, so even a panicking listener cannot leave
+/// dispatch silently unlocked.
+struct DispatchFlag {
+    token: usize,
+}
+
+impl DispatchFlag {
+    fn enter(token: usize) -> Self {
+        ACTIVE_DISPATCHES.with(|active| {
+            active.borrow_mut().insert(token);
+        });
+        Self { token }
+    }
+}
+
+impl Drop for DispatchFlag {
+    fn drop(&mut self) {
+        ACTIVE_DISPATCHES.with(|active| {
+            active.borrow_mut().remove(&self.token);
+        });
+    }
+}
+
+/// Restores the suspension state when a [`Engine::suspend_time`] scope
+/// ends, so a panicking closure cannot leave the thread's timeline
+/// suspended (and its consumed time stranded) forever.
+struct TimeSuspension {
+    finished: std::cell::Cell<bool>,
+}
+
+impl TimeSuspension {
+    fn enter() -> Self {
+        SUSPENDED_BOOKS.with(|books| books.borrow_mut().push(0));
+        Self {
+            finished: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Folds this scope's book into the enclosing scope (its time also
+    /// passed while the enclosed code ran) and returns the folded value.
+    fn take(&self) -> u64 {
+        SUSPENDED_BOOKS.with(|books| {
+            let mut books = books.borrow_mut();
+            let elapsed = books.pop().unwrap_or_default();
+            if let Some(outer) = books.last_mut() {
+                *outer = outer.saturating_add(elapsed);
+            }
+            elapsed
+        })
+    }
+
+    /// Ends the scope normally, reporting its consumed time to the caller.
+    fn finish(self) -> Duration {
+        self.finished.set(true);
+        Duration::from_nanos(self.take())
+    }
+}
+
+impl Drop for TimeSuspension {
+    fn drop(&mut self) {
+        if !self.finished.get() {
+            // The scope never returned (a panicking closure): fold the
+            // consumed time back and discard it.
+            self.take();
+        }
+    }
 }
 use std::time::Duration;
 
@@ -163,22 +242,60 @@ impl Engine {
     /// Advances the virtual clock by a duration.
     ///
     /// Clocks that do not support manual advancement (such as the host wall
-    /// clock) ignore this call.
+    /// clock) ignore this call. Inside [`Engine::suspend_time`] the duration
+    /// is booked against the suspension instead of the shared timeline.
     pub fn advance_time(&self, duration: Duration) {
-        self.clock.advance_by(duration);
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let suspended = SUSPENDED_BOOKS.with(|books| {
+            if let Some(top) = books.borrow_mut().last_mut() {
+                *top = top.saturating_add(nanos);
+                true
+            } else {
+                false
+            }
+        });
+        if !suspended {
+            self.clock.advance_by(duration);
+        }
     }
 
     /// Sets the virtual clock to an absolute point in time.
     ///
-    /// Used to seed a scenario at a realistic boot date. Clocks that do not
-    /// support manual setting ignore this call.
+    /// Used to seed a scenario at a realistic boot date. This is the only
+    /// sanctioned use: after seeding, the shared timeline only ever moves
+    /// forward ([`VirtualClock::set`] asserts this in debug builds). Clocks
+    /// that do not support manual setting ignore this call.
     pub fn set_time(&self, timestamp: Timestamp) {
         self.clock.set(timestamp);
     }
 
     /// The current virtual time.
+    ///
+    /// Inside [`Engine::suspend_time`] this includes time consumed within
+    /// the suspension, even though that time has not been published to the
+    /// shared clock yet.
     pub fn time(&self) -> Timestamp {
-        self.clock.now()
+        self.now()
+    }
+
+    /// Runs `f` with the machine's timeline suspended, and returns what `f`
+    /// produced together with the virtual time `f` consumed.
+    ///
+    /// While suspended, time still advances *locally* — a `sleep` inside
+    /// `f` observes its own duration through [`Engine::time`] — but the
+    /// advancement is withheld from the shared clock and reported here
+    /// instead. The caller books that time where it belongs (a background
+    /// job's own completion deadline) rather than onto the
+    /// machine-wide timeline, which therefore only ever moves forward.
+    ///
+    /// Nested suspensions each report the time consumed since they were
+    /// entered; every reported duration is subtracted from what enclosing
+    /// scopes will see.
+    pub fn suspend_time<R>(f: impl FnOnce() -> R) -> (R, Duration) {
+        let guard = TimeSuspension::enter();
+        let result = f();
+        let elapsed = guard.finish();
+        (result, elapsed)
     }
 
     // ------------------------------------------------------------------
@@ -203,6 +320,14 @@ impl Engine {
             .lock()
             .expect("event bus lock poisoned")
             .unsubscribe(subscription);
+    }
+
+    /// The number of active subscriptions.
+    pub fn listener_count(&self) -> usize {
+        self.bus
+            .lock()
+            .expect("event bus lock poisoned")
+            .listener_count()
     }
 
     // ------------------------------------------------------------------
@@ -319,12 +444,18 @@ impl Engine {
 
     /// Resolves a path from the filesystem root.
     ///
-    /// Only the final object is authorization-checked; the traversal itself
-    /// is not.
+    /// Authorization mirrors real path resolution: every directory
+    /// component stepped through is checked with [`Operation::Execute`]
+    /// (the search permission), and the final object is checked with
+    /// [`Operation::Read`]. What directory-execute means is policy — Unix
+    /// maps it to the execute bit, Windows grants it by default (bypass
+    /// traversal).
     pub fn lookup(&self, actor: Option<ActorId>, path: &VirtualPath) -> Result<ObjectId, Error> {
         let store = self.store.lock().expect("store lock poisoned");
         let mut current = store.root();
+        let mut traversed = Vec::new();
         for segment in path.segments() {
+            traversed.push(current);
             let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
             let next = data
                 .children
@@ -339,6 +470,9 @@ impl Engine {
             current = next;
         }
         drop(store);
+        for directory in traversed {
+            self.authorize(actor, Operation::Execute, directory)?;
+        }
         self.authorize(actor, Operation::Read, current)?;
         Ok(current)
     }
@@ -420,7 +554,7 @@ impl Engine {
         self.create(actor, parent, name, ObjectKind::Directory, options)
     }
 
-    /// Creates a detached namespace outside the filesystem tree (spec §7).
+    /// Creates a detached namespace outside the filesystem tree.
     ///
     /// Authorization checks [`Operation::Create`] against the root object,
     /// which stands in as the pseudo-parent.
@@ -449,10 +583,10 @@ impl Engine {
         file: ObjectId,
         content: Vec<u8>,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::Write, file)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Write, file)?;
             let data = store.get_mut(file).ok_or(Error::ObjectNotFound(file))?;
             match &mut data.kind {
                 ObjectKind::File { content: target } => *target = Some(content),
@@ -465,7 +599,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Appends to a file's content (spec §6).
+    /// Appends to a file's content.
     ///
     /// If the file is metadata-only, it becomes content-bearing. Appending to
     /// a directory is an error.
@@ -475,10 +609,10 @@ impl Engine {
         file: ObjectId,
         content: Vec<u8>,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::Write, file)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Write, file)?;
             let data = store.get_mut(file).ok_or(Error::ObjectNotFound(file))?;
             match &mut data.kind {
                 ObjectKind::File { content: target } => match target {
@@ -496,10 +630,16 @@ impl Engine {
 
     /// Updates an object's modified and accessed timestamps.
     pub fn touch(&self, actor: Option<ActorId>, object: ObjectId) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(
+                &store,
+                &*self.policy,
+                actor,
+                Operation::ChangeMetadata,
+                object,
+            )?;
             let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
             data.metadata.set_modified(now);
             data.metadata.set_accessed(now);
@@ -523,11 +663,11 @@ impl Engine {
         destination: ObjectId,
         new_name: Option<Name>,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::Move, object)?;
-        self.authorize(actor, Operation::Create, destination)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Move, object)?;
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Create, destination)?;
             if object == store.root() {
                 return Err(Error::RootMove);
             }
@@ -539,18 +679,27 @@ impl Engine {
             if object == destination || store.is_ancestor_of(object, destination) {
                 return Err(Error::CyclicMove(object));
             }
+            // POSIX semantics: moving an object onto itself (same parent,
+            // same name — whether or not that name was spelled explicitly)
+            // succeeds and changes nothing observable, even though a name
+            // lookup would find the object itself.
+            let current_name = store
+                .get(object)
+                .expect("object existence checked above")
+                .metadata
+                .name()
+                .clone();
+            if old_parent == Some(destination)
+                && new_name.as_ref().is_none_or(|new| *new == current_name)
+            {
+                return Ok(());
+            }
             let effective_name = match &new_name {
                 Some(name) => name.clone(),
-                None => store
-                    .get(object)
-                    .expect("object existence checked above")
-                    .metadata
-                    .name()
-                    .clone(),
+                None => current_name,
             };
-            let same_parent_and_name = old_parent == Some(destination) && new_name.is_none();
             let conflict = store.has_child_named(destination, &effective_name)?;
-            if conflict && !same_parent_and_name {
+            if conflict {
                 return Err(Error::NameAlreadyExists {
                     name: effective_name,
                     directory: destination,
@@ -578,12 +727,22 @@ impl Engine {
     /// Detaches an object from its parent, leaving it in the store but
     /// unreachable from the root. The root cannot be detached.
     pub fn detach_object(&self, actor: Option<ActorId>, object: ObjectId) -> Result<(), Error> {
-        self.authorize(actor, Operation::Move, object)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Move, object)?;
             if object == store.root() {
                 return Err(Error::RootDetach);
+            }
+            // Detaching an already-detached object changes nothing and
+            // emits nothing.
+            if store
+                .get(object)
+                .ok_or(Error::ObjectNotFound(object))?
+                .parent
+                .is_none()
+            {
+                return Ok(());
             }
             let old_parent = store.detach(object)?;
             ObjectEvent {
@@ -602,26 +761,32 @@ impl Engine {
 
     /// Attaches a detached object as a child of `destination`.
     ///
-    /// Authorized as [`Operation::Move`] against the object and
-    /// [`Operation::Create`] against the destination directory.
+    /// The object must genuinely be detached (it may not hang in two places
+    /// at once), and it may not be attached beneath itself or one of its
+    /// descendants — either would corrupt the tree invariant that every
+    /// object has exactly one parent. Authorized as [`Operation::Move`]
+    /// against the object and [`Operation::Create`] against the destination
+    /// directory.
     pub fn attach_object(
         &self,
         actor: Option<ActorId>,
         object: ObjectId,
         destination: ObjectId,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::Move, object)?;
-        self.authorize(actor, Operation::Create, destination)?;
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Move, object)?;
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Create, destination)?;
             store.require_directory(destination)?;
-            let name = store
-                .get(object)
-                .ok_or(Error::ObjectNotFound(object))?
-                .metadata
-                .name()
-                .clone();
+            let data = store.get(object).ok_or(Error::ObjectNotFound(object))?;
+            if data.parent.is_some() {
+                return Err(Error::AttachedObject(object));
+            }
+            if object == destination || store.is_ancestor_of(object, destination) {
+                return Err(Error::CyclicAttach(object));
+            }
+            let name = data.metadata.name().clone();
             if store.has_child_named(destination, &name)? {
                 return Err(Error::NameAlreadyExists {
                     name,
@@ -657,11 +822,11 @@ impl Engine {
         destination: ObjectId,
         name: Name,
     ) -> Result<ObjectId, Error> {
-        self.authorize(actor, Operation::Copy, object)?;
-        self.authorize(actor, Operation::Create, destination)?;
         let mut chain = EventChain::new(actor, self.now());
         let new_id = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Copy, object)?;
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Create, destination)?;
             store.require_directory(destination)?;
             if object == destination || store.is_ancestor_of(object, destination) {
                 return Err(Error::CyclicCopy(object));
@@ -679,10 +844,10 @@ impl Engine {
     /// itself). Each deleted object emits an [`EventType::ObjectDeleted`]
     /// event carrying its former parent.
     pub fn delete(&self, actor: Option<ActorId>, object: ObjectId) -> Result<(), Error> {
-        self.authorize(actor, Operation::Delete, object)?;
         let mut chain = EventChain::new(actor, self.now());
         {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Delete, object)?;
             if object == store.root() {
                 return Err(Error::RootDelete);
             }
@@ -731,7 +896,7 @@ impl Engine {
     ///
     /// This is a convenience wrapper around [`Self::set_authorization`] that
     /// emits [`EventType::PermissionsChanged`] so observers filtering for
-    /// permission changes (spec §11) are notified.
+    /// permission changes are notified.
     pub fn set_permissions(
         &self,
         actor: Option<ActorId>,
@@ -750,7 +915,7 @@ impl Engine {
     /// Sets an object's group (generic).
     ///
     /// Emits [`EventType::GroupChanged`] for observers filtering for group
-    /// changes (spec §11).
+    /// changes.
     pub fn set_group(
         &self,
         actor: Option<ActorId>,
@@ -785,17 +950,28 @@ impl Engine {
         authorization: Option<AuthorizationData>,
         authorization_event: EventType,
     ) -> Result<(), Error> {
-        // Authorize each part.
-        if owner.is_some() {
-            self.authorize(actor, Operation::ChangeOwner, object)?;
-        }
-        if authorization.is_some() {
-            self.authorize(actor, Operation::ChangeMetadata, object)?;
-        }
         let now = self.now();
         let mut chain = EventChain::new(actor, now);
         {
             let mut store = self.store.lock().expect("store lock poisoned");
+            if owner.is_some() {
+                Self::authorize_in_store(
+                    &store,
+                    &*self.policy,
+                    actor,
+                    Operation::ChangeOwner,
+                    object,
+                )?;
+            }
+            if authorization.is_some() {
+                Self::authorize_in_store(
+                    &store,
+                    &*self.policy,
+                    actor,
+                    Operation::ChangeMetadata,
+                    object,
+                )?;
+            }
             let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
             if let Some(owner) = owner {
                 data.metadata.set_owner(owner);
@@ -824,10 +1000,20 @@ impl Engine {
         object: ObjectId,
         patch: &MetadataPatch,
     ) -> Result<(), Error> {
-        self.authorize(actor, Operation::ChangeMetadata, object)?;
+        // An empty patch changes nothing and emits nothing.
+        if patch.is_empty() {
+            return Ok(());
+        }
         let now = self.now();
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(
+                &store,
+                &*self.policy,
+                actor,
+                Operation::ChangeMetadata,
+                object,
+            )?;
             let data = store.get_mut(object).ok_or(Error::ObjectNotFound(object))?;
             data.metadata.apply(patch)?;
             ObjectEvent::new(EventType::MetadataChanged, object, actor, now)
@@ -841,25 +1027,37 @@ impl Engine {
     // ------------------------------------------------------------------
 
     fn now(&self) -> Timestamp {
-        self.clock.now()
+        let mut current = self.clock.now().as_nanos();
+        current = current.saturating_add(SUSPENDED_BOOKS.with(|books| {
+            books
+                .borrow()
+                .iter()
+                .fold(0u64, |sum, book| sum.saturating_add(*book))
+        }));
+        Timestamp::from_nanos(current)
     }
 
     fn dispatch(&self, event: ObjectEvent) {
         // One dispatch at a time per Engine (see `dispatch_lock`): dispatch
         // runs listeners with the listener list taken out of the bus, so
         // two concurrent dispatches would hand one of them an empty list
-        // and silently drop its event chain. The guard is reentrant: a
-        // listener that mutates Engine state dispatches again on this
-        // thread while the outer dispatch already holds the lock (spec
-        // §12), and must not wait on itself.
-        let reentrant = DISPATCHING.with(|flag| flag.replace(true));
-        if !reentrant {
-            let _dispatching = self.dispatch_lock.lock().expect("dispatch lock poisoned");
+        // and silently drop its event chain. The guard is reentrant per
+        // Engine: a listener that mutates Engine state dispatches again on
+        // this thread while the outer dispatch already holds the lock, and
+        // must not wait on itself — but a listener touching a
+        // different Engine must take that Engine's lock.
+        let token = std::sync::Arc::as_ptr(&self.dispatch_lock) as usize;
+        let reentrant = ACTIVE_DISPATCHES.with(|active| active.borrow().contains(&token));
+        if reentrant {
             self.dispatch_inner(event);
-            DISPATCHING.with(|flag| flag.set(false));
-        } else {
-            self.dispatch_inner(event);
+            return;
         }
+        // The guard marks this thread as dispatching on this Engine and
+        // clears the mark when dropped, so even a panicking listener cannot
+        // leave dispatch silently unlocked.
+        let _flag = DispatchFlag::enter(token);
+        let _dispatching = self.dispatch_lock.lock().expect("dispatch lock poisoned");
+        self.dispatch_inner(event);
     }
 
     fn dispatch_inner(&self, event: ObjectEvent) {
@@ -889,6 +1087,22 @@ impl Engine {
         object: ObjectId,
     ) -> Result<(), Error> {
         let store = self.store.lock().expect("store lock poisoned");
+        Self::authorize_in_store(&store, &*self.policy, actor, operation, object)
+    }
+
+    /// Authorizes against an already-locked store.
+    ///
+    /// Mutating operations call this *inside* their locked scope, so the
+    /// policy decision observes exactly the metadata the mutation will
+    /// apply to — there is no window in which a concurrent permission
+    /// revocation can be bypassed by an earlier snapshot.
+    fn authorize_in_store(
+        store: &ObjectStore,
+        policy: &dyn AuthorizationPolicy,
+        actor: Option<ActorId>,
+        operation: Operation,
+        object: ObjectId,
+    ) -> Result<(), Error> {
         let data = store.get(object).ok_or(Error::ObjectNotFound(object))?;
         let parent = data
             .parent
@@ -906,7 +1120,7 @@ impl Engine {
             metadata: &data.metadata,
             parent,
         };
-        match self.policy.authorize(&request) {
+        match policy.authorize(&request) {
             AuthorizationResult::Allowed => Ok(()),
             AuthorizationResult::Denied { .. } => Err(Error::NotAuthorized {
                 object,
@@ -924,10 +1138,10 @@ impl Engine {
         kind: ObjectKind,
         options: CreateOptions,
     ) -> Result<ObjectId, Error> {
-        self.authorize(actor, Operation::Create, parent)?;
         let now = self.now();
         let (id, event) = {
             let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Create, parent)?;
             let id = store.create(parent, name, kind, now)?;
             let data = store.get_mut(id).expect("created object exists");
             data.metadata.set_owner(options.owner);
@@ -965,6 +1179,9 @@ impl Engine {
             timestamp: chain.now,
             data,
         });
+        // Each child is announced (Created) *before* its own subtree is
+        // copied, so a listener rebuilding the hierarchy from events sees
+        // parents arrive first.
         let children: Vec<ObjectId> = store
             .get(source)
             .ok_or(Error::ObjectNotFound(source))?
@@ -975,7 +1192,7 @@ impl Engine {
         for child in children {
             let child_data = store.get(child).ok_or(Error::ObjectNotFound(child))?;
             let child_name = child_data.metadata.name().clone();
-            let child_copy = self.copy_into(store, child, new_id, &child_name, chain)?;
+            let child_copy = store.clone_into(child, new_id, child_name)?;
             chain.events.push(ObjectEvent {
                 event_type: EventType::ObjectCreated,
                 object: child_copy,
@@ -985,8 +1202,43 @@ impl Engine {
                 timestamp: chain.now,
                 data: EventData::new(),
             });
+            self.copy_children_into(store, child, child_copy, chain)?;
         }
         Ok(new_id)
+    }
+
+    /// Copies the children of `source` into the already-created copy
+    /// `target`, emitting each child's Created event before its subtree.
+    fn copy_children_into(
+        &self,
+        store: &mut ObjectStore,
+        source: ObjectId,
+        target: ObjectId,
+        chain: &mut EventChain,
+    ) -> Result<(), Error> {
+        let children: Vec<ObjectId> = store
+            .get(source)
+            .ok_or(Error::ObjectNotFound(source))?
+            .children
+            .iter()
+            .copied()
+            .collect();
+        for child in children {
+            let child_data = store.get(child).ok_or(Error::ObjectNotFound(child))?;
+            let child_name = child_data.metadata.name().clone();
+            let child_copy = store.clone_into(child, target, child_name)?;
+            chain.events.push(ObjectEvent {
+                event_type: EventType::ObjectCreated,
+                object: child_copy,
+                source_parent: Some(target),
+                destination_parent: Some(target),
+                actor: chain.actor,
+                timestamp: chain.now,
+                data: EventData::new(),
+            });
+            self.copy_children_into(store, child, child_copy, chain)?;
+        }
+        Ok(())
     }
 
     fn delete_recursive(

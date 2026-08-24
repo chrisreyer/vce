@@ -1,7 +1,7 @@
 //! Detached namespaces.
 //!
 //! Detached namespaces are directories that are not reachable from the
-//! filesystem root (spec §7). They have normal Engine identity, metadata,
+//! filesystem root. They have normal Engine identity, metadata,
 //! children, and events; they are simply outside the normal tree. The OS uses
 //! them for process state, network state, package state, and similar
 //! OS-meaningful stores.

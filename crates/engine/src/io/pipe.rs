@@ -20,7 +20,7 @@ pub(crate) struct PipeState {
     pub(crate) writer_open: bool,
 }
 
-/// An in-memory pipe for virtual command coordination (spec §28).
+/// An in-memory pipe for virtual command coordination.
 ///
 /// The producer writes through the [`Output`] half; the consumer reads
 /// through the corresponding `Input` half. Both halves share one buffer,
