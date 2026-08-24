@@ -1,4 +1,4 @@
-//! The Zsh shell implementation (spec §24, §26).
+//! The Zsh shell implementation.
 //!
 //! Zsh is a peer of Bash, not a flavor of it: it owns its builtin table
 //! (`where`, `whence`, `which`, `print`, and zsh-flavored `echo`, `alias`,
@@ -19,10 +19,10 @@
 //! - the prompt (`user@host:~/path% ` with the home directory abbreviated
 //!   to `~`).
 
-use engine::{Input, Output, VirtualPath};
+use engine::{Input, Output, Terminal, VirtualPath};
 use os::{Credentials, ExitStatus, UnixOs};
 
-use crate::core::{ShellCore, ShellDialect};
+use crate::core::{ShellCore, ShellDialect, interpret_escapes};
 
 /// The Zsh-flavored shell.
 pub struct Zsh<'os> {
@@ -34,12 +34,38 @@ impl<'os> Zsh<'os> {
     /// Creates a Zsh shell for a session.
     pub fn new(os: &'os UnixOs, credentials: Credentials) -> Result<Self, os::OsError> {
         let mut core = ShellCore::new(os, credentials, zsh_dialect())?;
-        // Scripts run through this shell, not a separate interpreter
-        // (spec §30).
+        // Scripts run through this shell, not a separate interpreter.
         core.install_shell_bindings();
         // Startup files define the session's aliases and functions.
         core.source_startup_files();
         Ok(Self { core })
+    }
+}
+
+/// The behavior of `/bin/zsh`: the Zsh dialect as a program
+/// (`#!/bin/zsh` is interpreted by Zsh). Scripts and `zsh -c` invocations
+/// run through the same implementation as interactive commands.
+pub struct ZshInterpreter;
+
+impl os::runtime::Command for ZshInterpreter {
+    fn name(&self) -> &'static str {
+        "zsh"
+    }
+
+    fn execute(
+        &self,
+        context: &mut os::runtime::CommandContext<'_, '_, '_, '_>,
+    ) -> Result<os::runtime::ExitStatus, os::OsError> {
+        crate::core::run_interpreter_invocation(
+            context.os,
+            context.credentials.clone(),
+            zsh_dialect(),
+            context.cwd,
+            context.argv,
+            &mut *context.stdin,
+            &mut *context.stdout,
+            &mut *context.stderr,
+        )
     }
 }
 
@@ -66,6 +92,7 @@ fn zsh_is_builtin(name: &str) -> bool {
             | "jobs"
             | "fg"
             | "bg"
+            | "wait"
             | "hash"
             | "echo"
             | "print"
@@ -85,7 +112,7 @@ fn zsh_is_builtin(name: &str) -> bool {
     )
 }
 
-/// Dispatches a Zsh builtin (spec §25: function → builtin → external).
+/// Dispatches a Zsh builtin (function → builtin → external).
 fn zsh_run_builtin(
     core: &mut ShellCore,
     name: &str,
@@ -101,6 +128,7 @@ fn zsh_run_builtin(
         "jobs" => core.list_jobs(stdout),
         "fg" => core.foreground_job(argv, stdout, stderr),
         "bg" => core.background_job(argv, stdout, stderr),
+        "wait" => core.wait_for_jobs(argv, stderr),
         "hash" => core.hash_table(argv, stdout, stderr),
         "dirs" => core.print_dirs(stdout),
         "pushd" => core.push_directory(argv, stdout, stderr),
@@ -191,51 +219,6 @@ fn zsh_print(argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
     }
     let _ = stdout.write(output.as_bytes());
     ExitStatus::SUCCESS
-}
-
-/// Interprets the backslash escapes of zsh's echo/print.
-fn interpret_escapes(text: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] != '\\' || index + 1 >= chars.len() {
-            out.push(chars[index]);
-            index += 1;
-            continue;
-        }
-        let escaped = chars[index + 1];
-        index += 2;
-        match escaped {
-            'a' => out.push('\u{7}'),
-            'b' => out.push('\u{8}'),
-            'c' => break,
-            'e' => out.push('\u{1b}'),
-            'f' => out.push('\u{c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\u{b}'),
-            '\\' => out.push('\\'),
-            '0'..='7' => {
-                // Up to three octal digits.
-                let mut octal = String::from(escaped);
-                while index < chars.len() && octal.len() < 3 && ('0'..='7').contains(&chars[index])
-                {
-                    octal.push(chars[index]);
-                    index += 1;
-                }
-                if let Ok(value) = u8::from_str_radix(&octal, 8) {
-                    out.push(value as char);
-                }
-            }
-            other => {
-                out.push('\\');
-                out.push(other);
-            }
-        }
-    }
-    out
 }
 
 /// The Zsh `export` builtin: assignments set the environment; with no
@@ -529,7 +512,7 @@ impl<'os> crate::Shell for Zsh<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&mut dyn terminal::Terminal>,
+        terminal: Option<&mut dyn Terminal>,
     ) -> ExitStatus {
         self.core
             .execute_with_terminal(line, stdin, stdout, stderr, terminal)
@@ -537,6 +520,18 @@ impl<'os> crate::Shell for Zsh<'os> {
 
     fn take_exit_status(&mut self) -> Option<ExitStatus> {
         self.core.take_exit_request()
+    }
+
+    fn history(&self) -> &[String] {
+        self.core.history()
+    }
+
+    fn record_history(&mut self, line: &str) {
+        self.core.record_history(line);
+    }
+
+    fn needs_continuation(&self, input: &str) -> bool {
+        crate::core::needs_continuation(input)
     }
 }
 

@@ -1,4 +1,4 @@
-//! The shared shell execution core (spec §26).
+//! The shared shell execution core.
 //!
 //! The Shell layer is split into a shared core and per-shell shells:
 //!
@@ -8,7 +8,7 @@
 //!     └── Zsh  — zsh grammar (sh-family subset today), zsh builtins, zsh dialect
 //! ```
 //!
-//! The core owns what §26 assigns to the shell layer as a whole — the
+//! The core owns what the shell layer as a whole owns — the
 //! session's working directory, environment, history, aliases, functions,
 //! the command runtime, word expansion, globbing, redirection, and
 //! resolution (alias → function → builtin → external). It is deliberately
@@ -28,14 +28,22 @@ use std::io::Cursor;
 
 use brush_parser::ast;
 use brush_parser::ast::{
-    Command, CompoundCommand, IoFileRedirectKind, IoFileRedirectTarget, IoRedirect,
+    CaseClauseCommand, CaseItemPostAction, Command, CompoundCommand, IoFileRedirectKind,
+    IoFileRedirectTarget, IoRedirect,
 };
 use brush_parser::{Parser, ParserOptions, SourceInfo};
 
-use engine::{BytesInput, BytesOutput, Input, Output, Pipe, VirtualPath};
+use engine::{BytesInput, BytesOutput, Input, Output, Pipe, Terminal, VirtualPath};
 
-/// Maximum number of history entries retained (spec §24). Shifts oldest out.
-const HISTORY_LIMIT: usize = 1000;
+/// The history cap shared by every shell: shifts oldest out.
+use crate::HISTORY_LIMIT;
+
+/// The deepest nested `execute` a single session permits (functions,
+/// command substitutions, scripts). Real shells recurse until the stack
+/// gives out; a simulation must fail a command instead of aborting the
+/// machine. 200 frames is far beyond any legitimate script while leaving
+/// the call stack safely bounded.
+const MAX_CALL_DEPTH: usize = 200;
 use os::runtime::{
     CommandResolution, CommandRuntime, Executable, ExitStatus, Launcher, ResolvedExecutable,
 };
@@ -72,27 +80,85 @@ pub struct ShellDialect {
     pub user_rc: &'static str,
 }
 
-/// A marker binding the shell installs on the interpreter paths (`/bin/sh`,
-/// `/bin/bash`, `/bin/zsh`). When the shell resolves one of these it runs
-/// the script through itself rather than a separate interpreter (spec §30);
-/// reaching the runtime with this binding is a shell bug.
-pub struct ShellInterpreter;
+/// Runs an interpreter invocation (`/bin/sh`, `/bin/bash`, `/bin/zsh`)
+/// through a fresh non-interactive [`ShellCore`] speaking the given dialect.
+///
+/// A script is not a separate mechanism: the interpreter paths
+/// are ordinary executables whose behavior *is* this project's shells.
+/// When a command resolves one of them, it runs here — the same parser,
+/// state model, and runtime as the session shell — with the caller's
+/// credentials and streams. This is what makes `sudo sh -c '...'`,
+/// `env bash script.sh`, and launcher-driven shebangs real: on a real
+/// system `/bin/sh` is just a program that reads commands, and here it is
+/// exactly that.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_interpreter_invocation(
+    os: &UnixOs,
+    credentials: Credentials,
+    dialect: ShellDialect,
+    cwd: &VirtualPath,
+    argv: &[String],
+    stdin: &mut dyn Input,
+    stdout: &mut dyn Output,
+    stderr: &mut dyn Output,
+) -> Result<ExitStatus, os::OsError> {
+    let mut shell = ShellCore::new(os, credentials, dialect)?;
+    // A real interpreter starts in the caller's working directory; rc
+    // files are not sourced, like a real non-interactive shell.
+    shell.set_cwd(cwd.clone());
+    Ok(shell.run_script_invocation(argv, stdin, stdout, stderr))
+}
 
-impl os::runtime::Command for ShellInterpreter {
-    fn name(&self) -> &'static str {
-        "sh"
+/// The escape sequences shared by the shells' `echo -e` (Bash) and
+/// `echo`/`print` (Zsh): `\a \b \c \e \f \n \r \t \v \\` and up to three
+/// octal digits. One language of escapes, one implementation; `\c`
+/// suppresses everything after it (including the newline the caller adds).
+pub(crate) fn interpret_escapes(text: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\\' || index + 1 >= chars.len() {
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let escaped = chars[index + 1];
+        index += 2;
+        match escaped {
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'c' => break,
+            'e' => out.push('\u{1b}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{b}'),
+            '\\' => out.push('\\'),
+            '0'..='7' => {
+                // Up to three octal digits.
+                let mut octal = String::from(escaped);
+                while index < chars.len() && octal.len() < 3 && ('0'..='7').contains(&chars[index])
+                {
+                    octal.push(chars[index]);
+                    index += 1;
+                }
+                if let Ok(value) = u8::from_str_radix(&octal, 8) {
+                    out.push(value as char);
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
     }
-
-    fn execute(
-        &self,
-        _context: &mut os::runtime::CommandContext<'_, '_, '_, '_>,
-    ) -> Result<os::runtime::ExitStatus, os::OsError> {
-        Err(os::OsError::CannotExecute("shell interpreter".to_owned()))
-    }
+    out
 }
 
 /// A positional-parameter scope pushed for a function call or script
-/// invocation (spec §24). Inside the scope, `$0` is the name and `$1`…
+/// invocation. Inside the scope, `$0` is the name and `$1`…
 /// are the arguments; scopes nest, so an inner call never clobbers the
 /// caller's parameters.
 struct PositionalFrame {
@@ -102,7 +168,7 @@ struct PositionalFrame {
     args: Vec<String>,
 }
 
-/// The shared session state and execution machinery (spec §26).
+/// The shared session state and execution machinery.
 ///
 /// The core owns the session's working directory, environment, and the
 /// [`CommandRuntime`] that actually launches commands. External commands are
@@ -119,23 +185,23 @@ pub struct ShellCore<'os> {
     environment: Environment,
     /// The command runtime that launches executables.
     runtime: CommandRuntime<'os>,
-    /// Command history (spec §24).
+    /// Command history.
     history: Vec<String>,
-    /// Aliases (spec §24).
+    /// Aliases.
     aliases: BTreeMap<String, String>,
-    /// Shell functions, by name, as their defining source (spec §24).
+    /// Shell functions, by name, as their defining source.
     functions: BTreeMap<String, String>,
-    /// Hashed PATH lookups (spec §24: command hashing).
+    /// Hashed PATH lookups (command hashing).
     hash: BTreeMap<String, engine::ObjectId>,
     /// A `break` executed inside a loop (cleared per command line).
     loop_break: bool,
     /// A `continue` executed inside a loop (cleared per command line).
     loop_continue: bool,
-    /// An `exit [N]` executed by the session (spec §24). When set, the
+    /// An `exit [N]` executed by the session. When set, the
     /// shell stops processing the current line and the application stops
     /// reading input; the value is the process exit status.
     exit_request: Option<ExitStatus>,
-    /// Positional-parameter frames (spec §24): functions and script
+    /// Positional-parameter frames: functions and script
     /// invocations push one, restored on return. Empty at the prompt.
     positionals: Vec<PositionalFrame>,
     /// The directory stack (`pushd`/`popd`/`dirs`).
@@ -144,10 +210,13 @@ pub struct ShellCore<'os> {
     previous_cwd: Option<VirtualPath>,
     /// Aliases currently being expanded (guards self-referential aliases).
     expanding_aliases: Vec<String>,
+    /// The current depth of nested [`ShellCore::execute_with_terminal`]
+    /// calls (functions, substitutions, scripts).
+    call_depth: usize,
     /// The shell language this core executes for.
     dialect: ShellDialect,
     /// The interpreter objects (`/bin/sh`, `/bin/bash`, `/bin/zsh`) this
-    /// shell binds itself to (spec §30). Object identity is stable across
+    /// shell binds itself to. Object identity is stable across
     /// shells sharing the OS, so any session recognizes them.
     interpreter_objects: Vec<engine::ObjectId>,
 }
@@ -185,6 +254,7 @@ impl<'os> ShellCore<'os> {
             dir_stack: Vec::new(),
             previous_cwd: None,
             expanding_aliases: Vec::new(),
+            call_depth: 0,
             dialect,
             interpreter_objects: Vec::new(),
         })
@@ -193,6 +263,12 @@ impl<'os> ShellCore<'os> {
     /// The current working directory.
     pub fn cwd(&self) -> &VirtualPath {
         &self.cwd
+    }
+
+    /// Sets the working directory (used by non-interactive interpreter
+    /// invocations, which start in the caller's directory).
+    pub fn set_cwd(&mut self, cwd: VirtualPath) {
+        self.cwd = cwd;
     }
 
     /// The shell environment.
@@ -215,9 +291,25 @@ impl<'os> ShellCore<'os> {
         self.os
     }
 
-    /// Returns the command history (spec §24).
+    /// Returns the command history.
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    /// Records one completed command line.
+    ///
+    /// The interactive application calls this once per executed line — the
+    /// whole of a multi-line construct, not its continuation chunks — so
+    /// `history` shows exactly what the user typed. Internal re-execution
+    /// (rc sourcing, alias expansion, function bodies) never records.
+    pub fn record_history(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        self.history.push(line.to_owned());
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.remove(0);
+        }
     }
 
     /// Returns the aliases.
@@ -235,7 +327,7 @@ impl<'os> ShellCore<'os> {
         &mut self.functions
     }
 
-    /// Reports the terminal size, exported as `COLUMNS`/`LINES` (spec §36).
+    /// Reports the terminal size, exported as `COLUMNS`/`LINES`.
     pub fn set_terminal_size(&mut self, rows: u16, cols: u16) {
         self.environment.set("COLUMNS", cols.to_string());
         self.environment.set("LINES", rows.to_string());
@@ -275,21 +367,28 @@ impl<'os> ShellCore<'os> {
         }
     }
 
-    /// Binds this shell as the interpreter for `/bin/sh`, `/bin/bash`, and
-    /// `/bin/zsh`, so scripts execute through the same shell as interactive
-    /// commands (spec §30) — including shebang scripts, whose interpreters
-    /// resolve through these bindings.
+    /// Binds the interpreter behaviors onto the standard shell programs so
+    /// scripts execute through the same implementation as interactive
+    /// commands: `/bin/sh` and `/bin/bash` speak the Bash
+    /// dialect, `/bin/zsh` speaks the Zsh dialect, wherever those programs
+    /// exist on this system. Shebang interpreters resolve through these
+    /// bindings too.
     pub fn install_shell_bindings(&mut self) {
         let actor = Some(self.credentials.actor());
-        let marker: std::sync::Arc<dyn os::runtime::Command> =
-            std::sync::Arc::new(ShellInterpreter);
-        for path in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+        let interpreters: Vec<(&str, std::sync::Arc<dyn os::runtime::Command>)> = vec![
+            ("/bin/sh", std::sync::Arc::new(crate::bash::BashInterpreter)),
+            (
+                "/bin/bash",
+                std::sync::Arc::new(crate::bash::BashInterpreter),
+            ),
+            ("/bin/zsh", std::sync::Arc::new(crate::zsh::ZshInterpreter)),
+        ];
+        for (path, interpreter) in interpreters {
             let Ok(path) = path.parse::<engine::VirtualPath>() else {
                 continue;
             };
             if let Ok(object) = self.os.engine().lookup(actor, &path) {
-                self.runtime
-                    .register(object, std::sync::Arc::clone(&marker));
+                self.runtime.register(object, interpreter);
                 self.interpreter_objects.push(object);
             }
         }
@@ -307,23 +406,60 @@ impl<'os> ShellCore<'os> {
     }
 
     /// Executes a line, optionally handing a terminal to a command that
-    /// asks for one (spec §16, §32).
+    /// asks for one.
     pub fn execute_with_terminal(
         &mut self,
         line: &str,
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        mut terminal: Option<&mut dyn terminal::Terminal>,
+        terminal: Option<&mut dyn Terminal>,
     ) -> ExitStatus {
+        // The terminal is owned by the caller (the application); internal
+        // re-entry paths return it through the returning variant below.
+        let (status, _terminal) =
+            self.execute_with_terminal_returning(line, stdin, stdout, stderr, terminal);
+        status
+    }
+
+    /// Executes a line internally, returning the terminal.
+    ///
+    /// Alias expansions and function bodies re-enter the executor from
+    /// inside a simple command, so they must hand the terminal back to the
+    /// enclosing command rather than letting it vanish. Every recursion
+    /// path — functions, `$()` substitutions, nested scripts — flows
+    /// through here; the depth cap keeps pathological input from
+    /// overflowing the stack, which would abort the whole machine instead
+    /// of failing a command.
+    fn execute_with_terminal_returning<'t>(
+        &mut self,
+        line: &str,
+        stdin: &mut dyn Input,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+        terminal: Option<&'t mut dyn Terminal>,
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
+        if self.call_depth >= MAX_CALL_DEPTH {
+            let _ = stderr.write(b"vce: maximum recursion depth exceeded\n");
+            return (ExitStatus::FAILURE, terminal);
+        }
+        self.call_depth += 1;
+        let (status, terminal) = self.execute_at_depth(line, stdin, stdout, stderr, terminal);
+        self.call_depth -= 1;
+        (status, terminal)
+    }
+
+    fn execute_at_depth<'t>(
+        &mut self,
+        line: &str,
+        stdin: &mut dyn Input,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+        mut terminal: Option<&'t mut dyn Terminal>,
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let line = line.trim();
         if line.is_empty() {
-            return ExitStatus::SUCCESS;
-        }
-        // History (spec §24).
-        self.history.push(line.to_owned());
-        if self.history.len() > HISTORY_LIMIT {
-            self.history.remove(0);
+            return (ExitStatus::SUCCESS, terminal);
         }
 
         let program = match parse_program(line) {
@@ -331,7 +467,7 @@ impl<'os> ShellCore<'os> {
             Err(error) => {
                 let _ = stderr
                     .write(format!("{}: syntax error: {error}\n", self.dialect.name).as_bytes());
-                return ExitStatus::USAGE;
+                return (ExitStatus::USAGE, terminal);
             }
         };
 
@@ -350,13 +486,13 @@ impl<'os> ShellCore<'os> {
                 terminal = returned;
                 last_status = status;
                 self.environment.set("?", last_status.code().to_string());
-                // `exit` stops further commands on this line (spec §24).
+                // `exit` stops further commands on this line.
                 if self.exit_request.is_some() {
                     break 'commands;
                 }
             }
         }
-        last_status
+        (last_status, terminal)
     }
 
     /// The positional value for a key in the innermost frame, if one is
@@ -401,16 +537,16 @@ impl<'os> ShellCore<'os> {
         self.exit_request.take()
     }
 
-    /// Executes one and-or list (spec §29: `&&`/`||` semantics).
+    /// Executes one and-or list (`&&`/`||` semantics).
     fn execute_and_or_list<'t>(
         &mut self,
         list: &ast::AndOrList,
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let (mut status, mut terminal) =
             self.execute_pipeline(&list.first, stdin, stdout, stderr, terminal, background);
         for additional in &list.additional {
@@ -426,16 +562,16 @@ impl<'os> ShellCore<'os> {
         (status, terminal)
     }
 
-    /// Executes one pipeline (spec §28).
+    /// Executes one pipeline.
     fn execute_pipeline<'t>(
         &mut self,
         pipeline: &ast::Pipeline,
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let mut status = ExitStatus::SUCCESS;
         let mut terminal = terminal;
         if pipeline.seq.len() == 1 {
@@ -448,7 +584,7 @@ impl<'os> ShellCore<'os> {
                 background,
             );
         } else {
-            // Multiple stages: connect via Engine pipes (spec §28).
+            // Multiple stages: connect via Engine pipes.
             let pipes: Vec<Pipe> = (0..pipeline.seq.len() - 1).map(|_| Pipe::new()).collect();
             for (index, command) in pipeline.seq.iter().enumerate() {
                 let is_first = index == 0;
@@ -494,9 +630,9 @@ impl<'os> ShellCore<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         match command {
             Command::Simple(simple) => {
                 self.execute_simple(simple, stdin, stdout, stderr, terminal, background)
@@ -511,7 +647,7 @@ impl<'os> ShellCore<'os> {
                 background,
             ),
             Command::Function(function) => {
-                // Define the function (spec §24), storing its body so later
+                // Define the function, storing its body so later
                 // invocations execute it.
                 self.functions
                     .insert(function.fname.clone(), function.body.0.to_string());
@@ -531,7 +667,7 @@ impl<'os> ShellCore<'os> {
         }
     }
 
-    /// Evaluates a `[[ ]]` extended test expression (spec §29).
+    /// Evaluates a `[[ ]]` extended test expression.
     fn evaluate_extended_test(&mut self, expr: &ast::ExtendedTestExpr) -> bool {
         use brush_parser::ast::{
             BinaryPredicate as Bp, ExtendedTestExpr as E, UnaryPredicate as Up,
@@ -659,9 +795,9 @@ impl<'os> ShellCore<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         // A single stdout redirect may apply to the whole compound; capture
         // its output and write the file afterwards.
         let stdout_redirect = compound_stdout_redirect(redirects);
@@ -701,7 +837,7 @@ impl<'os> ShellCore<'os> {
                     )
                 } else if let Some(elses) = &ifc.elses {
                     // Each `elif` re-evaluates a condition; a bare `else`
-                    // runs unconditionally (spec §29 `if` semantics).
+                    // runs unconditionally (`if` semantics).
                     let mut terminal = terminal;
                     for else_clause in elses {
                         match &else_clause.condition {
@@ -764,9 +900,13 @@ impl<'os> ShellCore<'os> {
                 background,
             ),
             CompoundCommand::ForClause(clause) => {
-                // `for name in values; do ...; done` (spec §29).
+                // `for name in values; do ...; done`.
                 let mut last_status = ExitStatus::SUCCESS;
                 let mut terminal = terminal;
+                // A stray `break`/`continue` from outside the loop must not
+                // leak into it.
+                self.loop_break = false;
+                self.loop_continue = false;
                 let values: Vec<String> = match &clause.values {
                     Some(words) => words
                         .iter()
@@ -786,6 +926,9 @@ impl<'os> ShellCore<'os> {
                     );
                     terminal = returned;
                     last_status = body_status;
+                    // `$?` tracks the most recent command even inside loop
+                    // bodies, as in real shells.
+                    self.environment.set("?", last_status.code().to_string());
                     if self.loop_break {
                         self.loop_break = false;
                         break;
@@ -797,20 +940,61 @@ impl<'os> ShellCore<'os> {
                 }
                 (last_status, terminal)
             }
-            CompoundCommand::Subshell(_) => {
-                let _ = stderr.write(
-                    format!(
-                        "{}: subshells are not supported by this shell\n",
-                        self.dialect.name
-                    )
-                    .as_bytes(),
+            CompoundCommand::Subshell(subshell) => {
+                // A subshell is an isolated copy of the session: variable
+                // changes, `cd`, and `exit` do not escape it.
+                let saved_environment = self.environment.clone();
+                let saved_cwd = self.cwd.clone();
+                let saved_exit_request = self.exit_request;
+                let (status, terminal) = self.execute_compound_list(
+                    &subshell.0,
+                    stdin,
+                    effective_stdout,
+                    stderr,
+                    terminal,
+                    background,
                 );
-                (ExitStatus::USAGE, terminal)
+                self.environment = saved_environment;
+                self.cwd = saved_cwd;
+                self.exit_request = saved_exit_request;
+                (status, terminal)
+            }
+            CompoundCommand::CaseClause(clause) => self.execute_case_clause(
+                clause,
+                stdin,
+                effective_stdout,
+                stderr,
+                terminal,
+                background,
+            ),
+            CompoundCommand::Arithmetic(command) => {
+                // `((expr))`: like real shells, status 0 when the result is
+                // nonzero; assignment operators mutate the environment.
+                let prepared =
+                    if command.expr.value.contains('$') || command.expr.value.contains('`') {
+                        self.expand_word(&command.expr.value)
+                    } else {
+                        command.expr.value.clone()
+                    };
+                match self.evaluate_arithmetic(&prepared) {
+                    Some(value) if value != 0 => (ExitStatus::SUCCESS, terminal),
+                    Some(_) => (ExitStatus::FAILURE, terminal),
+                    None => {
+                        let _ = stderr.write(
+                            format!(
+                                "{}: invalid arithmetic expression: {}\n",
+                                self.dialect.name, command.expr.value
+                            )
+                            .as_bytes(),
+                        );
+                        (ExitStatus::USAGE, terminal)
+                    }
+                }
             }
             _ => {
                 let _ = stderr.write(
                     format!(
-                        "{}: this construct (for/case/arithmetic) is not supported by this shell\n",
+                        "{}: this construct is not supported by this shell\n",
                         self.dialect.name
                     )
                     .as_bytes(),
@@ -838,11 +1022,15 @@ impl<'os> ShellCore<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let mut last_status = ExitStatus::SUCCESS;
         let mut terminal = terminal;
+        // A stray `break`/`continue` from outside the loop must not leak
+        // into it.
+        self.loop_break = false;
+        self.loop_continue = false;
         loop {
             let (condition_status, returned) = self.execute_compound_list(
                 condition,
@@ -869,6 +1057,8 @@ impl<'os> ShellCore<'os> {
                 terminal.take(),
                 background,
             );
+            // `$?` tracks the most recent command even inside loop bodies.
+            self.environment.set("?", last_status.code().to_string());
             if self.loop_break {
                 self.loop_break = false;
                 break;
@@ -888,9 +1078,9 @@ impl<'os> ShellCore<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let mut last_status = ExitStatus::SUCCESS;
         let mut terminal = terminal;
         for item in &list.0 {
@@ -920,9 +1110,9 @@ impl<'os> ShellCore<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (ExitStatus, Option<&'t mut dyn terminal::Terminal>) {
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
         let mut argv: Vec<String> = Vec::new();
         let mut globs: Vec<bool> = Vec::new();
         let mut assignments: Vec<(String, String)> = Vec::new();
@@ -1127,7 +1317,7 @@ impl<'os> ShellCore<'os> {
             expanded_globs.push(*glob && contains_unquoted_glob);
         }
 
-        // Expand globs (spec §24) in unquoted words only.
+        // Expand globs in unquoted words only.
         let mut final_argv: Vec<String> = Vec::new();
         for (arg, glob) in expanded_argv.iter().zip(expanded_globs.iter()) {
             if *glob {
@@ -1140,7 +1330,7 @@ impl<'os> ShellCore<'os> {
             return (ExitStatus::SUCCESS, terminal);
         }
 
-        // Alias expansion (spec §25: alias → function → builtin → external).
+        // Alias expansion (alias → function → builtin → external).
         // The first word of a simple command expands when it names an alias;
         // self-referential aliases stop expanding.
         let name = final_argv[0].clone();
@@ -1157,9 +1347,7 @@ impl<'os> ShellCore<'os> {
                 format!("{expansion} {}", rest.join(" "))
             };
             self.expanding_aliases.push(name);
-            let status = self.execute(&line, stdin, stdout, stderr);
-            self.expanding_aliases.pop();
-            return (status, terminal);
+            return self.execute_with_terminal_returning(&line, stdin, stdout, stderr, terminal);
         }
 
         // Input redirection.
@@ -1241,7 +1429,7 @@ impl<'os> ShellCore<'os> {
                 stderr
             };
 
-        // Functions and builtins first (spec §25: function → builtin →
+        // Functions and builtins first (function → builtin →
         // external).
         if name == "break" {
             self.loop_break = true;
@@ -1261,16 +1449,18 @@ impl<'os> ShellCore<'os> {
                 builtin_argv.push(format!("{key}={value}"));
             }
         }
-        if let Some(status) = self.try_builtin(
+        let (builtin_status, terminal) = self.try_builtin(
             &name,
             &builtin_argv,
             effective_stdin,
             effective_stdout,
             effective_stderr,
-        ) {
+            terminal,
+        );
+        if let Some(status) = builtin_status {
             if background {
                 // Builtins do not go through the runtime; record the job so
-                // `jobs`/`fg`/`bg` stay consistent (spec §27).
+                // `jobs`/`fg`/`bg` stay consistent.
                 self.runtime
                     .record_background_job(final_argv.join(" "), name.clone());
             }
@@ -1307,7 +1497,7 @@ impl<'os> ShellCore<'os> {
             return (status, terminal);
         }
 
-        // Resolve external command (with hashing, spec §24).
+        // Resolve external command (with hashing).
         let resolution = match self.resolve_with_hash(&name) {
             Ok(resolution) => resolution,
             Err(error) => {
@@ -1324,22 +1514,38 @@ impl<'os> ShellCore<'os> {
             }
         };
 
-        // A script interpreter (`/bin/sh`, `/bin/bash`, `/bin/zsh`) runs
-        // the script through this shell — the same implementation, session
-        // state, and runtime as interactive commands (spec §30).
+        // A script interpreter (`/bin/sh`, `/bin/bash`, `/bin/zsh`) runs the
+        // script through this shell — the same implementation, session
+        // state, and runtime as interactive commands. Like any
+        // command, the invocation honors the command's redirects, prefix
+        // environment, and background status.
         if let ResolvedExecutable::Bound(executable) = &resolved
             && self.interpreter_objects.contains(&executable.object)
         {
-            let status = self.run_script_invocation(&final_argv, stdin, stdout, stderr);
+            let status = self.with_prefix_environment(command_environment.as_ref(), |shell| {
+                if background {
+                    let pid = shell
+                        .runtime
+                        .record_background_job(final_argv.join(" "), executable.name.clone());
+                    let _ = pid;
+                }
+                shell.run_script_invocation(
+                    &final_argv,
+                    effective_stdin,
+                    effective_stdout,
+                    effective_stderr,
+                )
+            });
             return (status, terminal);
         }
 
         // A shebang script (`#!/bin/zsh`, `#!/usr/bin/env bash`, ...) is
         // executed by invoking its interpreter through this shell, so the
-        // session's shell interprets shell scripts (spec §30) and other
+        // session's shell interprets shell scripts and other
         // interpreters resolve normally. For `#!/usr/bin/env NAME`, the
         // interpreter is env's argument: the VM's PATH resolution provides
-        // the same lookup env would perform.
+        // the same lookup env would perform. Redirects, prefix
+        // environment, and background status are honored like any command.
         if let ResolvedExecutable::Script { shebang, .. } = &resolved {
             let interpreter = if shebang.interpreter.ends_with("/env") {
                 shebang.argument.as_deref().unwrap_or("env")
@@ -1357,7 +1563,15 @@ impl<'os> ShellCore<'os> {
                 line.push(' ');
                 line.push_str(&shell_quote(argument));
             }
-            let status = self.execute(&line, stdin, stdout, stderr);
+            let status = self.with_prefix_environment(command_environment.as_ref(), |shell| {
+                if background {
+                    let pid = shell
+                        .runtime
+                        .record_background_job(final_argv.join(" "), interpreter.to_owned());
+                    let _ = pid;
+                }
+                shell.execute(&line, effective_stdin, effective_stdout, effective_stderr)
+            });
             return (status, terminal);
         }
         let environment = command_environment.as_ref().unwrap_or(&self.environment);
@@ -1426,8 +1640,88 @@ impl<'os> ShellCore<'os> {
         (status, returned_terminal)
     }
 
+    /// Executes a `case` clause: the subject word expands once,
+    /// then each branch's patterns expand and match as globs in order.
+    /// `;;` ends the clause, `;&` runs the next branch's body
+    /// unconditionally, and `;;&` keeps matching later branches. A clause
+    /// nothing matches succeeds, like real shells.
+    fn execute_case_clause<'t>(
+        &mut self,
+        clause: &CaseClauseCommand,
+        stdin: &mut dyn Input,
+        stdout: &mut dyn Output,
+        stderr: &mut dyn Output,
+        terminal: Option<&'t mut dyn Terminal>,
+        background: bool,
+    ) -> (ExitStatus, Option<&'t mut dyn Terminal>) {
+        let subject = self.expand_word(&clause.value.value);
+        let mut status = ExitStatus::SUCCESS;
+        let mut terminal = terminal;
+        // Set by `;&`: the next branch executes without testing patterns.
+        let mut forced = false;
+        for item in &clause.cases {
+            if !forced {
+                let matched = item.patterns.iter().any(|pattern| {
+                    let pattern_text = self.expand_word(&pattern.value);
+                    crate::expansion::glob_match(&subject, &pattern_text)
+                });
+                if !matched {
+                    continue;
+                }
+            }
+            forced = false;
+            if let Some(body) = &item.cmd {
+                let (body_status, returned) = self.execute_compound_list(
+                    body,
+                    stdin,
+                    stdout,
+                    stderr,
+                    terminal.take(),
+                    background,
+                );
+                terminal = returned;
+                status = body_status;
+            }
+            match item.post_action {
+                CaseItemPostAction::ExitCase => break,
+                CaseItemPostAction::UnconditionallyExecuteNextCaseItem => forced = true,
+                CaseItemPostAction::ContinueEvaluatingCases => {}
+            }
+        }
+        (status, terminal)
+    }
+
     /// Executes a script invocation (`sh script.sh`, `bash -c "cmd"`)
-    /// through this shell (spec §30).
+    /// through this shell.
+    /// Runs `f` with a command's prefix assignments temporarily visible in
+    /// the session environment (`FOO=bar sh -c 'echo $FOO'`), restoring the
+    /// prior values afterwards so the prefix never leaks into the session.
+    fn with_prefix_environment<R>(
+        &mut self,
+        command_environment: Option<&os::Environment>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(prefix) = command_environment else {
+            return f(self);
+        };
+        // Snapshot the values the prefix is about to shadow.
+        let mut prior: Vec<(String, Option<String>)> = Vec::new();
+        for (key, value) in prefix.iter() {
+            prior.push((key.to_owned(), self.environment.get(key).map(str::to_owned)));
+            self.environment.set(key, value);
+        }
+        let result = f(self);
+        for (key, value) in prior.into_iter().rev() {
+            match value {
+                Some(value) => self.environment.set(&key, value),
+                None => {
+                    self.environment.remove(&key);
+                }
+            }
+        }
+        result
+    }
+
     fn run_script_invocation(
         &mut self,
         argv: &[String],
@@ -1489,32 +1783,44 @@ impl<'os> ShellCore<'os> {
         status
     }
 
-    /// Dispatches a function or a builtin (spec §25: function → builtin).
+    /// Dispatches a function or a builtin (function → builtin).
     ///
     /// A function call pushes a positional frame (`$0` = the function name,
     /// `$1`… = the arguments), so functions can use `$1`, `$#`, `$@`, and
     /// the caller's parameters are restored on return.
-    fn try_builtin(
+    fn try_builtin<'t>(
         &mut self,
         name: &str,
         argv: &[String],
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-    ) -> Option<ExitStatus> {
+        terminal: Option<&'t mut dyn Terminal>,
+    ) -> (Option<ExitStatus>, Option<&'t mut dyn Terminal>) {
         if let Some(source) = self.functions.get(name).cloned() {
+            if self.call_depth >= MAX_CALL_DEPTH {
+                let _ = stderr
+                    .write(format!("vce: {name}: maximum recursion depth exceeded\n").as_bytes());
+                return (Some(ExitStatus::FAILURE), terminal);
+            }
             self.positionals.push(PositionalFrame {
                 name: name.to_owned(),
                 args: argv.iter().skip(1).cloned().collect(),
             });
-            let status = self.execute(&source, stdin, stdout, stderr);
+            // A function body is a compound line: the terminal flows
+            // through it and back to the enclosing command.
+            let (status, terminal) =
+                self.execute_with_terminal_returning(&source, stdin, stdout, stderr, terminal);
             self.positionals.pop();
-            return Some(status);
+            return (Some(status), terminal);
         }
-        (self.dialect.run_builtin)(self, name, argv, stdin, stdout, stderr)
+        (
+            (self.dialect.run_builtin)(self, name, argv, stdin, stdout, stderr),
+            terminal,
+        )
     }
 
-    /// Resolves a command name, consulting the hash table first (spec §24).
+    /// Resolves a command name, consulting the hash table first.
     pub fn resolve_with_hash(&mut self, name: &str) -> Result<CommandResolution, os::OsError> {
         if let Some(object) = self.hash.get(name).copied() {
             if self
@@ -1684,7 +1990,7 @@ impl<'os> ShellCore<'os> {
         let engine = self.os.engine();
         let actor = Some(self.credentials.actor());
 
-        // If file exists, either truncate or append (spec §6 `append`).
+        // If file exists, either truncate or append.
         if let Ok(object) = engine.lookup(actor, &path) {
             if append {
                 engine.append(actor, object, bytes.to_vec())?;
@@ -1760,7 +2066,7 @@ impl<'os> ShellCore<'os> {
         let mut last_status = ExitStatus::SUCCESS;
         for line in text.lines() {
             last_status = self.execute(line, stdin, stdout, stderr);
-            // `exit` inside a script stops the script (spec §30); the
+            // `exit` inside a script stops the script; the
             // request stays pending so the session ends with its status.
             if self.exit_request.is_some() {
                 break;
@@ -1844,55 +2150,152 @@ impl<'os> ShellCore<'os> {
         ExitStatus::SUCCESS
     }
 
-    /// The `jobs` builtin: lists the recorded background jobs (spec §27).
-    pub fn list_jobs(&self, stdout: &mut dyn Output) -> ExitStatus {
-        let jobs = self.runtime.jobs();
-        if jobs.is_empty() {
-            return ExitStatus::SUCCESS;
-        }
-        for (id, (_, job)) in jobs.iter().enumerate() {
-            let line = format!("[{}] + {}\n", id + 1, job.command_line);
+    /// The `jobs` builtin: lists this session's background jobs with their
+    /// virtual-time state. A pending job shows `Running` until
+    /// the clock reaches its completion; then it shows `Done`.
+    pub fn list_jobs(&mut self, stdout: &mut dyn Output) -> ExitStatus {
+        self.runtime.reconcile();
+        let now = self.os.engine().time();
+        let mut index = 0;
+        for job in self.runtime.jobs().values() {
+            if !job.background {
+                continue;
+            }
+            index += 1;
+            let pending = now < job.completion_at;
+            let line = format!(
+                "[{}]  {}  {}{}\n",
+                index,
+                if pending { "Running" } else { "Done" },
+                job.command_line,
+                if pending { " &" } else { "" },
+            );
             let _ = stdout.write(line.as_bytes());
         }
         ExitStatus::SUCCESS
     }
 
-    /// The `fg` builtin: brings a background job to the foreground.
+    /// Resolves a job spec against the session's background jobs.
     ///
-    /// Background invocations complete immediately in virtual time (spec
-    /// §27), so bringing one forward reports it and its status.
+    /// `%2` is the second job in `jobs` listing order; a bare number is a
+    /// pid (`fg 1234` also works, like real shells). Returns the pid.
+    fn resolve_job_spec(&self, argument: Option<&str>) -> Option<u32> {
+        let argument = argument?;
+        if let Some(index) = argument.strip_prefix('%') {
+            let index: usize = index.trim().parse().ok()?;
+            let pids: Vec<u32> = self
+                .runtime
+                .jobs()
+                .values()
+                .filter(|job| job.background)
+                .map(|job| job.pid)
+                .collect();
+            pids.get(index.checked_sub(1)?).copied()
+        } else {
+            argument.trim().parse().ok()
+        }
+    }
+
+    /// The `fg` builtin: brings a background job to the foreground. Waiting
+    /// for a pending job is advancing the virtual clock to its completion
+    /// time; the invocation's exit status is the job's.
     pub fn foreground_job(
-        &self,
+        &mut self,
         argv: &[String],
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let spec = parse_job_spec(argv.get(1).map(String::as_str));
+        self.runtime.reconcile();
+        let spec = self.resolve_job_spec(argv.get(1).map(String::as_str));
         let Some(job) = spec.and_then(|pid| self.runtime.jobs().get(&pid)) else {
             let _ = stderr.write(b"fg: no such job\n");
             return ExitStatus::FAILURE;
         };
-        let _ = stdout.write(format!("{}\n", job.command_line).as_bytes());
-        ExitStatus::SUCCESS
+        let line = job.command_line.clone();
+        let due = job.completion_at;
+        let status = job.exit_status;
+        if self.os.engine().time() < due {
+            let remaining = due
+                .as_nanos()
+                .saturating_sub(self.os.engine().time().as_nanos());
+            self.os
+                .engine()
+                .advance_time(std::time::Duration::from_nanos(remaining));
+            self.runtime.reconcile();
+        }
+        let _ = stdout.write(format!("{line}\n").as_bytes());
+        status.unwrap_or(ExitStatus::SUCCESS)
     }
 
-    /// The `bg` builtin: resumes a stopped background job.
+    /// The `bg` builtin: re-reports a background job as running in the
+    /// background. Execution is sequential, so there is nothing to resume:
+    /// a pending job is already running, and a finished one stays finished.
     pub fn background_job(
-        &self,
+        &mut self,
         argv: &[String],
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let spec = parse_job_spec(argv.get(1).map(String::as_str));
+        self.runtime.reconcile();
+        let spec = self.resolve_job_spec(argv.get(1).map(String::as_str));
         let Some(job) = spec.and_then(|pid| self.runtime.jobs().get(&pid)) else {
             let _ = stderr.write(b"bg: no such job\n");
             return ExitStatus::FAILURE;
         };
-        let _ = stdout.write(format!("{}\n", job.command_line).as_bytes());
+        let line = job.command_line.clone();
+        let _ = stdout.write(format!("{line} &\n").as_bytes());
         ExitStatus::SUCCESS
     }
 
-    /// The `hash` builtin: manages the command hash table (spec §24).
+    /// The `wait` builtin: advances the virtual clock until background jobs
+    /// complete. With no arguments, waits for all pending ones;
+    /// otherwise waits for each `%spec`/pid argument. Returns the last
+    /// waited job's exit status.
+    pub fn wait_for_jobs(&mut self, argv: &[String], stderr: &mut dyn Output) -> ExitStatus {
+        self.runtime.reconcile();
+        let targets: Vec<u32> = if argv.len() <= 1 {
+            self.runtime
+                .jobs()
+                .values()
+                .filter(|job| job.background && job.state == os::runtime::ProcessState::Running)
+                .map(|job| job.pid)
+                .collect()
+        } else {
+            let mut targets = Vec::new();
+            for argument in &argv[1..] {
+                match self.resolve_job_spec(Some(argument)) {
+                    Some(pid) => targets.push(pid),
+                    None => {
+                        let _ = stderr.write(format!("wait: {argument}: no such job\n").as_bytes());
+                        return ExitStatus::FAILURE;
+                    }
+                }
+            }
+            targets
+        };
+        let mut last = ExitStatus::SUCCESS;
+        for pid in targets {
+            let Some(job) = self.runtime.jobs().get(&pid) else {
+                let _ = stderr.write(format!("wait: {pid}: no such job\n").as_bytes());
+                return ExitStatus::FAILURE;
+            };
+            let due = job.completion_at;
+            let status = job.exit_status;
+            if self.os.engine().time() < due {
+                let remaining = due
+                    .as_nanos()
+                    .saturating_sub(self.os.engine().time().as_nanos());
+                self.os
+                    .engine()
+                    .advance_time(std::time::Duration::from_nanos(remaining));
+            }
+            last = status.unwrap_or(ExitStatus::SUCCESS);
+        }
+        self.runtime.reconcile();
+        last
+    }
+
+    /// The `hash` builtin: manages the command hash table.
     pub fn hash_table(
         &mut self,
         argv: &[String],
@@ -2103,12 +2506,14 @@ pub fn hostname_from_etc(os: &UnixOs) -> String {
 /// Callers (the application) use this to buffer lines and show a secondary
 /// prompt, as real shells do.
 pub fn needs_continuation(input: &str) -> bool {
-    parse_program(input).is_err_and(|error| {
-        matches!(
-            error,
-            brush_parser::ParseError::ParsingAtEndOfInput
-                | brush_parser::ParseError::Tokenizing { .. }
-        )
+    parse_program(input).is_err_and(|error| match error {
+        brush_parser::ParseError::ParsingAtEndOfInput => true,
+        // Only tokenization failures that genuinely mean "input incomplete"
+        // (unterminated quotes, here-docs, substitutions) continue the
+        // prompt; a permanently invalid stream is a syntax error, not a
+        // prompt that never ends.
+        brush_parser::ParseError::Tokenizing { inner, .. } => inner.is_incomplete(),
+        brush_parser::ParseError::ParsingNearToken(_) => false,
     })
 }
 
@@ -2148,12 +2553,6 @@ fn heredoc_content(redirect: &str) -> Option<Vec<u8>> {
 /// Whether a here-document marker requests word expansion.
 fn heredoc_expands(redirect: &str) -> bool {
     redirect.starts_with("\0heredoc-expand:")
-}
-
-/// Parses a job specification (`%1`, `1`, or `%name`).
-fn parse_job_spec(spec: Option<&str>) -> Option<u32> {
-    let spec = spec?.trim_start_matches('%');
-    spec.parse::<u32>().ok()
 }
 
 /// Quotes a word for re-parsing after alias expansion.

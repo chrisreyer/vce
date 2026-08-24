@@ -2,8 +2,8 @@
 
 //! The Shell layer of the Virtual Computing Engine (VCE).
 //!
-//! This crate implements the **Shell** layer of the architecture described in
-//! `vce_tech_spec.md`: a shared execution core plus concrete shell
+//! This crate implements the **Shell** layer of the architecture: a shared
+//! execution core plus concrete shell
 //! implementations (Bash and Zsh as peers, PowerShell for Windows), each
 //! owning its own grammar, builtin table, and dialect. Applications drive
 //! shells through the [`shell::Shell`] trait, so a VM can boot into
@@ -12,10 +12,10 @@
 /// The common [`Shell`] trait implemented by every shell.
 pub mod shell;
 
-/// The shared shell execution core (spec §26).
+/// The shared shell execution core.
 pub mod core;
 
-/// Word expansion in the session (spec §24).
+/// Word expansion in the session.
 pub mod expansion;
 
 /// The Bash shell implementation.
@@ -26,5 +26,18 @@ pub mod zsh;
 
 /// The PowerShell shell implementation (Windows).
 pub mod powershell;
+
+/// The cmd shell implementation (Windows Command Prompt).
+pub mod cmd;
+
+/// The machinery Windows shells share (path handling, external execution,
+/// redirect I/O).
+pub mod windows_core;
+
+/// The maximum number of history entries any shell retains.
+///
+/// One limit for every shell: Bash and Zsh share the execution core, and
+/// PowerShell keeps its own list, but the cap is a single fact.
+pub const HISTORY_LIMIT: usize = 1000;
 
 pub use crate::shell::Shell;

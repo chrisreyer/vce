@@ -1,11 +1,11 @@
-//! The PowerShell shell for Windows (spec §24, §26).
+//! The PowerShell shell for Windows.
 //!
 //! PowerShell is the Windows shell: it tokenizes input with the real
 //! PowerShell lexer ([`pwsh_parser`]), provides the classic PowerShell
 //! builtins (`cd`, `pwd`/`Get-Location`, `ls`/`Get-ChildItem`,
 //! `echo`/`Write-Output`, `exit`), and resolves external commands through
 //! the Windows `PATH` over the virtual filesystem, executing bound Windows
-//! commands (spec §25 resolution: builtin → external executable).
+//! commands (resolution: builtin → external executable).
 //!
 //! The grammar is PowerShell-flavored but intentionally small: statements
 //! separated by `;`/newlines, pipelines via `|`, `>`/`>>`/`<` redirection,
@@ -14,10 +14,9 @@
 //! `$_` pipeline variables, script blocks) is future work on top of this
 //! core; `-` dash-parameters are passed through to commands as-is.
 
-use engine::{BytesInput, BytesOutput, Engine, Input, Output, Pipe, VirtualPath};
+use engine::{BytesInput, BytesOutput, Engine, Input, Output, Pipe, Terminal, VirtualPath};
 use os::runtime::ExitStatus;
 use os::windows::Windows;
-use os::windows::command::WindowsCommandContext;
 use os::{Environment, OperatingSystem};
 use pwsh_parser::{Token, TokenKind};
 
@@ -37,6 +36,10 @@ pub struct PowerShell<'os> {
     /// A pending `exit` request (`exit [N]`). When set, the application
     /// stops reading input; the value is the process exit status.
     exit_request: Option<ExitStatus>,
+    /// The session's command history (`Get-History`), recorded by the
+    /// application through [`Shell::record_history`] — one entry per
+    /// completed line, exactly what the user typed.
+    history: Vec<String>,
 }
 
 impl<'os> PowerShell<'os> {
@@ -71,6 +74,7 @@ impl<'os> PowerShell<'os> {
             environment,
             aliases,
             exit_request: None,
+            history: Vec::new(),
         })
     }
 
@@ -113,16 +117,25 @@ impl<'os> PowerShell<'os> {
         if stages.len() == 1 {
             return self.run_stage(&stages[0], source, stdin, stdout, stderr);
         }
-        // Pipelines connect stages through engine pipes (spec §28).
+        // Pipelines connect stages through engine pipes: each stage
+        // reads its predecessor's pipe and writes the next one. Stage 0
+        // reads the caller's stdin; the final stage writes the caller's
+        // stdout.
         let pipes: Vec<Pipe> = (0..stages.len() - 1).map(|_| Pipe::new()).collect();
         let mut last_status = ExitStatus::SUCCESS;
         for (index, stage) in stages.iter().enumerate() {
-            if index == stages.len() - 1 {
+            let is_last = index == stages.len() - 1;
+            if is_last {
                 let mut pipe_in = pipes[index - 1].input();
                 last_status = self.run_stage(stage, source, &mut pipe_in, stdout, stderr);
             } else {
                 let mut pipe_out = pipes[index].output();
-                last_status = self.run_stage(stage, source, stdin, &mut pipe_out, stderr);
+                let pipe_in = if index == 0 {
+                    &mut *stdin
+                } else {
+                    &mut pipes[index - 1].input()
+                };
+                last_status = self.run_stage(stage, source, pipe_in, &mut pipe_out, stderr);
             }
         }
         last_status
@@ -213,6 +226,31 @@ impl<'os> PowerShell<'os> {
             return ExitStatus::SUCCESS;
         }
 
+        // Handle concatenated cd forms like `cd\` (cmd.exe allows `cd\` without
+        // space) and `cd..`. PowerShell's aliases mean `cd\` is often typed
+        // as one word; split it into command + path when needed.
+        let argv = {
+            let mut normalized_argv = argv;
+            if normalized_argv.len() == 1 {
+                let first = normalized_argv[0].clone();
+                let lower = first.to_lowercase();
+                for prefix in ["cd", "chdir", "sl"] {
+                    if lower.starts_with(prefix) && lower.len() > prefix.len() {
+                        let rest = first[prefix.len()..].to_owned();
+                        if rest.starts_with('\\')
+                            || rest.starts_with('/')
+                            || rest.starts_with('.')
+                            || rest.starts_with(':')
+                        {
+                            normalized_argv = vec![prefix.to_string(), rest];
+                            break;
+                        }
+                    }
+                }
+            }
+            normalized_argv
+        };
+
         let command = argv[0].clone();
         // Aliases resolve to their cmdlets (PowerShell semantics: `cat`
         // is an alias for `Get-Content`, `ls` for `Get-ChildItem`, ...).
@@ -231,7 +269,7 @@ impl<'os> PowerShell<'os> {
             stdout
         };
 
-        // Builtins first (spec §25).
+        // Builtins first.
         if let Some(status) =
             self.try_builtin(&resolved, &argv, effective_stdin, effective_stdout, stderr)
         {
@@ -244,42 +282,26 @@ impl<'os> PowerShell<'os> {
             return status;
         }
 
-        // External resolution through PATH (spec §23).
-        let Some((_object, binding)) =
-            self.os
-                .resolve(&command, self.actor, &self.cwd, &self.environment)
-        else {
-            let _ = stderr.write(format!("{command}: The term '{command}' is not recognized as the name of a cmdlet, function, script file, or operable program.\n").as_bytes());
-            return ExitStatus::NOT_FOUND;
-        };
-        // Every invocation is a real process: recorded in the process
-        // namespace (spec §38), observable by `tasklist` and removable by
-        // `taskkill`, exactly like Unix commands.
-        let pid = self.os.allocate_pid();
-        let process = self
-            .os
-            .record_process(self.actor, pid, &command, &argv[1..], &self.cwd)
-            .ok();
-        let mut context = WindowsCommandContext {
-            os: self.os,
-            actor: self.actor,
-            cwd: &self.cwd,
-            argv: &argv,
-            environment: &self.environment,
-            stdin: effective_stdin,
-            stdout: effective_stdout,
+        // External resolution and execution through the shared Windows
+        // machinery (resolve → record process → execute → finish); a miss
+        // gets PowerShell's own phrasing.
+        let status = match crate::windows_core::run_external(
+            self.os,
+            self.actor,
+            &self.cwd,
+            &self.environment,
+            &command,
+            &argv,
+            effective_stdin,
+            effective_stdout,
             stderr,
-        };
-        let status = match binding.execute(&mut context) {
-            Ok(status) => status,
-            Err(error) => {
-                let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
-                ExitStatus::FAILURE
+        ) {
+            Some(status) => status,
+            None => {
+                let _ = stderr.write(format!("{command}: The term '{command}' is not recognized as the name of a cmdlet, function, script file, or operable program.\n").as_bytes());
+                ExitStatus::NOT_FOUND
             }
         };
-        if let Some(process) = process {
-            let _ = self.os.finish_process(self.actor, process, status);
-        }
         if let Some((path, append)) = stdout_redirect {
             if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
                 let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
@@ -297,22 +319,7 @@ impl<'os> PowerShell<'os> {
         bytes: &[u8],
         append: bool,
     ) -> Result<(), os::OsError> {
-        let path = self.resolve_path(path_str)?;
-        let engine = self.os.engine();
-        let actor = Some(self.actor);
-        if let Ok(object) = engine.lookup(actor, &path) {
-            if append {
-                engine.append(actor, object, bytes.to_vec())?;
-            } else {
-                engine.write(actor, object, bytes.to_vec())?;
-            }
-            return Ok(());
-        }
-        let parent_path = path.parent().expect("path has parent").clone();
-        let parent = engine.lookup(actor, &parent_path)?;
-        let name = engine::Name::new(path.name().expect("path has name"))?;
-        engine.create_file(actor, parent, name, Some(bytes.to_vec()))?;
-        Ok(())
+        crate::windows_core::write_redirect(self.os, self.actor, &self.cwd, path_str, bytes, append)
     }
 
     /// Resolves a path against the working directory, accepting Windows
@@ -320,22 +327,17 @@ impl<'os> PowerShell<'os> {
     /// slashes, and trailing separators are all normalized to the engine's
     /// slash form.
     fn resolve_path(&self, argument: &str) -> Result<VirtualPath, os::OsError> {
-        if argument.is_empty() {
-            return Err(os::OsError::InvalidPathArgument(argument.to_owned()));
-        }
-        let normalized = os::windows::path::normalize(argument);
-        os::runtime::resolve_path_name(&normalized, &self.cwd)
+        crate::windows_core::resolve_path(&self.cwd, argument)
     }
 
     /// The Windows display form of an engine path: `C:\Users\Rey`.
     fn display_path(&self, path: &engine::VirtualPath) -> String {
-        os::windows::path::display(path)
+        crate::windows_core::display_path(path)
     }
 
     /// The display form of a raw path argument, for error messages.
     fn display_path_of(&self, argument: &str) -> String {
-        let normalized = os::windows::path::normalize(argument);
-        match os::runtime::resolve_path_name(&normalized, &self.cwd) {
+        match self.resolve_path(argument) {
             Ok(path) => self.display_path(&path),
             Err(_) => argument.to_owned(),
         }
@@ -1275,10 +1277,12 @@ impl<'os> PowerShell<'os> {
         ExitStatus::SUCCESS
     }
 
-    /// `Get-History`: prints the session's command history (kept by the
-    /// application; the shell records the lines it executes).
+    /// `Get-History`: prints the session's command history, numbered like
+    /// the real cmdlet.
     fn builtin_history(&self, stdout: &mut dyn Output) -> ExitStatus {
-        let _ = stdout;
+        for (index, line) in self.history.iter().enumerate() {
+            let _ = stdout.write(format!("{:5}  {}\n", index + 1, line).as_bytes());
+        }
         ExitStatus::SUCCESS
     }
 
@@ -1768,13 +1772,27 @@ impl<'os> crate::Shell for PowerShell<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        _terminal: Option<&mut dyn terminal::Terminal>,
+        _terminal: Option<&mut dyn Terminal>,
     ) -> ExitStatus {
         self.run_line(line, stdin, stdout, stderr)
     }
 
     fn take_exit_status(&mut self) -> Option<ExitStatus> {
         self.exit_request.take()
+    }
+
+    fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    fn record_history(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        self.history.push(line.to_owned());
+        if self.history.len() > crate::HISTORY_LIMIT {
+            self.history.remove(0);
+        }
     }
 }
 
@@ -1963,7 +1981,7 @@ mod tests {
             )
             .unwrap(),
         ));
-        let actor = windows.authenticate("demo", "").unwrap();
+        let actor = windows.authenticate("demo", "demo").unwrap();
         let shell =
             Box::new(PowerShell::new(windows, actor, windows.environment().clone()).unwrap());
         (shell, windows)
@@ -2069,5 +2087,42 @@ mod tests {
         );
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(shell.cwd().to_string(), "/Users/demo/Desktop");
+    }
+
+    #[test]
+    fn cd_backslash_goes_to_root() {
+        let (mut shell, _) = session();
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        shell.execute(
+            "cd C:\\Windows",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(shell.cwd().to_string(), "/Windows");
+        stdout = BytesOutput::new();
+        stderr = BytesOutput::new();
+        let status = shell.execute("cd \\", &mut BytesInput::new(b""), &mut stdout, &mut stderr);
+        assert_eq!(status, os::runtime::ExitStatus::SUCCESS);
+        assert_eq!(shell.cwd().to_string(), "/");
+        shell.execute(
+            "cd C:\\Windows",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        stdout = BytesOutput::new();
+        stderr = BytesOutput::new();
+        let status = shell.execute("cd\\", &mut BytesInput::new(b""), &mut stdout, &mut stderr);
+        assert_eq!(status, os::runtime::ExitStatus::SUCCESS);
+        assert_eq!(shell.cwd().to_string(), "/");
+    }
+
+    #[test]
+    fn needs_continuation_for_powershell_is_false_for_cd_backslash() {
+        let (shell, _) = session();
+        assert!(!shell.needs_continuation("cd \\\n"));
+        assert!(!shell.needs_continuation("cd C:\\Windows\n"));
     }
 }

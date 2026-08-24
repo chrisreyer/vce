@@ -1,6 +1,6 @@
 //! The [`Shell`] trait: the interface every shell implementation exposes.
 //!
-//! The Shell layer (spec §24) is a command language plus execution
+//! The Shell layer is a command language plus execution
 //! coordination. Concrete shells — a Bash-flavored shell, a Zsh flavor, and
 //! PowerShell for Windows — differ in their language flavor, prompt style,
 //! and builtins, but the application drives them through this trait, so a VM
@@ -10,10 +10,10 @@
 //! The trait is deliberately OS-agnostic: shells may sit on a Unix OS
 //! ([`Bash`](crate::bash::Bash), [`Zsh`](crate::zsh::Zsh)) or on Windows
 //! ([`PowerShell`](crate::powershell::PowerShell)), so the application
-//! (spec §26: "Changing from Zsh → Bash changes shell behavior while
-//! preserving OS state") treats them uniformly.
+//! (changing from Zsh → Bash changes shell behavior while preserving OS
+//! state) treats them uniformly.
 
-use engine::{Engine, Input, Output, Timestamp, VirtualPath};
+use engine::{Engine, Input, Output, Terminal, Timestamp, VirtualPath};
 use os::ExitStatus;
 
 /// A shell implementation.
@@ -58,7 +58,7 @@ pub trait Shell {
     /// (for example `ls`) lay out against the live console width.
     ///
     /// The application calls this at session start and whenever the host
-    /// terminal is resized (spec §36).
+    /// terminal is resized.
     fn set_terminal_size(&mut self, rows: u16, cols: u16);
 
     /// Executes a line of shell input.
@@ -70,14 +70,14 @@ pub trait Shell {
         stderr: &mut dyn Output,
     ) -> ExitStatus;
 
-    /// Executes a line with an optional terminal (spec §16, §32).
+    /// Executes a line with an optional terminal.
     fn execute_with_terminal(
         &mut self,
         line: &str,
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&mut dyn terminal::Terminal>,
+        terminal: Option<&mut dyn Terminal>,
     ) -> ExitStatus;
 
     /// Takes a pending session-exit request (`exit [N]`), if any.
@@ -88,4 +88,24 @@ pub trait Shell {
     /// the shell language (`exit`, `exit 3`, scripts) instead of the
     /// application matching command strings.
     fn take_exit_status(&mut self) -> Option<ExitStatus>;
+
+    /// The command history: exactly the lines the interactive application
+    /// recorded through [`Shell::record_history`].
+    fn history(&self) -> &[String];
+
+    /// Records one completed command line.
+    ///
+    /// The interactive application calls this once per executed line — the
+    /// whole of a multi-line construct, not its continuation chunks — so
+    /// `history` and the `history` builtin show what the user actually
+    /// typed. The shell owns the list; the application's prompt editor
+    /// reads it for up/down-arrow recall.
+    fn record_history(&mut self, line: &str);
+
+    /// Whether the input is an incomplete construct that needs more lines
+    /// (for example a here-document or an unclosed `if`).
+    fn needs_continuation(&self, input: &str) -> bool {
+        let _ = input;
+        false
+    }
 }

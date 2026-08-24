@@ -1,4 +1,6 @@
-//! Spec §52 integration test.
+//! End-to-end integration test: real command resolution over the virtual
+//! filesystem, the terminal's alternate screen (`man`) and key-driven
+//! editors (`nano`), write-event generation, and script execution.
 
 use engine::{BytesInput, BytesOutput, Timestamp};
 use os::HostIdentity;

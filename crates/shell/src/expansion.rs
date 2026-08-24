@@ -1,10 +1,18 @@
-//! Word expansion in the session (spec §24).
+//! Word expansion in the session.
 //!
 //! Expansion runs inside [`ShellCore`], because parameter operators and
 //! command substitution need the session: `$(...)` and backticks execute
 //! the inner command through this shell and capture its output, and
 //! `${VAR:=word}` mutates the session environment. Quoting semantics
 //! (`'...'`, `"..."`, backslash, tilde) match the sh family.
+//!
+//! Arithmetic (`$(( ))`, and `(( ))` commands) shares this machinery: the
+//! expression text may contain parameter and command substitutions, which
+//! expand first; the surviving identifiers are then evaluated as references
+//! into the session environment by one evaluator shared with `case`-free
+//! compound commands.
+
+use brush_parser::ast::{self};
 
 use crate::core::ShellCore;
 
@@ -104,6 +112,203 @@ impl<'os> ShellCore<'os> {
         (result, glob)
     }
 
+    /// `$((...))` arithmetic expansion: finds the balanced closing `))`,
+    /// expands any parameter/command substitutions inside the expression,
+    /// and evaluates it. Returns `None` when the text does not close as
+    /// arithmetic or does not parse as an expression, letting the caller
+    /// fall back to command substitution (the POSIX ambiguity between
+    /// `$((expr))` and `$( (cmd) )`).
+    fn arithmetic_expansion(&mut self, chars: &[char]) -> Option<(String, usize)> {
+        let mut depth = 0i32;
+        let mut end = 2;
+        while end < chars.len() {
+            match chars[end] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth != 0 || chars.get(end + 1) != Some(&')') || end < 4 {
+            return None;
+        }
+        let inner: String = chars[3..end].iter().collect();
+        // Parameter and command substitutions happen before arithmetic
+        // evaluation; bare identifiers survive expansion as references.
+        let prepared = if inner.contains('$') || inner.contains('`') {
+            self.expand_word(&inner)
+        } else {
+            inner
+        };
+        let value = self.evaluate_arithmetic(&prepared)?;
+        Some((value.to_string(), end + 2))
+    }
+
+    /// Evaluates an arithmetic expression (`$(( ))` expansions and `(( ))`
+    /// commands share this one evaluator).
+    ///
+    /// Identifiers are references into the session environment (unset or
+    /// empty evaluates to 0); the assignment operators mutate it. Overflow,
+    /// division by zero, and array elements fail the evaluation with `None`
+    /// rather than inventing a number.
+    pub(crate) fn evaluate_arithmetic(&mut self, raw: &str) -> Option<i64> {
+        let expr = brush_parser::arithmetic::parse(raw).ok()?;
+        self.arithmetic_value(&expr)
+    }
+
+    /// The value of a variable in arithmetic context.
+    fn arithmetic_variable(&self, name: &str) -> i64 {
+        self.environment()
+            .get(name)
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Reads an assignment target's current value (`None` for array
+    /// elements).
+    fn arithmetic_target_value(&mut self, target: &ast::ArithmeticTarget) -> Option<i64> {
+        match target {
+            ast::ArithmeticTarget::Variable(name) => Some(self.arithmetic_variable(name)),
+            ast::ArithmeticTarget::ArrayElement(..) => None,
+        }
+    }
+
+    /// Stores an assignment target's value (`None` for array elements).
+    fn arithmetic_assign(&mut self, target: &ast::ArithmeticTarget, value: i64) -> Option<()> {
+        match target {
+            ast::ArithmeticTarget::Variable(name) => {
+                self.environment_mut().set(name, value.to_string());
+                Some(())
+            }
+            ast::ArithmeticTarget::ArrayElement(..) => None,
+        }
+    }
+
+    /// Applies one binary operator to two evaluated sides.
+    fn arithmetic_binary(
+        &self,
+        operator: ast::BinaryOperator,
+        left: i64,
+        right: i64,
+    ) -> Option<i64> {
+        use ast::BinaryOperator as Op;
+        match operator {
+            Op::Add => left.checked_add(right),
+            Op::Subtract => left.checked_sub(right),
+            Op::Multiply => left.checked_mul(right),
+            Op::Divide if right != 0 => left.checked_div(right),
+            Op::Modulo if right != 0 => left.checked_rem(right),
+            // Division and remainder by zero fail the evaluation.
+            Op::Divide | Op::Modulo => None,
+            Op::Power => u32::try_from(right)
+                .ok()
+                .and_then(|exponent| pow(left, exponent)),
+            Op::ShiftLeft => u32::try_from(right)
+                .ok()
+                .and_then(|shift| left.checked_shl(shift)),
+            Op::ShiftRight => u32::try_from(right)
+                .ok()
+                .and_then(|shift| left.checked_shr(shift)),
+            Op::BitwiseAnd => Some(left & right),
+            Op::BitwiseOr => Some(left | right),
+            Op::BitwiseXor => Some(left ^ right),
+            Op::LessThan => Some(i64::from(left < right)),
+            Op::LessThanOrEqualTo => Some(i64::from(left <= right)),
+            Op::GreaterThan => Some(i64::from(left > right)),
+            Op::GreaterThanOrEqualTo => Some(i64::from(left >= right)),
+            Op::Equals => Some(i64::from(left == right)),
+            Op::NotEquals => Some(i64::from(left != right)),
+            // Logical operators short-circuit at their call site; the comma
+            // operator's left side is evaluated there too.
+            Op::LogicalAnd | Op::LogicalOr | Op::Comma => None,
+        }
+    }
+
+    /// Recursively evaluates one arithmetic expression node.
+    fn arithmetic_value(&mut self, expr: &ast::ArithmeticExpr) -> Option<i64> {
+        match expr {
+            ast::ArithmeticExpr::Literal(value) => Some(*value),
+            ast::ArithmeticExpr::Reference(target) => self.arithmetic_target_value(target),
+            ast::ArithmeticExpr::Conditional(condition, then, otherwise) => {
+                let choice = self.arithmetic_value(condition)?;
+                if choice == 0 {
+                    self.arithmetic_value(otherwise)
+                } else {
+                    self.arithmetic_value(then)
+                }
+            }
+            ast::ArithmeticExpr::UnaryOp(operator, operand) => {
+                let value = self.arithmetic_value(operand)?;
+                match operator {
+                    ast::UnaryOperator::UnaryPlus => Some(value),
+                    ast::UnaryOperator::UnaryMinus => value.checked_neg(),
+                    ast::UnaryOperator::BitwiseNot => Some(!value),
+                    ast::UnaryOperator::LogicalNot => Some(i64::from(value == 0)),
+                }
+            }
+            ast::ArithmeticExpr::BinaryOp(operator, left, right) => {
+                use ast::BinaryOperator as Op;
+                match operator {
+                    // Short-circuit forms must not always evaluate both sides.
+                    Op::LogicalAnd => {
+                        if self.arithmetic_value(left)? == 0 {
+                            return Some(0);
+                        }
+                        Some(i64::from(self.arithmetic_value(right)? != 0))
+                    }
+                    Op::LogicalOr => {
+                        if self.arithmetic_value(left)? != 0 {
+                            return Some(1);
+                        }
+                        Some(i64::from(self.arithmetic_value(right)? != 0))
+                    }
+                    Op::Comma => {
+                        self.arithmetic_value(left)?;
+                        self.arithmetic_value(right)
+                    }
+                    _ => {
+                        let left = self.arithmetic_value(left)?;
+                        let right = self.arithmetic_value(right)?;
+                        self.arithmetic_binary(*operator, left, right)
+                    }
+                }
+            }
+            ast::ArithmeticExpr::Assignment(target, value) => {
+                let value = self.arithmetic_value(value)?;
+                self.arithmetic_assign(target, value)?;
+                Some(value)
+            }
+            ast::ArithmeticExpr::BinaryAssignment(operator, target, value) => {
+                let current = self.arithmetic_target_value(target)?;
+                let value = self.arithmetic_value(value)?;
+                let updated = self.arithmetic_binary(*operator, current, value)?;
+                self.arithmetic_assign(target, updated)?;
+                Some(updated)
+            }
+            ast::ArithmeticExpr::UnaryAssignment(operator, target) => {
+                let current = self.arithmetic_target_value(target)?;
+                let updated = match operator {
+                    ast::UnaryAssignmentOperator::PrefixIncrement
+                    | ast::UnaryAssignmentOperator::PostfixIncrement => current.checked_add(1)?,
+                    ast::UnaryAssignmentOperator::PrefixDecrement
+                    | ast::UnaryAssignmentOperator::PostfixDecrement => current.checked_sub(1)?,
+                };
+                self.arithmetic_assign(target, updated)?;
+                match operator {
+                    ast::UnaryAssignmentOperator::PrefixIncrement
+                    | ast::UnaryAssignmentOperator::PrefixDecrement => Some(updated),
+                    ast::UnaryAssignmentOperator::PostfixIncrement
+                    | ast::UnaryAssignmentOperator::PostfixDecrement => Some(current),
+                }
+            }
+        }
+    }
+
     /// Expands `$VAR`, `${VAR}`, the parameter operators (`${VAR:-x}`,
     /// `:=`, `:?`, `:+`, `#`, `##`, `%`, `%%`, `${#VAR}`), and `$(...)`
     /// command substitution at the start of `chars`.
@@ -114,8 +319,15 @@ impl<'os> ShellCore<'os> {
         if chars.first() != Some(&'$') {
             return None;
         }
-        // `$(...)` command substitution.
+        // `$(...)` command substitution — unless it is arithmetic:
+        // `$((...))` is an arithmetic expansion, recognized by
+        // the doubled parenthesis.
         if chars.get(1) == Some(&'(') {
+            if chars.get(2) == Some(&'(')
+                && let Some(expansion) = self.arithmetic_expansion(chars)
+            {
+                return Some(expansion);
+            }
             return self.command_substitution(chars, 0);
         }
         if chars.get(1) == Some(&'{') {
@@ -274,6 +486,22 @@ impl<'os> ShellCore<'os> {
     }
 }
 
+/// Raises `base` to a non-negative `exponent`.
+///
+/// `checked_pow` iterates the exponent — a few billion multiplications for
+/// `1 ** 4294967295`, which never overflows and would hang the session.
+/// Bases whose powers are closed-form (`-1`, `0`, `1`) resolve
+/// immediately; everything else falls back to the checked iteration,
+/// which overflows within a handful of multiplications.
+fn pow(base: i64, exponent: u32) -> Option<i64> {
+    match base {
+        0 => Some(if exponent == 0 { 1 } else { 0 }),
+        1 => Some(1),
+        -1 => Some(if exponent % 2 == 0 { 1 } else { -1 }),
+        base => base.checked_pow(exponent),
+    }
+}
+
 /// Strips the shortest or longest prefix/suffix of `value` that matches a
 /// glob pattern (`${VAR#pat}`, `${VAR##pat}`, `${VAR%pat}`, `${VAR%%pat}`).
 fn strip_pattern(value: &str, pattern: &str, longest: bool, suffix: bool) -> String {
@@ -313,7 +541,51 @@ fn strip_pattern(value: &str, pattern: &str, longest: bool, suffix: bool) -> Str
 pub(crate) fn glob_match(text: &str, pattern: &str) -> bool {
     let text: Vec<char> = text.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
-    match_from(&text, 0, &pattern, 0)
+    // Classic wildcard DP: `dp[i][j]` is whether `text[..i]` matches
+    // `pattern[..j]`. A star is either empty (dp[i][j-1]) or eats one more
+    // character (dp[i-1][j]), so every state resolves in constant time:
+    // O(text.len() * pattern.len()) total, with no backtracking tree.
+    let rows = text.len() + 1;
+    let cols = pattern.len() + 1;
+    let mut dp = vec![false; rows * cols];
+    dp[0] = true;
+    // Leading stars match the empty prefix.
+    for j in 1..=pattern.len() {
+        if pattern[j - 1] == '*' {
+            dp[j] = dp[j - 1];
+        }
+    }
+    for i in 1..=text.len() {
+        // A character class consumes one text character but several
+        // pattern positions; those jumps land at `class.end` and must not
+        // be clobbered by the ascending `j` pass, so they are applied
+        // after the row is computed.
+        let mut jumps: Vec<(usize, bool)> = Vec::new();
+        for j in 1..=pattern.len() {
+            let at = i * cols + j;
+            let ch = pattern[j - 1];
+            match ch {
+                '*' => dp[at] = dp[at - cols] || dp[at - 1],
+                '?' => dp[at] = dp[at - cols - 1],
+                '[' => match parse_class(&pattern, j - 1) {
+                    Some(class) => {
+                        dp[at] = false;
+                        let reached = dp[at - cols - 1] && class.matches(text[i - 1]);
+                        jumps.push((class.end, reached));
+                    }
+                    // Unterminated `[`: a literal bracket.
+                    None => dp[at] = dp[at - cols - 1] && text[i - 1] == '[',
+                },
+                c => dp[at] = dp[at - cols - 1] && text[i - 1] == c,
+            }
+        }
+        for (end, reached) in jumps {
+            if reached {
+                dp[i * cols + end] = true;
+            }
+        }
+    }
+    dp[rows * cols - 1]
 }
 
 /// A parsed `[...]` character class: its member ranges, whether it negates
@@ -325,33 +597,6 @@ struct CharacterClass {
     negate: bool,
     /// The pattern index just past the closing `]`.
     end: usize,
-}
-
-/// Matches `text[t..]` against `pattern[p..]`.
-fn match_from(text: &[char], t: usize, pattern: &[char], p: usize) -> bool {
-    if p == pattern.len() {
-        return t == text.len();
-    }
-    match pattern[p] {
-        '*' => {
-            let mut next = p;
-            while next < pattern.len() && pattern[next] == '*' {
-                next += 1;
-            }
-            (t..=text.len()).any(|skip| match_from(text, skip, pattern, next))
-        }
-        '?' => t < text.len() && match_from(text, t + 1, pattern, p + 1),
-        '[' => match parse_class(pattern, p) {
-            Some(class) => {
-                t < text.len()
-                    && class.matches(text[t])
-                    && match_from(text, t + 1, pattern, class.end)
-            }
-            // Unterminated `[`: a literal bracket.
-            None => t < text.len() && text[t] == '[' && match_from(text, t + 1, pattern, p + 1),
-        },
-        c => t < text.len() && text[t] == c && match_from(text, t + 1, pattern, p + 1),
-    }
 }
 
 /// Parses the class whose opening `[` is at `pattern[start]`.

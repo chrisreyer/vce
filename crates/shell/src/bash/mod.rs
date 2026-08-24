@@ -1,4 +1,4 @@
-//! The Bash shell implementation (spec §24–§30).
+//! The Bash shell implementation.
 //!
 //! The Shell layer is split into a shared execution core
 //! ([`ShellCore`](crate::core::ShellCore)) and per-shell shells. Bash is
@@ -15,16 +15,17 @@
 //! approximation.
 //!
 //! Supported compound constructs: `if`/`elif`/`else`, `while`/`until`,
-//! brace groups, `for` iteration, function definitions, and `[[ ]]`
-//! extended tests. Subshells, `case`, and `$(( ))` arithmetic parse but are
-//! reported as unsupported until their runtime semantics are added.
+//! brace groups, subshells (isolated session state), `for` iteration,
+//! `case` clauses, arithmetic (`$(( ))` and `(( ))`, sharing one evaluator
+//! with the expander), function definitions, and `[[ ]]` extended tests.
+//! Arrays are not supported yet.
 
-use engine::{Input, Output, VirtualPath};
+use engine::{Input, Output, Terminal, VirtualPath};
 use os::{Credentials, ExitStatus, UnixOs};
 
-use crate::core::{ShellCore, ShellDialect};
+use crate::core::{ShellCore, ShellDialect, interpret_escapes};
 
-/// The Bash shell (spec §24).
+/// The Bash shell.
 pub struct Bash<'os> {
     /// The shared execution core in the Bash dialect.
     core: ShellCore<'os>,
@@ -34,8 +35,7 @@ impl<'os> Bash<'os> {
     /// Creates a Bash shell for a session.
     pub fn new(os: &'os UnixOs, credentials: Credentials) -> Result<Self, os::OsError> {
         let mut core = ShellCore::new(os, credentials, bash_dialect())?;
-        // Scripts run through this shell, not a separate interpreter
-        // (spec §30).
+        // Scripts run through this shell, not a separate interpreter.
         core.install_shell_bindings();
         // Startup files define the session's aliases and functions.
         core.source_startup_files();
@@ -43,8 +43,37 @@ impl<'os> Bash<'os> {
     }
 }
 
+/// The behavior of `/bin/sh` and `/bin/bash`: the Bash dialect as a
+/// program. Scripts and `sh -c` invocations run through the same
+/// implementation as interactive commands.
+pub struct BashInterpreter;
+
+impl os::runtime::Command for BashInterpreter {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn execute(
+        &self,
+        context: &mut os::runtime::CommandContext<'_, '_, '_, '_>,
+    ) -> Result<os::runtime::ExitStatus, os::OsError> {
+        crate::core::run_interpreter_invocation(
+            context.os,
+            context.credentials.clone(),
+            bash_dialect(),
+            context.cwd,
+            context.argv,
+            &mut *context.stdin,
+            &mut *context.stdout,
+            &mut *context.stderr,
+        )
+    }
+}
+
 /// The Bash dialect: identity, messages, and the builtin table.
-fn bash_dialect() -> ShellDialect {
+/// The Bash dialect, also used for non-interactive interpreter invocations
+/// (`/bin/sh`, `/bin/bash`): the shell grammar this project implements.
+pub(crate) fn bash_dialect() -> ShellDialect {
     ShellDialect {
         name: "bash",
         command_not_found: |name| format!("bash: {name}: command not found\n"),
@@ -66,6 +95,7 @@ fn bash_is_builtin(name: &str) -> bool {
             | "jobs"
             | "fg"
             | "bg"
+            | "wait"
             | "hash"
             | "echo"
             | "clear"
@@ -81,7 +111,7 @@ fn bash_is_builtin(name: &str) -> bool {
     )
 }
 
-/// Dispatches a Bash builtin (spec §25: function → builtin → external).
+/// Dispatches a Bash builtin (function → builtin → external).
 fn bash_run_builtin(
     core: &mut ShellCore,
     name: &str,
@@ -97,6 +127,7 @@ fn bash_run_builtin(
         "jobs" => core.list_jobs(stdout),
         "fg" => core.foreground_job(argv, stdout, stderr),
         "bg" => core.background_job(argv, stdout, stderr),
+        "wait" => core.wait_for_jobs(argv, stderr),
         "hash" => core.hash_table(argv, stdout, stderr),
         "dirs" => core.print_dirs(stdout),
         "pushd" => core.push_directory(argv, stdout, stderr),
@@ -153,51 +184,6 @@ fn bash_echo(argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
     }
     let _ = stdout.write(output.as_bytes());
     ExitStatus::SUCCESS
-}
-
-/// Interprets the backslash escapes of `echo -e`.
-fn interpret_escapes(text: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] != '\\' || index + 1 >= chars.len() {
-            out.push(chars[index]);
-            index += 1;
-            continue;
-        }
-        let escaped = chars[index + 1];
-        index += 2;
-        match escaped {
-            'a' => out.push('\u{7}'),
-            'b' => out.push('\u{8}'),
-            'c' => break,
-            'e' => out.push('\u{1b}'),
-            'f' => out.push('\u{c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\u{b}'),
-            '\\' => out.push('\\'),
-            '0'..='7' => {
-                // Up to three octal digits.
-                let mut octal = String::from(escaped);
-                while index < chars.len() && octal.len() < 3 && ('0'..='7').contains(&chars[index])
-                {
-                    octal.push(chars[index]);
-                    index += 1;
-                }
-                if let Ok(value) = u8::from_str_radix(&octal, 8) {
-                    out.push(value as char);
-                }
-            }
-            other => {
-                out.push('\\');
-                out.push(other);
-            }
-        }
-    }
-    out
 }
 
 /// The Bash `export` builtin: assignments set the environment; with no
@@ -380,7 +366,7 @@ impl<'os> crate::Shell for Bash<'os> {
         stdin: &mut dyn Input,
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
-        terminal: Option<&mut dyn terminal::Terminal>,
+        terminal: Option<&mut dyn Terminal>,
     ) -> ExitStatus {
         self.core
             .execute_with_terminal(line, stdin, stdout, stderr, terminal)
@@ -388,6 +374,18 @@ impl<'os> crate::Shell for Bash<'os> {
 
     fn take_exit_status(&mut self) -> Option<ExitStatus> {
         self.core.take_exit_request()
+    }
+
+    fn history(&self) -> &[String] {
+        self.core.history()
+    }
+
+    fn record_history(&mut self, line: &str) {
+        self.core.record_history(line);
+    }
+
+    fn needs_continuation(&self, input: &str) -> bool {
+        crate::core::needs_continuation(input)
     }
 }
 
@@ -513,6 +511,74 @@ mod tests {
         assert_eq!(out, b"backgrounded\nforeground\n");
         let (_, jobs, _) = run(&mut shell, "jobs");
         assert!(String::from_utf8_lossy(&jobs).contains("echo backgrounded"));
+    }
+
+    #[test]
+    fn arithmetic_expansion_evaluates() {
+        let mut shell = test_shell();
+        let (_, out, _) = run(&mut shell, "echo $((1 + 1))");
+        assert_eq!(out, b"2\n");
+        // Precedence and grouping.
+        let (_, out, _) = run(&mut shell, "echo $((2 + 3 * 4))");
+        assert_eq!(out, b"14\n");
+        let (_, out, _) = run(&mut shell, "echo $(((2 + 3) * 4))");
+        assert_eq!(out, b"20\n");
+        // Variables are references; assignment operators mutate them.
+        run(&mut shell, "count=5");
+        let (_, out, _) = run(&mut shell, "echo $((count * 2))");
+        assert_eq!(out, b"10\n");
+        run(&mut shell, "((count += 3))");
+        let (_, out, _) = run(&mut shell, "echo $count");
+        assert_eq!(out, b"8\n");
+        // Substitution inside the expression.
+        let (_, out, _) = run(&mut shell, "echo $(($(grep -c . /dev/null) + 7))");
+        assert_eq!(out, b"7\n");
+    }
+
+    #[test]
+    fn arithmetic_command_reports_nonzero_as_success() {
+        let mut shell = test_shell();
+        let (status, _, _) = run(&mut shell, "((1 + 1))");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        let (status, _, _) = run(&mut shell, "((1 - 1))");
+        assert_eq!(status.code(), 1);
+    }
+
+    #[test]
+    fn case_clause_matches_patterns_in_order() {
+        let mut shell = test_shell();
+        let (_, out, _) = run(
+            &mut shell,
+            "case /etc/passwd in /etc/*) echo system ;; *) echo other ;; esac",
+        );
+        assert_eq!(out, b"system\n");
+        // No match at all succeeds.
+        let (status, out, _) = run(&mut shell, "case zzz in aaa) echo a ;; esac");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(out, b"");
+        // First matching branch wins.
+        let (_, out, _) = run(
+            &mut shell,
+            "case abc in a*) echo one ;; *) echo two ;; esac",
+        );
+        assert_eq!(out, b"one\n");
+    }
+
+    #[test]
+    fn subshell_isolates_state() {
+        let mut shell = test_shell();
+        run(&mut shell, "cd /tmp && mkdir -p /tmp/subshell-test");
+        // Variable changes, cd, and exit do not escape the subshell.
+        let (status, out, _) = run(
+            &mut shell,
+            "(value=inner; cd /tmp/subshell-test); echo $value; pwd",
+        );
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(out, b"\n/tmp\n");
+        // The subshell's own output and status propagate.
+        let (status, out, _) = run(&mut shell, "(false || echo recovered)");
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(out, b"recovered\n");
     }
 
     #[test]
