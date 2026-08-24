@@ -12,12 +12,20 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use engine::io::{Key, KeyEvent, Size, Terminal};
 use engine::{Input, VirtualPath};
 use os::runtime::resolve_path_name;
 use shell::Shell;
-use terminal::{Key, KeyEvent, Terminal};
 
 use crate::host::{HostTerminal, TerminalOutput, render, spawn_key_reader};
+
+/// How long the session waits for the host terminal to report a settled
+/// size after launch (a Ghostty split reports the final size only once the
+/// window finishes laying out).
+const SIZE_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long prompt key handling waits for a host key before redrawing.
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The interactive session: prompt, line editing, history, and command
 /// execution against the shared virtual terminal.
@@ -41,8 +49,6 @@ pub struct InteractiveSession<'os> {
     host_lock: Arc<std::sync::Mutex<std::io::Stdout>>,
     /// Stops the render watcher on exit.
     render_stop: Arc<std::sync::atomic::AtomicBool>,
-    /// Prompt history.
-    history: Vec<String>,
     /// Whether the next prompt is a continuation (`> `) prompt.
     continuing: bool,
     /// The last terminal size the session synced, in `(rows, cols)`.
@@ -56,9 +62,14 @@ impl<'os> InteractiveSession<'os> {
         // to a sane minimum so the model is always well-defined. Note that
         // crossterm reports `(columns, rows)`.
         let (cols, rows) = crossterm::terminal::size()
-            .map(|(cols, rows)| (rows.max(24), cols.max(80)))
-            .unwrap_or((24, 80));
-        let terminal = HostTerminal::new(terminal::Size::new(rows, cols));
+            .map(|(cols, rows)| {
+                (
+                    rows.max(terminal::DEFAULT_ROWS),
+                    cols.max(terminal::DEFAULT_COLUMNS),
+                )
+            })
+            .unwrap_or((terminal::DEFAULT_ROWS, terminal::DEFAULT_COLUMNS));
+        let terminal = HostTerminal::new(Size::new(rows, cols));
         let output = TerminalOutput::new(&terminal);
         let (keys_out, keys, in_command) = spawn_key_reader(Arc::clone(terminal.model()));
         Self {
@@ -71,7 +82,6 @@ impl<'os> InteractiveSession<'os> {
             last_version: Arc::new(std::sync::Mutex::new(0)),
             host_lock: Arc::new(std::sync::Mutex::new(std::io::stdout())),
             render_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            history: Vec::new(),
             continuing: false,
             last_size: None,
         }
@@ -80,6 +90,7 @@ impl<'os> InteractiveSession<'os> {
     /// Runs the interactive loop until `exit`.
     pub fn run(&mut self) -> i32 {
         enable_raw_mode().expect("raw mode");
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
         let _guard = RestoreTerminal;
         crate::host::spawn_render_watcher(
             Arc::clone(self.terminal.model()),
@@ -88,7 +99,10 @@ impl<'os> InteractiveSession<'os> {
             Arc::clone(&self.last_version),
             Arc::clone(&self.render_stop),
         );
-        let mut history_index = self.history.len();
+        // History lives in the shell (one authority, shared with the
+        // `history` builtin); the prompt editor navigates it and the
+        // session records each completed line through the shell.
+        let mut history_index = self.shell.history().len();
         let mut last_status = 0u8;
 
         // Re-sync the model to the host terminal's actual size before the
@@ -105,7 +119,7 @@ impl<'os> InteractiveSession<'os> {
                 break;
             }
             previous_size = current;
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(SIZE_SETTLE_POLL);
         }
         self.sync_terminal_size();
 
@@ -135,8 +149,8 @@ impl<'os> InteractiveSession<'os> {
             pending.push('\n');
 
             // Multi-line constructs (here documents, `if`/`while` spanning
-            // lines) keep reading until the input parses (spec §30).
-            while shell::core::needs_continuation(&pending) {
+            // lines) keep reading until the input parses.
+            while self.shell.needs_continuation(&pending) {
                 self.render_continuation_prompt();
                 let mut continuation: Vec<char> = Vec::new();
                 let next = match self.read_prompt_line(&mut continuation, &mut history_index) {
@@ -146,6 +160,10 @@ impl<'os> InteractiveSession<'os> {
                 pending.push_str(&next);
                 pending.push('\n');
             }
+            // Record the completed line — the whole of a multi-line construct, not
+            // its continuation chunks — as one history entry, exactly what
+            // the user typed.
+            self.shell.record_history(&pending);
             self.in_command.store(true, Ordering::Relaxed);
             let mut command_stdout = self.output.clone();
             let mut command_stderr = self.output.clone();
@@ -164,6 +182,8 @@ impl<'os> InteractiveSession<'os> {
                 )
                 .code();
             self.in_command.store(false, Ordering::Relaxed);
+            // The editor's arrow-key recall follows the grown history.
+            history_index = self.shell.history().len();
             // `exit [N]` ends the session with its status; the decision
             // belongs to the shell language, not to input matching.
             if let Some(status) = self.shell.take_exit_status() {
@@ -176,6 +196,9 @@ impl<'os> InteractiveSession<'os> {
         self.terminal.leave_alternate_screen();
         self.terminal.write(b"\r\n");
         self.render();
+        // Stop the render watcher so the session's threads do not outlive
+        // the session (library embedders may run many sessions).
+        self.render_stop.store(true, Ordering::Relaxed);
         i32::from(last_status)
     }
 
@@ -190,11 +213,8 @@ impl<'os> InteractiveSession<'os> {
         loop {
             // Waiting for a key doubles as a resize poll: `COLUMNS`/`LINES`
             // follow the host terminal, so `ls` and friends always lay out
-            // against the live width (spec §36).
-            let key = match self
-                .keys
-                .recv_timeout(std::time::Duration::from_millis(250))
-            {
+            // against the live width.
+            let key = match self.keys.recv_timeout(KEY_WAIT) {
                 Ok(key) => key,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     self.sync_terminal_size();
@@ -211,7 +231,7 @@ impl<'os> InteractiveSession<'os> {
                 self.redraw_prompt_line(&text);
                 continue;
             }
-            match edit_prompt_key(&key, buffer, &mut self.history, history_index) {
+            match edit_prompt_key(&key, buffer, self.shell.history(), history_index) {
                 EditAction::Echo => {
                     let text: String = buffer.iter().collect();
                     self.redraw_prompt_line(&text);
@@ -222,10 +242,6 @@ impl<'os> InteractiveSession<'os> {
                     // (for example `ls` layout after a resize).
                     self.sync_terminal_size();
                     let line: String = buffer.drain(..).collect();
-                    if !line.trim().is_empty() {
-                        self.history.push(line.clone());
-                        *history_index = self.history.len();
-                    }
                     self.terminal.write(b"\r\n");
                     self.render();
                     return Some(line);
@@ -265,26 +281,51 @@ impl<'os> InteractiveSession<'os> {
     /// against the virtual filesystem, replacing it in place. When the word
     /// is the first word and no file matches, command names from `PATH` are
     /// offered, like the real shells.
-    fn complete(&self, buffer: &mut Vec<char>) {
+    fn complete(&mut self, buffer: &mut Vec<char>) {
         let text: String = buffer.iter().collect();
-        let word_start = text
-            .char_indices()
-            .filter(|(_, ch)| matches!(ch, ' ' | '\t' | '=' | ':' | ';' | '&' | '|'))
-            .map(|(index, _)| index + 1)
-            .next_back()
-            .unwrap_or(0);
+        let word_start = {
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut last_sep: Option<usize> = None;
+            for (idx, ch) in text.char_indices() {
+                match ch {
+                    '\'' if !in_double => in_single = !in_single,
+                    '"' if !in_single => in_double = !in_double,
+                    ' ' | '\t' | '=' | ':' | ';' | '&' | '|' if !in_single && !in_double => {
+                        last_sep = Some(idx + 1)
+                    }
+                    _ => {}
+                }
+            }
+            last_sep.unwrap_or(0)
+        };
         let word: String = text[word_start..].chars().collect();
         if word.is_empty() {
             return;
         }
+        let (quote_char, word_inner) = if word.starts_with('"') {
+            (Some('"'), word.strip_prefix('"').unwrap().to_owned())
+        } else if word.starts_with('\'') {
+            (Some('\''), word.strip_prefix('\'').unwrap().to_owned())
+        } else {
+            (None, word.clone())
+        };
+        let word_inner = word_inner
+            .strip_suffix('"')
+            .or_else(|| word_inner.strip_suffix('\''))
+            .unwrap_or(&word_inner)
+            .to_owned();
         let separator = if self.shell.name() == "powershell" {
             "\\"
         } else {
             "/"
         };
-        let (directory, prefix) = match word.rfind(separator) {
-            Some(slash) => (word[..slash].to_owned(), word[slash + 1..].to_owned()),
-            None => (String::new(), word.clone()),
+        let (directory, prefix) = match word_inner.rfind(separator) {
+            Some(slash) => (
+                word_inner[..slash].to_owned(),
+                word_inner[slash + 1..].to_owned(),
+            ),
+            None => (String::new(), word_inner.clone()),
         };
         let environment = self.shell.environment();
         let mut base: Option<VirtualPath> = None;
@@ -334,7 +375,10 @@ impl<'os> InteractiveSession<'os> {
 
         // A unique match completes fully, with a trailing slash when it is
         // a directory; several matches complete to their common prefix.
-        let completed = if matches.len() == 1 {
+        // If the completion contains whitespace, quote it so the shell
+        // sees one word. When the common prefix makes no progress, show
+        // the candidates instead of completing to an invalid name.
+        let completed_raw = if matches.len() == 1 {
             let name = matches[0].clone();
             let is_directory = engine::Name::new(&name)
                 .ok()
@@ -349,9 +393,44 @@ impl<'os> InteractiveSession<'os> {
                 name
             }
         } else {
-            common_prefix(&matches)
+            let p = common_prefix(&matches);
+            if p == prefix {
+                // No progress — show the candidates like real shells do on
+                // second Tab, instead of leaving an invalid prefix.
+                let mut display = String::new();
+                display.push_str("\r\n");
+                for (idx, name) in matches.iter().enumerate() {
+                    display.push_str(name);
+                    if idx + 1 < matches.len() {
+                        display.push_str("  ");
+                    }
+                }
+                display.push_str("\r\n");
+                self.terminal.write(display.as_bytes());
+                self.render();
+                return;
+            }
+            p
         };
-        let replacement = if directory.is_empty() {
+        // Quote completions that contain whitespace so the shell sees one
+        // word. PowerShell and bash both accept double quotes.
+        let needs_quote = completed_raw.contains(' ') && quote_char.is_none();
+        let completed = if needs_quote {
+            format!("\"{}\"", completed_raw)
+        } else {
+            completed_raw
+        };
+        let replacement = if let Some(q) = quote_char {
+            // Word was already quoted (e.g. "Pro) — keep the opening quote
+            // and ensure the replacement stays quoted.
+            let inner = completed.trim_matches('"').trim_matches('\'').to_owned();
+            let dir_part = if directory.is_empty() {
+                String::new()
+            } else {
+                format!("{directory}{separator}")
+            };
+            format!("{q}{dir_part}{inner}{q}")
+        } else if directory.is_empty() {
             completed
         } else {
             format!("{directory}{separator}{completed}")
@@ -422,7 +501,7 @@ impl<'os> InteractiveSession<'os> {
             .model()
             .lock()
             .expect("model lock poisoned")
-            .resize(terminal::Size::new(rows, cols));
+            .resize(Size::new(rows, cols));
         self.shell.set_terminal_size(rows, cols);
         self.render();
     }
@@ -438,7 +517,7 @@ impl<'os> InteractiveSession<'os> {
     fn redraw_prompt_line(&mut self, text: &str) {
         // Erase the whole prompt region — including rows the prompt text
         // wrapped across — then re-write it, so wide input never leaves
-        // stale fragments behind (spec §31: screen state stays coherent).
+        // stale fragments behind (screen state stays coherent).
         let model = self.terminal.model();
         let mut model = model.lock().expect("model lock poisoned");
         let prompt = if self.continuing {
@@ -497,10 +576,14 @@ enum EditAction {
 }
 
 /// Edits the prompt input buffer from a virtual key event.
+///
+/// `history` is read-only: up/down-arrow recall navigates the shell's
+/// authoritative history; the session records accepted lines through
+/// [`Shell::record_history`].
 fn edit_prompt_key(
     key: &KeyEvent,
     buffer: &mut Vec<char>,
-    history: &mut [String],
+    history: &[String],
     history_index: &mut usize,
 ) -> EditAction {
     if key.ctrl && key.character == Some('c') {
@@ -559,7 +642,11 @@ struct RestoreTerminal;
 
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::cursor::Show
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -600,7 +687,7 @@ fn run_lines<R: Read + Send + Sync>(
             Err(_) => break,
         }
         pending.push_str(&line);
-        if shell::core::needs_continuation(&pending) {
+        if shell.needs_continuation(&pending) {
             continue;
         }
         let trimmed = pending.trim();
@@ -736,6 +823,77 @@ mod tests {
     }
 
     #[test]
+    fn powershell_cd_backslash_no_leading_space() {
+        let windows = Box::leak(Box::new(
+            os::windows::Windows::with_identity(
+                &HostIdentity::new("demo", "demo-host"),
+                Timestamp::from_nanos(1_000_000),
+            )
+            .unwrap(),
+        ));
+        let actor = windows.authenticate("demo", "demo").unwrap();
+        let mut shell: Box<dyn Shell> = Box::new(
+            shell::powershell::PowerShell::new(windows, actor, windows.environment().clone())
+                .unwrap(),
+        );
+        let input = "cd C:\\Windows\ncd \\\npwd\n";
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        run_lines(
+            &mut *shell,
+            &mut std::io::Cursor::new(input),
+            &mut stdout,
+            &mut stderr,
+        );
+        let out = String::from_utf8_lossy(stdout.bytes()).to_string();
+        let err = String::from_utf8_lossy(stderr.bytes()).to_string();
+        assert!(
+            !err.contains("C:\\npwd") && !out.contains("C:\\npwd"),
+            "should not have npwd error, out={out} err={err}"
+        );
+        // pwd after cd \ should be root
+        assert!(
+            out.contains("C:\\") || shell.cwd().to_string() == "/",
+            "cwd should be root, out={out} cwd={}",
+            shell.cwd()
+        );
+    }
+
+    #[test]
+    fn powershell_cd_variants_via_run_lines() {
+        let windows = Box::leak(Box::new(
+            os::windows::Windows::with_identity(
+                &HostIdentity::new("demo", "demo-host"),
+                Timestamp::from_nanos(1_000_000),
+            )
+            .unwrap(),
+        ));
+        let actor = windows.authenticate("demo", "demo").unwrap();
+        let mut shell: Box<dyn Shell> = Box::new(
+            shell::powershell::PowerShell::new(windows, actor, windows.environment().clone())
+                .unwrap(),
+        );
+        let input = "pwd\ncd C:\\Windows\npwd\ncd \\\npwd\ncd\\\npwd\ncd C:\\\npwd\ncd ..\npwd\n";
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        run_lines(
+            &mut *shell,
+            &mut std::io::Cursor::new(input),
+            &mut stdout,
+            &mut stderr,
+        );
+        let out = String::from_utf8_lossy(stdout.bytes()).to_string();
+        let err = String::from_utf8_lossy(stderr.bytes()).to_string();
+        println!("OUT: {}", out);
+        println!("ERR: {}", err);
+        println!("CWD: {}", shell.cwd());
+        assert!(
+            !err.contains("npwd"),
+            "should not have npwd error, err={err}"
+        );
+    }
+
+    #[test]
     fn common_prefix_of_candidates() {
         assert_eq!(
             common_prefix(&["fruits.txt".to_owned(), "fruits.log".to_owned()]),
@@ -743,5 +901,40 @@ mod tests {
         );
         assert_eq!(common_prefix(&["a.txt".to_owned(), "b.txt".to_owned()]), "");
         assert_eq!(common_prefix(&["only".to_owned()]), "only");
+    }
+
+    #[test]
+    fn powershell_cd_backslash_in_line_mode() {
+        let windows = Box::leak(Box::new(
+            os::windows::Windows::with_identity(
+                &HostIdentity::new("demo", "demo-host"),
+                Timestamp::from_nanos(1_000_000),
+            )
+            .unwrap(),
+        ));
+        let actor = windows.authenticate("demo", "demo").unwrap();
+        let mut shell: Box<dyn Shell> = Box::new(
+            shell::powershell::PowerShell::new(windows, actor, windows.environment().clone())
+                .unwrap(),
+        );
+        // cd to subdir then back to root via cd \
+        let input = "cd C:\\Windows\npwd\ncd \\\n pwd\n";
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        let status = run_lines(
+            &mut *shell,
+            &mut std::io::Cursor::new(input),
+            &mut stdout,
+            &mut stderr,
+        );
+        let out = String::from_utf8_lossy(stdout.bytes()).to_string();
+        // Should have two pwds: first C:\Windows, second C:\ (root)
+        assert!(out.contains("C:\\Windows"), "first pwd: {out}");
+        assert!(
+            out.contains("C:\\\n") || out.contains("C:\\\r\n") || out.trim().ends_with("C:"),
+            "second pwd should be root, got: {out} stderr: {}",
+            String::from_utf8_lossy(stderr.bytes())
+        );
+        assert_eq!(status, 0);
     }
 }

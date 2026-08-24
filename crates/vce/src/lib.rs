@@ -5,19 +5,137 @@
 //! machinery as a library lets applications built on VCE (for example the
 //! CyberRange game) boot and run the same machine the `vce` binary runs,
 //! with their own seeding and observation around it.
+//!
+//! [`Session`] is the one way to run a machine: it constructs the shell
+//! for a booted OS and drives it interactively or in line mode. The `vce`
+//! binary and every application share this single path, so a session
+//! behaves identically everywhere.
 
 pub mod host;
+pub mod login_screen;
 pub mod repl;
 
 use os::Credentials;
 use os::unix::unix_os::UnixOs;
 use os::windows::Windows;
+use shell::Shell;
+use shell::bash::Bash;
+use shell::cmd::Cmd;
+use shell::powershell::PowerShell;
+use shell::zsh::Zsh;
+
+/// Which shell a session runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellChoice {
+    /// The Bash-flavored shell.
+    Bash,
+    /// The Zsh-flavored shell.
+    Zsh,
+    /// The PowerShell shell (Windows).
+    PowerShell,
+    /// The cmd shell (Windows Command Prompt).
+    Cmd,
+}
+
+/// A running shell session against a booted OS.
+///
+/// Construct one with [`Session::unix`] or [`Session::windows`], then run
+/// it with [`Session::run_interactive`] (the virtual terminal) or
+/// [`Session::run_line`] (scripted standard input).
+pub struct Session<'os> {
+    shell: Box<dyn Shell + 'os>,
+}
+
+impl<'os> Session<'os> {
+    /// Builds a Unix session: a shell over the given credentials.
+    ///
+    /// The shell choice is the caller's (typically
+    /// [`Session::default_choice`], the account's login shell).
+    pub fn unix(
+        unix: &'os UnixOs,
+        credentials: Credentials,
+        choice: ShellChoice,
+    ) -> Result<Self, String> {
+        let shell: Box<dyn Shell + 'os> = match choice {
+            ShellChoice::Bash => Box::new(
+                Bash::new(unix, credentials).map_err(|error| format!("shell failed: {error}"))?,
+            ),
+            ShellChoice::Zsh => Box::new(
+                Zsh::new(unix, credentials).map_err(|error| format!("shell failed: {error}"))?,
+            ),
+            other => {
+                return Err(format!(
+                    "shell {other:?} is not available on Unix (bash, zsh)"
+                ));
+            }
+        };
+        Ok(Self { shell })
+    }
+
+    /// Builds a Windows session: a PowerShell or cmd over the authenticated
+    /// account.
+    pub fn windows(
+        windows: &'os Windows,
+        actor: engine::ActorId,
+        choice: ShellChoice,
+    ) -> Result<Self, String> {
+        let shell: Box<dyn Shell + 'os> = match choice {
+            ShellChoice::PowerShell => Box::new(
+                PowerShell::new(windows, actor, windows.environment().clone())
+                    .map_err(|error| format!("shell failed: {error}"))?,
+            ),
+            ShellChoice::Cmd => Box::new(
+                Cmd::new(windows, actor, windows.environment().clone())
+                    .map_err(|error| format!("shell failed: {error}"))?,
+            ),
+            other => {
+                return Err(format!(
+                    "--os windows only supports --shell powershell or --shell cmd (requested: {other:?})"
+                ));
+            }
+        };
+        Ok(Self { shell })
+    }
+
+    /// The shell a Unix account's login shell declares (`/bin/zsh` on
+    /// macOS, `/bin/bash` on Linux by default).
+    pub fn default_choice(credentials: &Credentials) -> ShellChoice {
+        if credentials.user().shell().ends_with("/zsh") {
+            ShellChoice::Zsh
+        } else {
+            ShellChoice::Bash
+        }
+    }
+
+    /// The default shell of a Windows session: PowerShell, as on a real
+    /// modern system (cmd remains launchable with `--shell cmd`).
+    pub const fn default_windows_choice() -> ShellChoice {
+        ShellChoice::PowerShell
+    }
+
+    /// Runs the session interactively: the virtual terminal rendered onto
+    /// the host console. Returns the session exit status.
+    pub fn run_interactive(self) -> i32 {
+        let mut session = repl::InteractiveSession::new(self.shell);
+        session.run()
+    }
+
+    /// Runs the session in line mode: commands read from `input`, output
+    /// to the host's stdout/stderr. Returns the session exit status.
+    pub fn run_line<R: std::io::Read + Send + Sync>(mut self, input: &mut R) -> i32 {
+        repl::run_line_mode(&mut *self.shell, input)
+    }
+}
 
 /// Authenticates the standard user on a Unix OS (password equals the user
-/// name, the default account convention).
+/// name, the default account convention). The attempt lands in the login
+/// records either way, like every other path into the machine.
 pub fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, os::OsError> {
-    unix.users()
-        .authenticate(user_name, user_name, unix.groups())
+    let result = unix
+        .users()
+        .authenticate(user_name, user_name, unix.groups());
+    unix.record_login_attempt(user_name, result.is_ok());
+    result
 }
 
 /// Authenticates a Windows logon.
@@ -64,7 +182,14 @@ pub fn prompt_password(prompt: &str) -> String {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut password = String::new();
-    while let Ok(Event::Key(key)) = event::read() {
+    // Only keys reach the buffer; resizes and focus events are ignored
+    // (ending the loop here would end the whole logon).
+    loop {
+        let key = match event::read() {
+            Ok(Event::Key(key)) => key,
+            Ok(_) => continue,
+            Err(_) => break,
+        };
         match key.code {
             KeyCode::Enter => break,
             KeyCode::Backspace => {

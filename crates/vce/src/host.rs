@@ -1,8 +1,8 @@
 //! The host terminal adapter.
 //!
-//! This is the piece the spec's Phase 6 spike asks for: a host adapter that
-//! renders the pure-state [`TerminalModel`] onto a real host terminal and
-//! translates host key events into virtual [`KeyEvent`]s.
+//! The host terminal adapter: renders the pure-state [`TerminalModel`] onto
+//! a real host terminal and translates host key events into virtual
+//! [`KeyEvent`]s.
 //!
 //! The virtual terminal is never implemented by clearing and reprinting: the
 //! model holds the screen state, and the host adapter only repaints the
@@ -17,8 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent as CrosstermKeyEvent, KeyModifiers};
+use engine::io::{InputMode, Key, KeyEvent, Size, Terminal};
 use terminal::key::KeyEventParser;
-use terminal::{Color, InputMode, Key, KeyEvent, Size, Style, Terminal, TerminalModel};
+use terminal::{Color, Style, TerminalModel};
 
 /// A [`Terminal`] implementation backed by a shared virtual terminal model.
 ///
@@ -54,7 +55,7 @@ impl Terminal for HostTerminal {
             if let Some(key) = self.model.lock().expect("model lock poisoned").next_key() {
                 return Some(key);
             }
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(KEY_POLL);
         }
     }
 
@@ -132,6 +133,9 @@ impl engine::Output for TerminalOutput {
 /// arrives, like a real terminal wait.
 pub struct TerminalInput {
     model: Arc<Mutex<TerminalModel>>,
+    /// Encoded bytes not yet delivered because the caller's buffer was
+    /// smaller than the key sequence that produced them.
+    pending: Vec<u8>,
 }
 
 impl TerminalInput {
@@ -139,6 +143,7 @@ impl TerminalInput {
     pub fn new(terminal: &HostTerminal) -> Self {
         Self {
             model: Arc::clone(terminal.model()),
+            pending: Vec::new(),
         }
     }
 }
@@ -148,6 +153,14 @@ impl engine::Input for TerminalInput {
         if buffer.is_empty() {
             return Ok(0);
         }
+        // Deliver any carried-over bytes before reading fresh keys, so no
+        // part of a key sequence is ever dropped.
+        if !self.pending.is_empty() {
+            let count = buffer.len().min(self.pending.len());
+            buffer[..count].copy_from_slice(&self.pending[..count]);
+            self.pending.drain(..count);
+            return Ok(count);
+        }
         let mut bytes: Vec<u8> = Vec::new();
         while bytes.is_empty() {
             let key = {
@@ -155,22 +168,22 @@ impl engine::Input for TerminalInput {
                 model.next_key()
             };
             let Some(key) = key else {
-                std::thread::sleep(std::time::Duration::from_millis(4));
+                thread::sleep(KEY_POLL);
                 continue;
             };
             match key.key {
-                terminal::Key::Character if !key.ctrl && !key.alt => {
+                Key::Character if !key.ctrl && !key.alt => {
                     if let Some(character) = key.character {
                         let mut encoded = [0u8; 4];
                         bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
                     }
                 }
-                terminal::Key::Enter => bytes.push(b'\n'),
-                terminal::Key::Backspace => bytes.push(0x7f),
-                terminal::Key::Tab => bytes.push(b'\t'),
-                terminal::Key::Escape => bytes.push(0x1b),
-                terminal::Key::Character if key.ctrl && key.character == Some('d') => return Ok(0),
-                terminal::Key::Character if key.ctrl && key.character == Some('c') => {
+                Key::Enter => bytes.push(b'\n'),
+                Key::Backspace => bytes.push(0x7f),
+                Key::Tab => bytes.push(b'\t'),
+                Key::Escape => bytes.push(0x1b),
+                Key::Character if key.ctrl && key.character == Some('d') => return Ok(0),
+                Key::Character if key.ctrl && key.character == Some('c') => {
                     bytes.push(0x03);
                 }
                 _ => {}
@@ -178,6 +191,9 @@ impl engine::Input for TerminalInput {
         }
         let count = bytes.len().min(buffer.len());
         buffer[..count].copy_from_slice(&bytes[..count]);
+        // A sequence longer than the caller's buffer carries over; it is
+        // delivered by the next read.
+        self.pending.extend_from_slice(&bytes[count..]);
         Ok(count)
     }
 }
@@ -294,6 +310,9 @@ const RENDER_POLL: Duration = Duration::from_millis(16);
 /// The interval between host-size re-checks.
 const SIZE_CHECK_POLL: Duration = Duration::from_millis(250);
 
+/// How long a key consumer sleeps while the model's key queue is empty.
+const KEY_POLL: Duration = Duration::from_millis(4);
+
 /// Spawns a render watcher that repaints the host screen while a command is
 /// running.
 ///
@@ -339,8 +358,8 @@ pub fn spawn_render_watcher(
                         model.lock().expect("model lock poisoned").resize(size);
                         // Repaint right away so the resized frame appears
                         // even while the shell is idle.
-                        let mut version = last_version.lock().expect("version lock poisoned");
                         let model = model.lock().expect("model lock poisoned");
+                        let mut version = last_version.lock().expect("version lock poisoned");
                         if model.version() != *version
                             && let Ok(mut host) = host_lock.try_lock()
                         {
@@ -351,8 +370,8 @@ pub fn spawn_render_watcher(
                 }
             }
             if in_command.load(Ordering::Relaxed) {
-                let mut version = last_version.lock().expect("version lock poisoned");
                 let model = model.lock().expect("model lock poisoned");
+                let mut version = last_version.lock().expect("version lock poisoned");
                 if model.version() != *version
                     && let Ok(mut host) = host_lock.try_lock()
                 {
@@ -406,6 +425,27 @@ pub fn spawn_key_reader(
                         KeyDestination::Prompt
                     };
                     forward_key(crossterm_key, &mut parser, destination, &model, &key_sender);
+                }
+                Event::Mouse(mouse) => {
+                    // Scroll wheel/trackpad gestures while a pager like `man`
+                    // is running. Outside a command the shell prompt handles
+                    // ArrowUp/Down as history navigation, so wheel there would
+                    // unexpectedly cycle history — ignore it at the prompt and
+                    // only forward during a command.
+                    let destination = if in_command_flag.load(Ordering::Relaxed) {
+                        KeyDestination::Command
+                    } else {
+                        continue;
+                    };
+                    use crossterm::event::MouseEventKind;
+                    let scroll_key = match mouse.kind {
+                        MouseEventKind::ScrollUp => Some(Key::ArrowUp),
+                        MouseEventKind::ScrollDown => Some(Key::ArrowDown),
+                        _ => None,
+                    };
+                    if let Some(key) = scroll_key {
+                        route_event(KeyEvent::special(key), destination, &model, &key_sender);
+                    }
                 }
                 // crossterm reports Resize(width, height).
                 Event::Resize(cols, rows) => {
@@ -481,9 +521,16 @@ fn crossterm_key_bytes(key: &CrosstermKeyEvent) -> Vec<u8> {
                     vec![ch as u8]
                 }
             } else if alt {
-                vec![0x1b, ch as u8]
+                // Alt+character is ESC followed by the character, encoded
+                // as UTF-8 (a real terminal sends the full bytes).
+                let mut sequence = vec![0x1b];
+                let mut encoded = [0u8; 4];
+                sequence.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+                sequence
             } else {
-                vec![ch as u8]
+                let mut encoded = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+                vec![bytes[0], bytes[1], bytes[2], bytes[3]][..bytes.len()].to_vec()
             }
         }
         KeyCode::Enter => vec![b'\n'],
