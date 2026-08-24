@@ -53,6 +53,10 @@ pub enum Error {
     #[error("object {0} cannot be copied into itself or one of its descendants")]
     CyclicCopy(ObjectId),
 
+    /// Resolving a symbolic link exceeded the depth cap (a loop).
+    #[error("too many levels of symbolic links: {0}")]
+    SymlinkLoop(String),
+
     /// The object still has a parent; detach it before attaching elsewhere.
     #[error("object {0} is already attached")]
     AttachedObject(ObjectId),

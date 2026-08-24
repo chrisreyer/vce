@@ -2,15 +2,12 @@
 //!
 //! On a real systemd system, a unit's entire visible world is three file
 //! facts: its definition under `/lib/systemd/system` (carrying the
-//! description), an entry in `/etc/systemd/system/multi-user.target.wants`
-//! when it is enabled, and its run state under `/run/systemd`. There is no
-//! separate service object: [`ServiceState`] reads and writes those files
-//! through the Engine, so `ls /etc/systemd/system/multi-user.target.wants`
-//! shows exactly what `systemctl is-enabled` reports.
-//!
-//! The engine has no symlink object yet, so wants entries are plain marker
-//! files named `<unit>.service`; they become symlinks when the engine
-//! grows them.
+//! description), a symlink in
+//! `/etc/systemd/system/multi-user.target.wants` when it is enabled, and
+//! its run state under `/run/systemd`. There is no separate service
+//! object: [`ServiceState`] reads and writes those files through the
+//! Engine, so `ls -l /etc/systemd/system/multi-user.target.wants` shows
+//! exactly what `systemctl is-enabled` reports.
 
 use engine::{ActorId, Engine};
 
@@ -116,11 +113,26 @@ impl<'a> ServiceState<'a> {
             None => false,
         };
         if start_type == "enabled" && !exists {
-            write_root_file(self.engine, actor, &path, "")?;
+            // A wants entry is a symbolic link to the unit definition,
+            // exactly as `systemctl enable` creates it on a real system:
+            // `ls -l /etc/systemd/system/multi-user.target.wants` shows
+            // the links, and removing one disables the unit.
+            let wants_path = path.as_ref().expect("wants path above");
+            let parent_path = wants_path
+                .parent()
+                .expect("wants entry has a parent")
+                .clone();
+            let parent = self.engine.lookup(actor, &parent_path)?;
+            let entry = engine::Name::new(wants_path.name().expect("wants entry has a name"))?;
+            let target = self.unit_path(name).expect("unit path above");
+            self.engine
+                .create_symlink(actor, parent, entry, target.to_string())?;
         } else if start_type != "enabled"
             && let Some(path) = path
-            && let Ok(object) = self.engine.lookup(actor, &path)
+            && let Ok(object) = self.engine.lookup_no_follow(actor, &path)
         {
+            // Disabling removes the wants *link*, never the unit
+            // definition it points at.
             self.engine.delete(actor, object)?;
         }
         Ok(())

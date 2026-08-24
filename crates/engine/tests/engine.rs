@@ -821,3 +821,142 @@ fn suspension_does_not_leak_when_the_closure_panics() {
     engine.advance_time(Duration::from_secs(1));
     assert_eq!(engine.time(), Timestamp::from_nanos(1_000_000_000));
 }
+
+// ----------------------------------------------------------------------
+// Symbolic links
+// ----------------------------------------------------------------------
+
+#[test]
+fn lookup_follows_symlinks_to_their_targets() {
+    let engine = new_engine();
+    let root = engine.root();
+    let private = engine
+        .create_directory(None, root, name("private"))
+        .unwrap();
+    let etc = engine.create_directory(None, private, name("etc")).unwrap();
+    engine
+        .create_file(None, etc, name("hosts"), Some(b"127.0.0.1".to_vec()))
+        .unwrap();
+
+    engine
+        .create_symlink(None, root, name("etc"), "/private/etc".to_owned())
+        .unwrap();
+
+    let hosts = engine.lookup(None, &"/etc/hosts".parse().unwrap()).unwrap();
+    assert_eq!(
+        engine.read(None, hosts).unwrap(),
+        Some(b"127.0.0.1".to_vec()),
+        "reading through the link reaches the target"
+    );
+    let resolved_etc = engine.lookup(None, &"/etc".parse().unwrap()).unwrap();
+    assert_eq!(
+        resolved_etc, etc,
+        "the final component follows too (stat semantics)"
+    );
+    assert_eq!(engine.children(None, resolved_etc).unwrap().len(), 1);
+}
+
+#[test]
+fn relative_symlinks_resolve_against_the_link_parent() {
+    let engine = new_engine();
+    let root = engine.root();
+    let a = engine.create_directory(None, root, name("a")).unwrap();
+    engine
+        .create_file(None, a, name("f"), Some(vec![1]))
+        .unwrap();
+    engine
+        .create_symlink(None, a, name("link"), "f".to_owned())
+        .unwrap();
+
+    let object = engine.lookup(None, &"/a/link".parse().unwrap()).unwrap();
+    assert_eq!(engine.read(None, object).unwrap(), Some(vec![1]));
+}
+
+#[test]
+fn symlink_loops_fail_with_the_depth_error() {
+    let engine = new_engine();
+    let root = engine.root();
+    let a = engine.create_directory(None, root, name("a")).unwrap();
+    engine
+        .create_symlink(None, a, name("loop"), "/a/loop".to_owned())
+        .unwrap();
+
+    assert!(matches!(
+        engine.lookup(None, &"/a/loop".parse().unwrap()),
+        Err(Error::SymlinkLoop(_))
+    ));
+}
+
+#[test]
+fn symlink_operations_follow_stat_semantics() {
+    let engine = new_engine();
+    let root = engine.root();
+    let d = engine.create_directory(None, root, name("d")).unwrap();
+    let target = engine
+        .create_file(None, d, name("f"), Some(vec![1, 2]))
+        .unwrap();
+    let link = engine
+        .create_symlink(None, root, name("link"), "/d/f".to_owned())
+        .unwrap();
+
+    // The link object itself: read_link reports the target text and
+    // is_link is true.
+    assert_eq!(
+        engine.read_link(None, link).unwrap(),
+        Some("/d/f".to_owned())
+    );
+    assert!(engine.is_link(None, link).unwrap());
+    // stat-style operations follow: size reports the target's size.
+    assert_eq!(engine.size(None, link).unwrap(), 2);
+    // stat-style operations follow.
+    assert_eq!(engine.size(None, target).unwrap(), 2);
+    assert_eq!(engine.read(None, link).unwrap(), Some(vec![1, 2]));
+    engine.write(None, link, vec![3]).unwrap();
+    assert_eq!(engine.read(None, target).unwrap(), Some(vec![3]));
+    engine.append(None, link, vec![4]).unwrap();
+    assert_eq!(engine.read(None, target).unwrap(), Some(vec![3, 4]));
+    engine.touch(None, link).unwrap();
+    // lstat-style: lookup_no_follow returns the link itself.
+    assert_eq!(
+        engine
+            .lookup_no_follow(None, &"/link".parse().unwrap())
+            .unwrap(),
+        link
+    );
+    assert!(!engine.is_link(None, target).unwrap());
+}
+
+#[test]
+fn deleting_a_symlink_removes_the_link_not_the_target() {
+    let engine = new_engine();
+    let root = engine.root();
+    let d = engine.create_directory(None, root, name("d")).unwrap();
+    let _target = engine
+        .create_file(None, d, name("f"), Some(vec![1]))
+        .unwrap();
+    let link = engine
+        .create_symlink(None, root, name("link"), "/d/f".to_owned())
+        .unwrap();
+
+    engine.delete(None, link).unwrap();
+    assert!(engine.lookup(None, &"/link".parse().unwrap()).is_err());
+    assert!(engine.lookup(None, &"/d/f".parse().unwrap()).is_ok());
+}
+
+#[test]
+fn resolve_links_walks_a_chain_of_links() {
+    let engine = new_engine();
+    let root = engine.root();
+    let target = engine
+        .create_file(None, root, name("f"), Some(vec![1]))
+        .unwrap();
+    let _link = engine
+        .create_symlink(None, root, name("one"), "/f".to_owned())
+        .unwrap();
+    let link_two = engine
+        .create_symlink(None, root, name("two"), "/one".to_owned())
+        .unwrap();
+
+    assert_eq!(engine.resolve_links(link_two).unwrap(), target);
+    assert_eq!(engine.resolve_links(target).unwrap(), target);
+}

@@ -115,18 +115,20 @@ pub(crate) fn ensure_directory_chain(
     options: &CreateOptions,
 ) -> Result<ObjectId, OsError> {
     let mut current = engine.root();
+    let mut current_path = VirtualPath::root();
     for segment in path.segments() {
         let name = Name::new(segment)?;
-        let children = engine.children(actor, current)?;
-        let next = children.into_iter().find(|child| {
-            engine
-                .metadata(actor, *child)
-                .is_ok_and(|metadata| metadata.name().as_str() == segment)
-        });
-        current = match next {
-            Some(child) => child,
-            None => engine.create_directory_with_options(actor, current, name, options.clone())?,
-        };
+        current_path = current_path.join(&name);
+        // `lookup` resolves any symlink in the chain, exactly like the
+        // kernel's path resolution; a missing component is created.
+        match engine.lookup(actor, &current_path) {
+            Ok(object) => current = object,
+            Err(engine::Error::PathNotFound(_)) | Err(engine::Error::ObjectNotFound(_)) => {
+                current =
+                    engine.create_directory_with_options(actor, current, name, options.clone())?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(current)
 }

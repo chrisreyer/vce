@@ -35,6 +35,8 @@ impl ObjectData {
             } => u64::try_from(content.len()).unwrap_or(u64::MAX),
             ObjectKind::File { content: None } => self.metadata.declared_size().unwrap_or(0),
             ObjectKind::Directory => 0,
+            // A link's size is its target text, like `stat` on a real link.
+            ObjectKind::Symlink { target } => u64::try_from(target.len()).unwrap_or(u64::MAX),
         }
     }
 }

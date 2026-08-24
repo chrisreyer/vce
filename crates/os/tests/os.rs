@@ -267,6 +267,93 @@ fn macos_fresh_state_matches_a_real_machine() {
 }
 
 #[test]
+fn macos_top_level_links_point_into_private() {
+    // A real macOS: /etc, /tmp, and /var are symbolic links into
+    // /private, and everything through them resolves.
+    let macos = macos();
+    let unix = macos.unix();
+    let engine = unix.engine();
+    let actor = Some(os::unix::user::UserId::ROOT.actor_id());
+
+    for (link, target) in [
+        ("/etc", "/private/etc"),
+        ("/tmp", "/private/tmp"),
+        ("/var", "/private/var"),
+    ] {
+        let link_path: engine::VirtualPath = link.parse().unwrap();
+        let target_path: engine::VirtualPath = target.parse().unwrap();
+        let linked = engine.lookup(actor, &link_path).unwrap();
+        let target_object = engine.lookup(actor, &target_path).unwrap();
+        assert_eq!(linked, target_object, "{link} resolves to {target}");
+        let no_follow = engine.lookup_no_follow(actor, &link_path).unwrap();
+        assert!(
+            engine.is_link(actor, no_follow).unwrap(),
+            "{link} is a symbolic link"
+        );
+        assert_eq!(
+            engine.read_link(actor, no_follow).unwrap(),
+            Some(target.to_owned())
+        );
+    }
+
+    // Files through the links read like the real machine.
+    let hosts = read_root_macos(&macos, "/etc/hosts");
+    assert!(hosts.contains("127.0.0.1\tlocalhost"));
+    assert!(
+        unix.engine()
+            .lookup(actor, &"/var/log/audit.log".parse().unwrap())
+            .is_ok(),
+        "the audit log resolves through /var"
+    );
+}
+
+#[test]
+fn systemd_wants_entries_are_symlinks_to_the_unit_definitions() {
+    let linux = linux();
+    let unix = linux.unix();
+    let engine = unix.engine();
+    let actor = Some(os::unix::user::UserId::ROOT.actor_id());
+
+    let services = unix.service_state().unwrap();
+    services
+        .install_unit(actor, "testlink", "A test unit", "inactive", true)
+        .unwrap();
+
+    let wants: engine::VirtualPath = "/etc/systemd/system/multi-user.target.wants/testlink.service"
+        .parse()
+        .unwrap();
+    let entry = engine.lookup_no_follow(actor, &wants).unwrap();
+    assert!(
+        engine.is_link(actor, entry).unwrap(),
+        "systemctl enable creates a symlink, like real systemd"
+    );
+    assert_eq!(
+        engine.read_link(actor, entry).unwrap(),
+        Some("/lib/systemd/system/testlink.service".to_owned())
+    );
+    let definition = engine
+        .lookup(
+            actor,
+            &"/lib/systemd/system/testlink.service".parse().unwrap(),
+        )
+        .unwrap();
+    assert!(engine.read(actor, definition).unwrap().is_some());
+    // Disabling removes the link, not the definition.
+    services
+        .set_start_type(actor, "testlink", "disabled")
+        .unwrap();
+    assert!(engine.lookup(actor, &wants).is_err());
+    assert!(
+        engine
+            .lookup(
+                actor,
+                &"/lib/systemd/system/testlink.service".parse().unwrap()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn etc_files_are_real_views_of_the_databases() {
     let linux = linux();
     let passwd = read_as_root(&linux, "/etc/passwd");

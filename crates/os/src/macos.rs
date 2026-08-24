@@ -658,30 +658,47 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
         system_dir("/usr/libexec/ApplicationFirewall"),
         system_dir("/usr/local"),
         system_dir("/usr/local/bin"),
-        system_dir("/etc"),
+        // The real home of the top-level links: `/private/etc`,
+        // `/private/tmp`, and `/private/var` hold what `/etc`, `/tmp`, and
+        // `/var` point at — the layout a real macOS ships, where the
+        // links are declared after their targets.
+        system_dir("/private"),
+        system_dir("/private/etc"),
+        Entry::directory("/private/tmp", FileMode::DIR_1777, "root", "wheel"),
+        system_dir("/private/var"),
+        system_dir("/private/var/db"),
+        system_dir("/private/var/log"),
+        Entry::directory("/private/var/tmp", FileMode::DIR_1777, "root", "wheel"),
         // The account file is static on macOS: the note header and the
         // system accounts, consulted only in single-user mode. Interactive
         // accounts live in Open Directory (`dscl`), never here. There is
         // no `/etc/shadow` on macOS — authentication is the directory
         // service's.
-        system_file("/etc/passwd", PASSWD_FILE),
+        system_file("/private/etc/passwd", PASSWD_FILE),
         // The group file is static too, like `/etc/passwd`: the note
         // header and the system groups. Memberships live in the directory
         // service (`dscl`).
-        system_file("/etc/group", GROUP_FILE),
+        system_file("/private/etc/group", GROUP_FILE),
         system_file(
-            "/etc/hosts",
+            "/private/etc/hosts",
             "##\n# Host Database\n#\n# localhost is used to configure the loopback interface\n# when the system is booting.  Do not change this entry.\n##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1\tlocalhost\n",
         ),
-        system_file("/etc/resolv.conf", "nameserver 127.0.0.1\n"),
-        Entry::directory("/tmp", FileMode::DIR_1777, "root", "wheel"),
+        system_file("/private/etc/resolv.conf", "nameserver 127.0.0.1\n"),
+        // System-wide shell startup files, like a real macOS:
+        // every interactive session sources these before the prompt.
+        system_file(
+            "/private/etc/zshrc",
+            "# System-wide profile for interactive zsh(1) shells (virtual).\n             # Keep command history in the home directory, like macOS.\n             HISTFILE=$HOME/.zsh_history\n             HISTSIZE=2000\n             SAVEHIST=1000\n",
+        ),
+        system_file(
+            "/private/etc/bashrc",
+            "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n             PS1='\\h:\\W \\u\\$ '\n",
+        ),
+        // The top-level links, exactly as a real macOS has them.
+        Entry::symlink("/etc", "/private/etc"),
+        Entry::symlink("/tmp", "/private/tmp"),
+        Entry::symlink("/var", "/private/var"),
         Entry::file("/dev/null", FileMode::new(0o666), "root", "wheel", ""),
-        system_dir("/var"),
-        system_dir("/var/db"),
-        system_dir("/var/log"),
-        Entry::directory("/var/tmp", FileMode::DIR_1777, "root", "wheel"),
-        system_dir("/private"),
-        system_dir("/private/etc"),
         system_dir("/usr/share"),
         Entry::directory(
             "/Library/Application Support",
@@ -691,16 +708,6 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
         ),
         system_dir("/System/Applications"),
         system_dir("/cores"),
-        // System-wide shell startup files, like a real macOS:
-        // every interactive session sources these before the prompt.
-        system_file(
-            "/etc/zshrc",
-            "# System-wide profile for interactive zsh(1) shells (virtual).\n             # Keep command history in the home directory, like macOS.\n             HISTFILE=$HOME/.zsh_history\n             HISTSIZE=2000\n             SAVEHIST=1000\n",
-        ),
-        system_file(
-            "/etc/bashrc",
-            "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n             PS1='\\h:\\W \\u\\$ '\n",
-        ),
     ];
     if let Some(user) = standard_user {
         entries.push(Entry::directory(
@@ -749,6 +756,7 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
             "# Default user profile (virtual).\n             alias ls='ls -G'\n             alias ll='ls -lG'\n             alias la='ls -aG'\n             alias l='ls -G'\n",
         ));
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    // Declaration order is materialization order: the `/private` targets
+    // and their content precede the top-level links that point at them.
     entries
 }

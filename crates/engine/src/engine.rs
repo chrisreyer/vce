@@ -351,6 +351,8 @@ impl Engine {
     /// The metadata of an object.
     pub fn metadata(&self, actor: Option<ActorId>, object: ObjectId) -> Result<Metadata, Error> {
         self.authorize(actor, Operation::Read, object)?;
+        // A link reports its target's metadata (`stat` semantics).
+        let object = self.resolve_links(object)?;
         let store = self.store.lock().expect("store lock poisoned");
         Ok(store
             .get(object)
@@ -380,6 +382,8 @@ impl Engine {
         directory: ObjectId,
     ) -> Result<Vec<ObjectId>, Error> {
         self.authorize(actor, Operation::Read, directory)?;
+        // A link lists its target's children.
+        let directory = self.resolve_links(directory)?;
         let store = self.store.lock().expect("store lock poisoned");
         let data = store
             .get(directory)
@@ -397,6 +401,8 @@ impl Engine {
         directory: ObjectId,
     ) -> Result<Vec<(Name, ObjectId)>, Error> {
         self.authorize(actor, Operation::Read, directory)?;
+        // A link lists its target's children.
+        let directory = self.resolve_links(directory)?;
         let store = self.store.lock().expect("store lock poisoned");
         let data = store
             .get(directory)
@@ -420,6 +426,8 @@ impl Engine {
     /// store).
     pub fn size(&self, actor: Option<ActorId>, object: ObjectId) -> Result<u64, Error> {
         self.authorize(actor, Operation::Read, object)?;
+        // A link reports its target's size (`stat` semantics).
+        let object = self.resolve_links(object)?;
         let store = self.store.lock().expect("store lock poisoned");
         Ok(store
             .get(object)
@@ -450,10 +458,208 @@ impl Engine {
     /// [`Operation::Read`]. What directory-execute means is policy — Unix
     /// maps it to the execute bit, Windows grants it by default (bypass
     /// traversal).
+    ///
+    /// Symbolic links are followed while walking, like the kernel's path
+    /// resolution: an intermediate link resolves to its target and the
+    /// walk continues there, and the final component is followed too
+    /// (`stat` semantics — the opposite of `lstat`, available through
+    /// [`Engine::lookup_no_follow`]). Link loops are bounded by the depth
+    /// cap and fail with [`Error::SymlinkLoop`].
     pub fn lookup(&self, actor: Option<ActorId>, path: &VirtualPath) -> Result<ObjectId, Error> {
+        let store = self.store.lock().expect("store lock poisoned");
+        let (object, traversed) = self.walk(&store, path)?;
+        drop(store);
+        for directory in traversed {
+            self.authorize(actor, Operation::Execute, directory)?;
+        }
+        self.authorize(actor, Operation::Read, object)?;
+        Ok(object)
+    }
+
+    /// Resolves a path, returning the final object itself when it is a
+    /// symbolic link (`lstat` semantics).
+    ///
+    /// Intermediate links are still followed; only the last component is
+    /// reported as-is, so commands that display the link (`ls -l`, `stat`)
+    /// see the link, not what it points to.
+    pub fn lookup_no_follow(
+        &self,
+        actor: Option<ActorId>,
+        path: &VirtualPath,
+    ) -> Result<ObjectId, Error> {
         let store = self.store.lock().expect("store lock poisoned");
         let mut current = store.root();
         let mut traversed = Vec::new();
+        let segments: &[String] = path.segments();
+        for (index, segment) in segments.iter().enumerate() {
+            traversed.push(current);
+            let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
+            let next = data
+                .children
+                .iter()
+                .copied()
+                .find(|child| {
+                    store
+                        .get(*child)
+                        .is_some_and(|child_data| child_data.metadata.name().as_str() == segment)
+                })
+                .ok_or_else(|| Error::PathNotFound(path.clone()))?;
+            let is_last = index + 1 == segments.len();
+            let is_link = store
+                .get(next)
+                .is_some_and(|child_data| child_data.kind.is_symlink());
+            if is_last && is_link {
+                drop(store);
+                for directory in traversed {
+                    self.authorize(actor, Operation::Execute, directory)?;
+                }
+                self.authorize(actor, Operation::Read, next)?;
+                return Ok(next);
+            }
+            current = next;
+        }
+        drop(store);
+        for directory in traversed {
+            self.authorize(actor, Operation::Execute, directory)?;
+        }
+        self.authorize(actor, Operation::Read, current)?;
+        Ok(current)
+    }
+
+    /// Creates a symbolic link: an object whose content is a target path.
+    ///
+    /// The target is stored as written and may be absolute or relative (a
+    /// relative target resolves against the link's parent). The link is
+    /// created even when the target does not exist, like `ln -s` on a real
+    /// machine. Authorized as [`Operation::Create`] against the parent.
+    pub fn create_symlink(
+        &self,
+        actor: Option<ActorId>,
+        parent: ObjectId,
+        name: Name,
+        target: String,
+    ) -> Result<ObjectId, Error> {
+        self.create(
+            actor,
+            parent,
+            name,
+            ObjectKind::Symlink { target },
+            CreateOptions::default(),
+        )
+    }
+
+    /// Returns the target text of a symbolic link.
+    ///
+    /// Returns `None` when the object is not a link.
+    pub fn read_link(
+        &self,
+        actor: Option<ActorId>,
+        object: ObjectId,
+    ) -> Result<Option<String>, Error> {
+        self.authorize(actor, Operation::Read, object)?;
+        let store = self.store.lock().expect("store lock poisoned");
+        let data = store.get(object).ok_or(Error::ObjectNotFound(object))?;
+        match &data.kind {
+            ObjectKind::Symlink { target } => Ok(Some(target.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns `true` when the object is a symbolic link.
+    pub fn is_link(&self, actor: Option<ActorId>, object: ObjectId) -> Result<bool, Error> {
+        self.authorize(actor, Operation::Read, object)?;
+        let store = self.store.lock().expect("store lock poisoned");
+        Ok(store
+            .get(object)
+            .ok_or(Error::ObjectNotFound(object))?
+            .kind
+            .is_symlink())
+    }
+
+    /// Resolves a symbolic-link chain to its final non-link object.
+    ///
+    /// Following a link's target may itself be a link; this walks the
+    /// chain to the end, bounded by the same depth cap as path resolution.
+    /// A non-link object resolves to itself.
+    pub fn resolve_links(&self, object: ObjectId) -> Result<ObjectId, Error> {
+        let store = self.store.lock().expect("store lock poisoned");
+        let mut current = object;
+        for _ in 0..=Self::MAX_SYMLINK_DEPTH {
+            let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
+            let ObjectKind::Symlink { target } = &data.kind else {
+                return Ok(current);
+            };
+            let target_path = if target.starts_with('/') {
+                target
+                    .parse()
+                    .map_err(|_| Error::InvalidPath(target.clone()))?
+            } else {
+                let mut base = Self::path_of(&store, current).unwrap_or(VirtualPath::root());
+                if let Some(parent) = base.parent() {
+                    base = parent.clone();
+                }
+                for component in target.split('/').filter(|part| !part.is_empty()) {
+                    base = base.join(
+                        &Name::new(component)
+                            .map_err(|_| Error::InvalidPath(component.to_owned()))?,
+                    );
+                }
+                base
+            };
+            current = self.walk(&store, &target_path)?.0;
+        }
+        Err(Error::SymlinkLoop(object.get().to_string()))
+    }
+
+    /// The maximum number of symbolic links followed during one path
+    /// resolution, mirroring the kernel's `ELOOP` bound.
+    const MAX_SYMLINK_DEPTH: usize = 40;
+
+    /// The absolute path of an object, by walking its parent chain to the
+    /// root.
+    fn path_of(store: &ObjectStore, object: ObjectId) -> Option<VirtualPath> {
+        let mut names = Vec::new();
+        let mut current = object;
+        loop {
+            let data = store.get(current)?;
+            if data.parent.is_none() {
+                break;
+            }
+            names.push(data.metadata.name().clone());
+            current = data.parent?;
+        }
+        let mut path = VirtualPath::root();
+        for name in names.into_iter().rev() {
+            path = path.join(&name);
+        }
+        Some(path)
+    }
+
+    /// Walks a path through the store, following symbolic links, and
+    /// returns the final object and every directory stepped through (for
+    /// the caller to authorize).
+    ///
+    /// Link resolution recurses into the target's own walk and is bounded:
+    /// a loop or chain longer than [`Engine::MAX_SYMLINK_DEPTH`] fails
+    /// with [`Error::SymlinkLoop`].
+    fn walk(
+        &self,
+        store: &ObjectStore,
+        path: &VirtualPath,
+    ) -> Result<(ObjectId, Vec<ObjectId>), Error> {
+        self.walk_at(store, path, 0)
+    }
+
+    /// The depth-tracking body of [`Engine::walk`].
+    fn walk_at(
+        &self,
+        store: &ObjectStore,
+        path: &VirtualPath,
+        depth: usize,
+    ) -> Result<(ObjectId, Vec<ObjectId>), Error> {
+        let mut current = store.root();
+        let mut traversed = Vec::new();
+        let mut current_path = VirtualPath::root();
         for segment in path.segments() {
             traversed.push(current);
             let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
@@ -467,14 +673,47 @@ impl Engine {
                         .is_some_and(|child_data| child_data.metadata.name().as_str() == segment)
                 })
                 .ok_or_else(|| Error::PathNotFound(path.clone()))?;
-            current = next;
+            current_path = current_path
+                .join(&Name::new(segment).map_err(|_| Error::InvalidPath(segment.to_owned()))?);
+            let is_link = store
+                .get(next)
+                .is_some_and(|child_data| child_data.kind.is_symlink());
+            if !is_link {
+                current = next;
+                continue;
+            }
+            if depth + 1 > Self::MAX_SYMLINK_DEPTH {
+                return Err(Error::SymlinkLoop(path.to_string()));
+            }
+            let data = store.get(next).expect("link exists");
+            let ObjectKind::Symlink { target } = &data.kind else {
+                unreachable!("checked above");
+            };
+            // The target path: the text itself when absolute, or the
+            // link's parent joined with the text when relative.
+            let target_path = if target.starts_with('/') {
+                target
+                    .parse()
+                    .map_err(|_| Error::InvalidPath(target.clone()))?
+            } else {
+                let mut base = current_path.parent().unwrap_or(VirtualPath::root()).clone();
+                for component in target.split('/').filter(|part| !part.is_empty()) {
+                    base = base.join(
+                        &Name::new(component)
+                            .map_err(|_| Error::InvalidPath(component.to_owned()))?,
+                    );
+                }
+                base
+            };
+            // Resolve the target chain (its directories join the
+            // authorization walk), then continue the original path from
+            // the resolved object.
+            let (resolved, target_traversed) = self.walk_at(store, &target_path, depth + 1)?;
+            traversed.extend(target_traversed);
+            current = resolved;
+            current_path = target_path;
         }
-        drop(store);
-        for directory in traversed {
-            self.authorize(actor, Operation::Execute, directory)?;
-        }
-        self.authorize(actor, Operation::Read, current)?;
-        Ok(current)
+        Ok((current, traversed))
     }
 
     /// Reads a file's content.
@@ -485,12 +724,15 @@ impl Engine {
     /// `MetadataChanged` events).
     pub fn read(&self, actor: Option<ActorId>, file: ObjectId) -> Result<Option<Vec<u8>>, Error> {
         self.authorize(actor, Operation::Read, file)?;
+        // A link reads its target; an unresolvable target is an error.
+        let file = self.resolve_links(file)?;
         let content = {
             let store = self.store.lock().expect("store lock poisoned");
             let data = store.get(file).ok_or(Error::ObjectNotFound(file))?;
             match &data.kind {
                 ObjectKind::File { content } => content.clone(),
                 ObjectKind::Directory => return Err(Error::NotAFile(file)),
+                ObjectKind::Symlink { .. } => unreachable!("links resolve above"),
             }
         };
         self.dispatch(ObjectEvent::new(
@@ -584,6 +826,8 @@ impl Engine {
         content: Vec<u8>,
     ) -> Result<(), Error> {
         let now = self.now();
+        // A link writes its target.
+        let file = self.resolve_links(file)?;
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
             Self::authorize_in_store(&store, &*self.policy, actor, Operation::Write, file)?;
@@ -591,6 +835,7 @@ impl Engine {
             match &mut data.kind {
                 ObjectKind::File { content: target } => *target = Some(content),
                 ObjectKind::Directory => return Err(Error::NotAFile(file)),
+                ObjectKind::Symlink { .. } => unreachable!("links resolve above"),
             }
             data.metadata.set_modified(now);
             ObjectEvent::new(EventType::ObjectWritten, file, actor, now)
@@ -610,6 +855,8 @@ impl Engine {
         content: Vec<u8>,
     ) -> Result<(), Error> {
         let now = self.now();
+        // A link appends to its target.
+        let file = self.resolve_links(file)?;
         let event = {
             let mut store = self.store.lock().expect("store lock poisoned");
             Self::authorize_in_store(&store, &*self.policy, actor, Operation::Write, file)?;
@@ -620,6 +867,7 @@ impl Engine {
                     None => *target = Some(content),
                 },
                 ObjectKind::Directory => return Err(Error::NotAFile(file)),
+                ObjectKind::Symlink { .. } => unreachable!("links resolve above"),
             }
             data.metadata.set_modified(now);
             ObjectEvent::new(EventType::ObjectWritten, file, actor, now)

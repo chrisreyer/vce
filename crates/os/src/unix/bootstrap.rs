@@ -29,6 +29,8 @@ pub enum EntryKind {
     Directory,
     /// A file; [`Entry::content`] holds its content.
     File,
+    /// A symbolic link; [`Entry::content`] holds the target path.
+    Symlink,
 }
 
 /// One entry of a boot filesystem layout.
@@ -122,6 +124,19 @@ impl Entry {
             content: Some(Cow::Owned(content)),
         }
     }
+
+    /// Declares a symbolic link: a pointer to another path, created
+    /// exactly as written (the target need not exist yet, like `ln -s`).
+    pub fn symlink(path: &str, target: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: EntryKind::Symlink,
+            mode: FileMode::new(0o777),
+            owner: "root".to_owned(),
+            group: "wheel".to_owned(),
+            content: Some(Cow::Owned(target.to_owned())),
+        }
+    }
 }
 
 /// Materializes a layout into the engine's filesystem.
@@ -185,6 +200,14 @@ pub fn materialize(
                     content,
                     options,
                 )?;
+            }
+            EntryKind::Symlink => {
+                let target = entry
+                    .content
+                    .as_ref()
+                    .map(|text| text.as_ref().to_owned())
+                    .unwrap_or_default();
+                engine.create_symlink(Some(root_actor), parent, name, target)?;
             }
         }
     }
