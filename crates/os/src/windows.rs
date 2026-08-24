@@ -16,17 +16,18 @@ use std::sync::{Arc, Mutex};
 
 use engine::{
     ActorId, AuthorizationPolicy, AuthorizationRequest, AuthorizationResult, CreateOptions,
-    DetachedNamespace, Engine, MetadataPatch, MetadataValue, ObjectId, Timestamp, VirtualClock,
-    VirtualPath,
+    DetachedNamespace, Engine, ObjectId, Timestamp, VirtualClock, VirtualPath,
 };
 
 use super::{Environment, HostIdentity, OperatingSystem, OsError};
 
 pub mod command;
 pub mod commands;
+pub mod firewall_state;
 pub mod path;
 pub mod registry;
 pub mod service_state;
+pub mod share_state;
 
 /// The RID of the built-in `Administrator` account.
 ///
@@ -479,6 +480,10 @@ const AUDIT_KEY: &str = "SECURITY/Policy/PolAdtEv";
 /// The registry value holding a group's member account names, one per line.
 const MEMBERS_VALUE: &str = "Members";
 
+/// The registry path of the SAM user store: one key per account name, the
+/// shape forensics tools and `reg query` inspect.
+const SAM_USERS_KEY: &str = "SAM/SAM/Domains/Account/Users/Names";
+
 impl Windows {
     /// Boots a Windows system at the given virtual time, mirroring the host
     /// machine's user and computer name.
@@ -538,156 +543,15 @@ impl Windows {
         // policy — the same facts a fresh install's SAM and SECURITY
         // hives carry.
         let _ = windows.seed_registry_state(&all_users);
-        // The service state model: the standard Windows services, as
-        // Engine objects in a detached namespace (OS state
-        // commands such as `sc` observe). Each object's content is its
-        // state; its metadata carries the display name, binary path, and
-        // account of the real service.
-        if let Ok(services) = windows.namespace("services") {
-            let admin = engine::ActorId::new(u64::from(ADMINISTRATOR_RID));
-            for (name, state, display, binary, account, start_type) in [
-                (
-                    "PlugPlay",
-                    "running",
-                    "auto",
-                    "Plug and Play",
-                    "C:\\Windows\\system32\\services.exe",
-                    "LocalSystem",
-                ),
-                (
-                    "Power",
-                    "running",
-                    "auto",
-                    "Power",
-                    "C:\\Windows\\system32\\services.exe",
-                    "LocalSystem",
-                ),
-                (
-                    "RpcSs",
-                    "running",
-                    "auto",
-                    "Remote Procedure Call (RPC)",
-                    "C:\\Windows\\system32\\svchost.exe -k rpcss",
-                    "LocalSystem",
-                ),
-                (
-                    "DcomLaunch",
-                    "running",
-                    "auto",
-                    "DCOM Server Process Launcher",
-                    "C:\\Windows\\system32\\svchost.exe -k DcomLaunch",
-                    "LocalSystem",
-                ),
-                (
-                    "EventLog",
-                    "running",
-                    "auto",
-                    "Windows Event Log",
-                    "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
-                    "LocalService",
-                ),
-                (
-                    "LanmanWorkstation",
-                    "running",
-                    "auto",
-                    "Workstation",
-                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
-                    "NetworkService",
-                ),
-                (
-                    "LanmanServer",
-                    "running",
-                    "auto",
-                    "Server",
-                    "C:\\Windows\\System32\\svchost.exe -k netsvcs",
-                    "LocalSystem",
-                ),
-                (
-                    "Dhcp",
-                    "running",
-                    "auto",
-                    "DHCP Client",
-                    "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
-                    "LocalService",
-                ),
-                (
-                    "Dnscache",
-                    "running",
-                    "auto",
-                    "DNS Client",
-                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
-                    "NetworkService",
-                ),
-                (
-                    "Spooler",
-                    "stopped",
-                    "auto",
-                    "Print Spooler",
-                    "C:\\Windows\\System32\\spoolsv.exe",
-                    "LocalSystem",
-                ),
-                (
-                    "W32Time",
-                    "stopped",
-                    "demand",
-                    "Windows Time",
-                    "C:\\Windows\\System32\\svchost.exe -k LocalService",
-                    "LocalService",
-                ),
-                (
-                    "TermService",
-                    "running",
-                    "demand",
-                    "Remote Desktop Services",
-                    "C:\\Windows\\System32\\svchost.exe -k NetworkService",
-                    "NetworkService",
-                ),
-            ] {
-                let object = windows.engine.create_file_with_options(
-                    Some(admin),
-                    services,
-                    engine::Name::new(name).expect("valid service name"),
-                    Some(state.as_bytes().to_vec()),
-                    engine::CreateOptions {
-                        owner: Some(admin),
-                        authorization: crate::unix::attrs::UnixAttrs {
-                            mode: crate::unix::mode::FileMode::FILE_644,
-                            gid: crate::unix::group::GroupId::ROOT,
-                        }
-                        .to_authorization(),
-                    },
-                );
-                let Ok(object) = object else {
-                    continue;
-                };
-                let _ = windows.engine.update_metadata(
-                    Some(admin),
-                    object,
-                    &MetadataPatch {
-                        extensions: [
-                            (
-                                "display_name".to_owned(),
-                                Some(MetadataValue::String(display.to_owned())),
-                            ),
-                            (
-                                "binary_path".to_owned(),
-                                Some(MetadataValue::String(binary.to_owned())),
-                            ),
-                            (
-                                "account".to_owned(),
-                                Some(MetadataValue::String(account.to_owned())),
-                            ),
-                            (
-                                "start_type".to_owned(),
-                                Some(MetadataValue::String(start_type.to_owned())),
-                            ),
-                        ]
-                        .into(),
-                        ..MetadataPatch::default()
-                    },
-                );
-            }
-        }
+        // The account database rendered into the SAM, so the accounts
+        // `net user` reports are the facts `reg query` shows.
+        let _ = windows.render_sam();
+        // The service state model: the standard Windows services, stored
+        // in the registry service database (`sc` reads and mutates these
+        // facts, and so does `reg query`). The tuples are
+        // `(name, state, start_type, display_name, image_path, account)`,
+        // the real service values.
+        let _ = windows.seed_services();
         // The registry: a detached namespace of keys (directories) and
         // values (files with a `type` extension), seeded with the standard
         // Windows entries teams inspect in a CyberPatriot image.
@@ -745,48 +609,14 @@ impl Windows {
             );
             let _ = state.set_value(admin, "HKLM", LSA_KEY, "NoLMHash", "REG_DWORD", "1");
         }
-        // The share state: the default administrative shares of
-        // a fresh install. Each share is an object with its resource path
-        // and remark as metadata; `net share` lists and mutates them.
-        if let Ok(shares) = windows.namespace("shares") {
-            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
-            for (name, resource, remark) in [
-                ("C$", "C:\\", "Default share"),
-                ("ADMIN$", "C:\\Windows", "Remote Admin"),
-                ("IPC$", "", "Remote IPC"),
-            ] {
-                if let Ok(object) = windows.engine.create_directory(
-                    admin,
-                    shares,
-                    engine::Name::new(name).expect("valid share name"),
-                ) {
-                    let _ = windows.engine.update_metadata(
-                        admin,
-                        object,
-                        &MetadataPatch {
-                            extensions: [
-                                (
-                                    "resource".to_owned(),
-                                    Some(MetadataValue::String(resource.to_owned())),
-                                ),
-                                (
-                                    "remark".to_owned(),
-                                    Some(MetadataValue::String(remark.to_owned())),
-                                ),
-                            ]
-                            .into(),
-                            ..MetadataPatch::default()
-                        },
-                    );
-                }
-            }
-        }
-        // The firewall: enabled by default, like a fresh install.
-        if let Ok(firewall) = windows.namespace("firewall") {
-            let state = crate::firewall::NamespaceState::new(&windows.engine, firewall);
-            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
-            let _ = state.set_enabled(admin, true);
-        }
+        // The share state: the default administrative shares of a fresh
+        // install, stored in the registry share table (`net share` lists
+        // and mutates them; `reg query` shows them).
+        let _ = windows.seed_shares();
+        // The firewall policy: enabled by default, like a fresh install.
+        let _ = windows
+            .firewall()
+            .and_then(|firewall| firewall.set_enabled(None, true));
         // The network state: a virtual Ethernet adapter (the VM's NIC) and
         // the standard service listeners, so `ipconfig` and
         // `netstat` report real state.
@@ -1033,9 +863,198 @@ impl Windows {
         Ok(())
     }
 
+    /// Writes the standard Windows services into the registry service
+    /// database — the facts `sc query` reports and `reg query` shows.
+    fn seed_services(&self) -> Result<(), OsError> {
+        let registry = self.registry()?;
+        let actor = Some(Self::admin_actor());
+        // `(name, state, start_type, display_name, image_path, account)`.
+        for (name, state, start_type, display, binary, account) in [
+            (
+                "PlugPlay",
+                "running",
+                "auto",
+                "Plug and Play",
+                "C:\\Windows\\system32\\services.exe",
+                "LocalSystem",
+            ),
+            (
+                "Power",
+                "running",
+                "auto",
+                "Power",
+                "C:\\Windows\\system32\\services.exe",
+                "LocalSystem",
+            ),
+            (
+                "RpcSs",
+                "running",
+                "auto",
+                "Remote Procedure Call (RPC)",
+                "C:\\Windows\\system32\\svchost.exe -k rpcss",
+                "LocalSystem",
+            ),
+            (
+                "DcomLaunch",
+                "running",
+                "auto",
+                "DCOM Server Process Launcher",
+                "C:\\Windows\\system32\\svchost.exe -k DcomLaunch",
+                "LocalSystem",
+            ),
+            (
+                "EventLog",
+                "running",
+                "auto",
+                "Windows Event Log",
+                "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
+                "LocalService",
+            ),
+            (
+                "LanmanWorkstation",
+                "running",
+                "auto",
+                "Workstation",
+                "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                "NetworkService",
+            ),
+            (
+                "LanmanServer",
+                "running",
+                "auto",
+                "Server",
+                "C:\\Windows\\System32\\svchost.exe -k netsvcs",
+                "LocalSystem",
+            ),
+            (
+                "Dhcp",
+                "running",
+                "auto",
+                "DHCP Client",
+                "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted",
+                "LocalService",
+            ),
+            (
+                "Dnscache",
+                "running",
+                "auto",
+                "DNS Client",
+                "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                "NetworkService",
+            ),
+            (
+                "Spooler",
+                "stopped",
+                "auto",
+                "Print Spooler",
+                "C:\\Windows\\System32\\spoolsv.exe",
+                "LocalSystem",
+            ),
+            (
+                "W32Time",
+                "stopped",
+                "demand",
+                "Windows Time",
+                "C:\\Windows\\System32\\svchost.exe -k LocalService",
+                "LocalService",
+            ),
+            (
+                "TermService",
+                "running",
+                "demand",
+                "Remote Desktop Services",
+                "C:\\Windows\\System32\\svchost.exe -k NetworkService",
+                "NetworkService",
+            ),
+        ] {
+            let path = format!("{}/{}", crate::windows::service_state::SERVICES_KEY, name);
+            let start = match start_type {
+                "disabled" => "0",
+                "system" => "1",
+                "auto" => "2",
+                _ => "3",
+            };
+            registry.set_value(actor, "HKLM", &path, "Start", "REG_DWORD", start)?;
+            registry.set_value(actor, "HKLM", &path, "State", "REG_SZ", state)?;
+            registry.set_value(actor, "HKLM", &path, "DisplayName", "REG_SZ", display)?;
+            registry.set_value(actor, "HKLM", &path, "ImagePath", "REG_SZ", binary)?;
+            registry.set_value(actor, "HKLM", &path, "ObjectName", "REG_SZ", account)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the default administrative shares of a fresh install into the
+    /// registry share table.
+    fn seed_shares(&self) -> Result<(), OsError> {
+        let shares = self.shares()?;
+        for (name, path, remark) in [
+            ("C$", "C:\\", "Default share"),
+            ("ADMIN$", "C:\\Windows", "Remote Admin"),
+            ("IPC$", "", "Remote IPC"),
+        ] {
+            shares.add(None, name, path, remark)?;
+        }
+        Ok(())
+    }
+
+    /// Renders the account database into the SAM registry store, so the
+    /// accounts `net user` reports are the same facts `reg query
+    /// HKLM\SAM\SAM\Domains\Account\Users\Names` shows.
+    ///
+    /// The database remains authoritative (it is the authentication
+    /// source); the SAM values are its rendered projection, exactly as the
+    /// Unix account files are rendered from the user database. Mutating
+    /// account commands re-render after every change.
+    pub fn render_sam(&self) -> Result<(), OsError> {
+        let registry = self.registry()?;
+        let actor = Some(Self::admin_actor());
+        for user in self.users.users() {
+            let path = format!("{SAM_USERS_KEY}/{}", user.name());
+            let flags = if user.enabled() { 0 } else { 2 };
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "RID",
+                "REG_DWORD",
+                &user.rid().to_string(),
+            )?;
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "UserFlags",
+                "REG_DWORD",
+                &flags.to_string(),
+            )?;
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "PasswordExpires",
+                "REG_DWORD",
+                if user.password_expires() { "1" } else { "0" },
+            )?;
+        }
+        Ok(())
+    }
+
     /// The administrator actor, used for OS-level registry maintenance.
     fn admin_actor() -> engine::ActorId {
         engine::ActorId::new(u64::from(ADMINISTRATOR_RID))
+    }
+
+    /// The authorization data of a standard Windows object.
+    ///
+    /// The Windows security model is account-gated today: the policy
+    /// allows any known account, and per-object ACLs are not enforced yet.
+    /// Objects still carry authorization data so the shape is stable when
+    /// DACLs arrive — deliberately Windows-flavored, never borrowed from
+    /// the Unix encoding.
+    pub fn object_authorization() -> engine::AuthorizationData {
+        let mut data = engine::AuthorizationData::new();
+        data.insert("windows_acl", "none");
+        data
     }
 
     /// Returns `true` when the account holds administrative rights: it is
@@ -1122,6 +1141,14 @@ impl Windows {
         Ok(true)
     }
 
+    /// The share state: the registry share table shared by `net share` and
+    /// `reg query` — where a real IT professional looks for it.
+    pub fn shares(&self) -> Result<crate::windows::share_state::ShareState<'_>, OsError> {
+        Ok(crate::windows::share_state::ShareState::new(
+            self.registry()?,
+        ))
+    }
+
     /// The registry state.
     pub fn registry(&self) -> Result<crate::windows::registry::RegistryState<'_>, OsError> {
         let namespace = self.namespace("registry")?;
@@ -1131,24 +1158,23 @@ impl Windows {
         ))
     }
 
-    /// The firewall state.
-    pub fn firewall(&self) -> Result<crate::firewall::NamespaceState<'_>, OsError> {
-        let namespace = self.namespace("firewall")?;
-        Ok(crate::firewall::NamespaceState::new(
-            &self.engine,
-            namespace,
+    /// The firewall state: the registry firewall policy shared by `netsh
+    /// advfirewall` and `reg query` — where a real IT professional looks
+    /// for it.
+    pub fn firewall(&self) -> Result<crate::windows::firewall_state::FirewallState<'_>, OsError> {
+        Ok(crate::windows::firewall_state::FirewallState::new(
+            self.registry()?,
         ))
     }
 
-    /// The service state: the `services` namespace view shared
-    /// by `sc` and `Get-Service`.
+    /// The service state: the registry service database shared by `sc`,
+    /// `Get-Service`, and `reg query` — where a real IT professional looks
+    /// for it.
     pub fn service_state(
         &self,
     ) -> Result<crate::windows::service_state::ServiceState<'_>, OsError> {
-        let namespace = self.namespace("services")?;
         Ok(crate::windows::service_state::ServiceState::new(
-            &self.engine,
-            namespace,
+            self.registry()?,
         ))
     }
 

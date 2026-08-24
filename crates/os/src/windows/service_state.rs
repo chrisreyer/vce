@@ -1,136 +1,157 @@
-//! Windows service state as Engine state.
+//! Windows service state, stored where a real IT professional looks for
+//! it: the registry service database.
 //!
-//! A service is a named unit in the OS's `services` detached namespace
-//! whose *content* is its run state, with its start type and description
-//! as metadata extensions. This module is the single description of that
-//! schema, so `sc` and `Get-Service` observe and mutate the same shape.
-//! The faithful home of this state is the registry; that conversion is
-//! pending.
+//! Every service is a key under `HKLM\SYSTEM\CurrentControlSet\Services`
+//! carrying the values real Windows keeps — `Start` (a REG_DWORD start
+//! type), `DisplayName`, `ImagePath`, `ObjectName` — plus `State`, the
+//! run state the SCM database tracks. `reg query`, `sc`, and
+//! `Get-Service` all read and mutate the same facts.
 //!
 //! The state vocabulary is per-OS domain truth: `running`/`stopped`,
 //! `auto`/`demand`/`disabled`, exactly as the real tools report it.
 
-use engine::{ActorId, Engine, MetadataPatch, MetadataValue, ObjectId};
+use engine::{ActorId, ObjectId};
 
 use crate::OsError;
+use crate::windows::registry::RegistryState;
 
-/// The metadata extension key holding a unit's start type.
-pub const START_TYPE_KEY: &str = "start_type";
+/// The registry path of the service database, below the HKLM hive.
+pub const SERVICES_KEY: &str = "SYSTEM/CurrentControlSet/Services";
 
-/// The metadata extension key holding a unit's human description.
-pub const DESCRIPTION_KEY: &str = "description";
+/// The registry value holding the run state (`running`/`stopped`).
+pub const STATE_VALUE: &str = "State";
 
-/// A view over an OS's service state.
-///
-/// The handle borrows the OS's engine and `services` namespace; the state
-/// itself lives in Engine objects.
+/// The registry value holding the start type, as a REG_DWORD.
+pub const START_VALUE: &str = "Start";
+
+/// A view over the OS's service state, backed by the registry service
+/// database.
 pub struct ServiceState<'a> {
-    engine: &'a Engine,
-    namespace: ObjectId,
+    registry: RegistryState<'a>,
 }
 
 impl<'a> ServiceState<'a> {
-    /// Creates a view over a `services` namespace.
-    pub fn new(engine: &'a Engine, namespace: ObjectId) -> Self {
-        Self { engine, namespace }
+    /// Creates a view over an OS's registry.
+    pub fn new(registry: RegistryState<'a>) -> Self {
+        Self { registry }
     }
 
-    /// Every unit in the namespace, as `(name, object)`.
-    pub fn entries(&self, actor: Option<ActorId>) -> Result<Vec<(String, ObjectId)>, OsError> {
-        Ok(self
-            .engine
-            .list(actor, self.namespace)?
-            .into_iter()
-            .map(|(name, object)| (name.as_str().to_owned(), object))
-            .collect())
+    /// The administrator actor the registry service database belongs to.
+    fn admin() -> ActorId {
+        engine::ActorId::new(u64::from(crate::windows::ADMINISTRATOR_RID))
     }
 
-    /// Finds a unit by name (case-insensitive, like the real tools).
-    pub fn find(&self, actor: Option<ActorId>, name: &str) -> Result<Option<ObjectId>, OsError> {
-        for (entry, object) in self.engine.list(actor, self.namespace)? {
-            if entry.as_str().eq_ignore_ascii_case(name) {
-                return Ok(Some(object));
+    /// Every service in the database, as `(name, key object)`.
+    pub fn entries(&self, _actor: Option<ActorId>) -> Result<Vec<(String, ObjectId)>, OsError> {
+        let admin = Some(Self::admin());
+        let Some(services) = self.registry.key(admin, "HKLM", SERVICES_KEY)? else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+        for name in self.registry.subkeys(admin, services)? {
+            let path = format!("{SERVICES_KEY}/{name}");
+            if let Some(object) = self.registry.key(admin, "HKLM", &path)? {
+                entries.push((name, object));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Finds a service's registry key by name (case-insensitive, like the
+    /// real tools).
+    pub fn find(&self, _actor: Option<ActorId>, name: &str) -> Result<Option<ObjectId>, OsError> {
+        let admin = Some(Self::admin());
+        let Some(services) = self.registry.key(admin, "HKLM", SERVICES_KEY)? else {
+            return Ok(None);
+        };
+        for subkey in self.registry.subkeys(admin, services)? {
+            if subkey.eq_ignore_ascii_case(name) {
+                let path = format!("{SERVICES_KEY}/{subkey}");
+                return self.registry.key(admin, "HKLM", &path);
             }
         }
         Ok(None)
     }
 
-    /// A unit's run state: the content of its state object.
+    /// A service's run state (`running`/`stopped`), from its `State` value.
     pub fn state(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.engine
-            .read(actor, object)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()
+        self.value(actor, object, STATE_VALUE)
     }
 
-    /// Sets a unit's run state.
+    /// Sets a service's run state.
     pub fn set_state(
         &self,
         actor: Option<ActorId>,
         object: ObjectId,
         state: &str,
     ) -> Result<(), OsError> {
-        self.engine
-            .write(actor, object, state.as_bytes().to_vec())?;
-        Ok(())
+        self.set_value(actor, object, STATE_VALUE, "REG_SZ", state)
     }
 
-    /// A unit's start type, from its metadata.
+    /// A service's start type (`disabled`/`system`/`auto`/`demand`), from
+    /// its `Start` REG_DWORD.
     pub fn start_type(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.extension(actor, object, START_TYPE_KEY)
+        match self.value(actor, object, START_VALUE).trim().parse::<u32>() {
+            Ok(0) => "disabled".to_owned(),
+            Ok(1) => "system".to_owned(),
+            Ok(2) => "auto".to_owned(),
+            Ok(3) => "demand".to_owned(),
+            _ => "auto".to_owned(),
+        }
     }
 
-    /// Sets a unit's start type.
+    /// Sets a service's start type, as its `Start` REG_DWORD.
     pub fn set_start_type(
         &self,
         actor: Option<ActorId>,
         object: ObjectId,
         start_type: &str,
     ) -> Result<(), OsError> {
-        self.patch_extension(actor, object, START_TYPE_KEY, start_type)
+        let dword = match start_type {
+            "disabled" => "0",
+            "system" => "1",
+            "auto" => "2",
+            "demand" => "3",
+            _ => return Err(OsError::InvalidPathArgument(start_type.to_owned())),
+        };
+        self.set_value(actor, object, START_VALUE, "REG_DWORD", dword)
     }
 
-    /// A unit's description, from its metadata.
-    pub fn description(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.extension(actor, object, DESCRIPTION_KEY)
+    /// A service's display name, from its `DisplayName` value.
+    pub fn display_name(&self, actor: Option<ActorId>, object: ObjectId) -> String {
+        self.value(actor, object, "DisplayName")
     }
 
-    /// Reads a metadata extension of a unit.
-    fn extension(&self, actor: Option<ActorId>, object: ObjectId, key: &str) -> String {
-        self.engine
-            .metadata(actor, object)
+    /// A service's binary path, from its `ImagePath` value.
+    pub fn binary_path(&self, actor: Option<ActorId>, object: ObjectId) -> String {
+        self.value(actor, object, "ImagePath")
+    }
+
+    /// The account a service runs as, from its `ObjectName` value.
+    pub fn account(&self, actor: Option<ActorId>, object: ObjectId) -> String {
+        self.value(actor, object, "ObjectName")
+    }
+
+    /// Reads one registry value of a service key.
+    fn value(&self, _actor: Option<ActorId>, object: ObjectId, name: &str) -> String {
+        self.registry
+            .value(Some(Self::admin()), object, name)
             .ok()
-            .and_then(|metadata| {
-                metadata
-                    .extension(key)
-                    .cloned()
-                    .and_then(|value| match value {
-                        MetadataValue::String(text) => Some(text),
-                        _ => None,
-                    })
-            })
+            .flatten()
+            .map(|value| value.data)
             .unwrap_or_default()
     }
 
-    /// Writes a metadata extension of a unit.
-    fn patch_extension(
+    /// Writes one registry value of a service key.
+    fn set_value(
         &self,
-        actor: Option<ActorId>,
+        _actor: Option<ActorId>,
         object: ObjectId,
-        key: &str,
-        value: &str,
+        name: &str,
+        value_type: &str,
+        data: &str,
     ) -> Result<(), OsError> {
-        let patch = MetadataPatch {
-            extensions: [(
-                key.to_owned(),
-                Some(MetadataValue::String(value.to_owned())),
-            )]
-            .into(),
-            ..MetadataPatch::default()
-        };
-        self.engine.update_metadata(actor, object, &patch)?;
-        Ok(())
+        self.registry
+            .set_value_at(Some(Self::admin()), object, name, value_type, data)
     }
 }

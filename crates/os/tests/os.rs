@@ -608,6 +608,108 @@ fn windows_groups_and_policy_are_registry_state() {
     assert_eq!(logon.data, "3");
 }
 
+#[test]
+fn windows_services_shares_users_and_firewall_are_registry_state() {
+    // Everything an IT professional inspects on Windows lives in the
+    // registry: services, shares, accounts, and the firewall policy.
+    let windows = Windows::with_identity(&test_identity(), BOOT_TIME).expect("Windows boots");
+    let admin = Some(engine::ActorId::new(500));
+    let registry = windows.registry().expect("registry access");
+
+    // Services: the SCM database is the registry service keys.
+    let term = registry
+        .key(
+            admin,
+            "HKLM",
+            "SYSTEM/CurrentControlSet/Services/TermService",
+        )
+        .unwrap()
+        .expect("TermService key exists");
+    let display = registry
+        .value(admin, term, "DisplayName")
+        .unwrap()
+        .expect("DisplayName exists");
+    assert_eq!(display.data, "Remote Desktop Services");
+    let start = registry
+        .value(admin, term, "Start")
+        .unwrap()
+        .expect("Start exists");
+    assert_eq!(start.data, "3", "TermService is demand start");
+    let services = windows.service_state().expect("service state");
+    let term_object = services
+        .find(None, "termService")
+        .unwrap()
+        .expect("case-insensitive find");
+    assert_eq!(
+        services.display_name(None, term_object),
+        "Remote Desktop Services"
+    );
+    assert_eq!(services.start_type(None, term_object), "demand");
+    services
+        .set_start_type(None, term_object, "disabled")
+        .unwrap();
+    let start = registry
+        .value(admin, term, "Start")
+        .unwrap()
+        .expect("Start exists");
+    assert_eq!(start.data, "0", "sc config writes the registry Start value");
+
+    // Shares: the share table is the registry share values.
+    let shares = registry
+        .key(
+            admin,
+            "HKLM",
+            "SYSTEM/CurrentControlSet/Services/LanmanServer/Shares",
+        )
+        .unwrap()
+        .expect("shares key exists");
+    let c_share = registry
+        .value(admin, shares, "C$")
+        .unwrap()
+        .expect("C$ share exists");
+    assert!(
+        c_share.data.lines().any(|line| line == "Path=C:\\"),
+        "share value carries the real Path line: {}",
+        c_share.data
+    );
+
+    // Users: the account database is rendered into the SAM registry.
+    let demo = registry
+        .key(admin, "HKLM", "SAM/SAM/Domains/Account/Users/Names/demo")
+        .unwrap()
+        .expect("demo SAM key exists");
+    let rid = registry
+        .value(admin, demo, "RID")
+        .unwrap()
+        .expect("RID exists");
+    assert_eq!(rid.data, "1001");
+
+    // Firewall: the policy is the registry EnableFirewall value.
+    let profile = registry
+        .key(
+            admin,
+            "HKLM",
+            "SYSTEM/CurrentControlSet/Services/SharedAccess/Parameters/FirewallPolicy/StandardProfile",
+        )
+        .unwrap()
+        .expect("firewall profile key exists");
+    let enabled = registry
+        .value(admin, profile, "EnableFirewall")
+        .unwrap()
+        .expect("EnableFirewall exists");
+    assert_eq!(enabled.data, "1");
+    windows
+        .firewall()
+        .unwrap()
+        .set_enabled(None, false)
+        .unwrap();
+    let enabled = registry
+        .value(admin, profile, "EnableFirewall")
+        .unwrap()
+        .expect("EnableFirewall exists");
+    assert_eq!(enabled.data, "0", "netsh writes the registry policy");
+}
+
 // ----------------------------------------------------------------------
 // Commands against real state
 // ----------------------------------------------------------------------

@@ -225,6 +225,19 @@ impl<'a> RegistryState<'a> {
         data: &str,
     ) -> Result<(), OsError> {
         let key = self.create_key(actor, hive, path)?;
+        self.set_value_at(actor, key, name, value_type, data)
+    }
+
+    /// Sets a value on an existing key object, creating the value if
+    /// needed.
+    pub fn set_value_at(
+        &self,
+        actor: Option<ActorId>,
+        key: ObjectId,
+        name: &str,
+        value_type: &str,
+        data: &str,
+    ) -> Result<(), OsError> {
         let existing = self.child(actor, key, name)?;
         let object = match existing {
             Some(object) => object,

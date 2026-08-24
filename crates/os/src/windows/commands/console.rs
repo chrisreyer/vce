@@ -140,6 +140,7 @@ impl Net {
         let _ = context
             .stdout
             .write(b"The command completed successfully.\n");
+        let _ = context.os.render_sam();
         Ok(ExitStatus::SUCCESS)
     }
 
@@ -184,6 +185,7 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
+            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if add {
@@ -207,6 +209,7 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
+            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if let Some(enabled) = active {
@@ -217,6 +220,7 @@ impl Net {
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
+            let _ = context.os.render_sam();
             return Ok(ExitStatus::SUCCESS);
         }
         if let Some(password) = password {
@@ -358,37 +362,21 @@ impl Net {
         Ok(ExitStatus::SUCCESS)
     }
 
-    /// `net share`: the share table and its mutations.
+    /// `net share`: the share table and its mutations, over the registry
+    /// share table.
     fn share(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
         let actor = Some(context.actor);
-        let engine = context.os.engine();
-        let namespace = context.os.namespace("shares")?;
-        let entries = engine.list(actor, namespace)?;
+        let shares = context.os.shares()?;
+        let entries = shares.entries(actor)?;
         let args: Vec<String> = context.argv.iter().skip(2).cloned().collect();
         let Some(argument) = args.first() else {
             let _ = context.stdout.write(
                 b"Share name   Resource                        Remark\n-------------------------------------------------------------------------------\n",
             );
-            for (name, object) in &entries {
-                let metadata = engine.metadata(actor, *object)?;
-                let text = |key: &str| {
-                    metadata
-                        .extension(key)
-                        .and_then(|value| match value {
-                            engine::MetadataValue::String(text) => Some(text.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default()
-                };
-                let _ = context.stdout.write(
-                    format!(
-                        "{:<12} {:<30} {}\n",
-                        name.as_str(),
-                        text("resource"),
-                        text("remark")
-                    )
-                    .as_bytes(),
-                );
+            for (name, resource, remark) in &entries {
+                let _ = context
+                    .stdout
+                    .write(format!("{name:<12} {resource:<30} {remark}\n").as_bytes());
             }
             let _ = context
                 .stdout
@@ -396,14 +384,14 @@ impl Net {
             return Ok(ExitStatus::SUCCESS);
         };
         if args.iter().any(|arg| arg.eq_ignore_ascii_case("/delete")) {
-            let Some((name, object)) = entries
+            let Some((name, _, _)) = entries
                 .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case(argument))
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(argument))
             else {
                 let _ = context.stderr.write(b"The share name was not found.\n");
                 return Ok(ExitStatus::FAILURE);
             };
-            engine.delete(actor, *object)?;
+            shares.remove(actor, name)?;
             let _ = context
                 .stdout
                 .write(format!("{name} was deleted successfully.\n").as_bytes());
@@ -417,7 +405,7 @@ impl Net {
         };
         if entries
             .iter()
-            .any(|(entry, _)| entry.as_str().eq_ignore_ascii_case(name))
+            .any(|(entry, _, _)| entry.eq_ignore_ascii_case(name))
         {
             let _ = context.stderr.write(b"The share name is already in use.\n");
             return Ok(ExitStatus::FAILURE);
@@ -427,27 +415,7 @@ impl Net {
             .find_map(|arg| arg.strip_prefix("/remark:"))
             .map(ToOwned::to_owned)
             .unwrap_or_default();
-        let object = engine.create_directory(
-            actor,
-            namespace,
-            engine::Name::new(name)
-                .map_err(|_| crate::error::OsError::InvalidPathArgument(name.to_owned()))?,
-        )?;
-        let patch = engine::MetadataPatch {
-            extensions: [
-                (
-                    "resource".to_owned(),
-                    Some(engine::MetadataValue::String(resource.to_owned())),
-                ),
-                (
-                    "remark".to_owned(),
-                    Some(engine::MetadataValue::String(remark)),
-                ),
-            ]
-            .into(),
-            ..engine::MetadataPatch::default()
-        };
-        engine.update_metadata(actor, object, &patch)?;
+        shares.add(actor, name, resource, &remark)?;
         let _ = context
             .stdout
             .write(b"The command completed successfully.\n");
@@ -541,27 +509,18 @@ impl Sc {
         block.push_str("        CHECKPOINT         : 0x0\n");
         block.push_str("        WAIT_HINT          : 0x0\n");
         if extended {
-            let metadata = engine.metadata(actor, object)?;
-            let string = |key: &str| {
-                metadata
-                    .extension(key)
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            };
+            let services = self.services(context)?;
             block.push_str(&format!(
                 "        BINARY_PATH_NAME     : {}\n",
-                string("binary_path")
+                services.binary_path(actor, object)
             ));
             block.push_str(&format!(
                 "        SERVICE_START_NAME   : {}\n",
-                string("account")
+                services.account(actor, object)
             ));
             block.push_str(&format!(
                 "        DISPLAY_NAME         : {}\n",
-                string("display_name")
+                services.display_name(actor, object)
             ));
             block.push_str("        DEPENDENCIES         : \n");
         }
