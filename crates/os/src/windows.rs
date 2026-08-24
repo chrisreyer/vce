@@ -209,11 +209,13 @@ fn password_digest(password: &str) -> String {
 
 /// The Windows user database.
 ///
-/// The store is deliberately opaque, like the real SAM: there is no
-/// registry or file home an IT professional reads for accounts (the SAM
-/// is ACL-protected even from administrators). Accounts are observed
-/// through the commands — `net user`, `Get-LocalUser`, `wmic useraccount`
-/// — which all read this one store.
+/// The database is the **authorization cache** of the SAM hive
+/// (`C:\Windows\System32\Config\SAM`), which is where user state lives.
+/// The policy consults this cache because `authorize` runs under the
+/// store lock and cannot read registry state; every account mutation
+/// rewrites the SAM, and the cache is loaded from it. Commands
+/// (`net user`, `Get-LocalUser`, `wmic useraccount`) surface the same
+/// facts.
 pub struct WindowsUserDatabase {
     users: Mutex<BTreeMap<u32, WindowsUser>>,
 }
@@ -462,6 +464,8 @@ pub struct Windows {
     environment: Environment,
     commands: Arc<Mutex<BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>>>,
     boot_time: Timestamp,
+    /// The name of the standard user, whose profile hive is `HKCU`.
+    standard_user: String,
     /// The cached detached namespaces.
     namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
     /// The next process id to allocate.
@@ -485,6 +489,10 @@ const AUDIT_KEY: &str = "SECURITY/Policy/PolAdtEv";
 
 /// The registry value holding a group's member account names, one per line.
 const MEMBERS_VALUE: &str = "Members";
+
+/// The registry path of the SAM user store: one key per account name, the
+/// shape forensics tools and `reg query` inspect.
+const SAM_USERS_KEY: &str = "SAM/SAM/Domains/Account/Users/Names";
 
 impl Windows {
     /// Boots a Windows system at the given virtual time, mirroring the host
@@ -537,6 +545,9 @@ impl Windows {
             environment,
             commands: Arc::new(Mutex::new(BTreeMap::new())),
             boot_time,
+            standard_user: standard_user
+                .clone()
+                .unwrap_or_else(|| "Administrator".to_owned()),
             namespaces: Mutex::new(BTreeMap::new()),
             next_pid: AtomicU32::new(1024),
         };
@@ -545,20 +556,23 @@ impl Windows {
         // policy — the same facts a fresh install's SAM and SECURITY
         // hives carry.
         let _ = windows.seed_registry_state(&all_users);
+        // The account cache rendered into the SAM hive, where user state
+        // lives on a real machine.
+        let _ = windows.render_sam();
         // The service state model: the standard Windows services, stored
         // in the registry service database (`sc` reads and mutates these
         // facts, and so does `reg query`). The tuples are
         // `(name, state, start_type, display_name, image_path, account)`,
         // the real service values.
         let _ = windows.seed_services();
-        // The registry: a detached namespace of keys (directories) and
-        // values (files with a `type` extension), seeded with the standard
-        // Windows entries teams inspect in a CyberPatriot image.
-        if let Ok(registry) = windows.namespace("registry") {
-            let state = crate::windows::registry::RegistryState::new(&windows.engine, registry);
+        // The registry hive files, seeded with the standard Windows entries
+        // teams inspect in a CyberPatriot image. The hives live in the
+        // main tree at their real paths (`C:\Windows\System32\Config`).
+        {
+            let registry = windows.registry().expect("registry view");
             let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
             let run = RUN_KEY; // the autorun key: the classic startup location
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 run,
@@ -566,7 +580,7 @@ impl Windows {
                 "REG_SZ",
                 "C:\\Program Files\\Windows Defender\\MSASCuiL.exe",
             );
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 run,
@@ -574,7 +588,7 @@ impl Windows {
                 "REG_SZ",
                 "C:\\Program Files\\Realtek\\Audio\\HDA\\RAVBg64.exe",
             );
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 POLICIES_SYSTEM_KEY,
@@ -582,7 +596,7 @@ impl Windows {
                 "REG_DWORD",
                 "1",
             );
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 POLICIES_SYSTEM_KEY,
@@ -590,7 +604,7 @@ impl Windows {
                 "REG_DWORD",
                 "5",
             );
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 LSA_KEY,
@@ -598,7 +612,7 @@ impl Windows {
                 "REG_DWORD",
                 "0",
             );
-            let _ = state.set_value(
+            let _ = registry.set_value(
                 admin,
                 "HKLM",
                 LSA_KEY,
@@ -606,7 +620,16 @@ impl Windows {
                 "REG_DWORD",
                 "1",
             );
-            let _ = state.set_value(admin, "HKLM", LSA_KEY, "NoLMHash", "REG_DWORD", "1");
+            let _ = registry.set_value(admin, "HKLM", LSA_KEY, "NoLMHash", "REG_DWORD", "1");
+            // The user account hive of the signed-in user.
+            let _ = registry.set_value(
+                admin,
+                "HKCU",
+                "Software/Microsoft/Windows/CurrentVersion/Explorer",
+                "ShowHidden",
+                "REG_DWORD",
+                "0",
+            );
         }
         // The share state: the default administrative shares of a fresh
         // install, stored in the registry share table (`net share` lists
@@ -996,6 +1019,46 @@ impl Windows {
         Ok(())
     }
 
+    /// Writes the account cache into the SAM hive, where user state lives on
+    /// a real machine.
+    ///
+    /// The database remains the authorization cache (authorize runs under
+    /// the store lock and cannot read registry state); the SAM values are
+    /// its persisted form, and every account mutation re-renders them, so
+    /// `net user` and `reg query HKLM\SAM\...` agree.
+    pub fn render_sam(&self) -> Result<(), OsError> {
+        let registry = self.registry()?;
+        let actor = Some(Self::admin_actor());
+        for user in self.users.users() {
+            let path = format!("{SAM_USERS_KEY}/{}", user.name());
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "RID",
+                "REG_DWORD",
+                &user.rid().to_string(),
+            )?;
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "UserFlags",
+                "REG_DWORD",
+                if user.enabled() { "0" } else { "2" },
+            )?;
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                "PasswordExpires",
+                "REG_DWORD",
+                if user.password_expires() { "1" } else { "0" },
+            )?;
+        }
+        Ok(())
+    }
+
     /// The administrator actor, used for OS-level registry maintenance.
     fn admin_actor() -> engine::ActorId {
         engine::ActorId::new(u64::from(ADMINISTRATOR_RID))
@@ -1106,12 +1169,16 @@ impl Windows {
         ))
     }
 
-    /// The registry state.
+    /// The registry state: a view over the registry hive files in the main
+    /// tree (`C:\Windows\System32\Config`, and the signed-in user's
+    /// `NTUSER.DAT` for `HKCU`).
     pub fn registry(&self) -> Result<crate::windows::registry::RegistryState<'_>, OsError> {
-        let namespace = self.namespace("registry")?;
+        let hkcu: engine::VirtualPath = format!("/Users/{}/NTUSER.DAT", self.standard_user)
+            .parse()
+            .map_err(OsError::from)?;
         Ok(crate::windows::registry::RegistryState::new(
             &self.engine,
-            namespace,
+            hkcu,
         ))
     }
 
@@ -1277,6 +1344,11 @@ impl Windows {
         let actor = Some(ActorId::new(ADMINISTRATOR_RID as u64));
         let options = engine::CreateOptions::default();
         let mut paths: Vec<String> = LAYOUT.iter().map(|path| path.to_string()).collect();
+        // The registry hive files: the system hives live in the main tree
+        // at their real paths, exactly as on a real Windows machine.
+        for hive in ["SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT"] {
+            paths.push(format!("/Windows/System32/Config/{hive}"));
+        }
         if let Some(user) = standard_user {
             // The well-known user-profile folders of a clean install.
             for folder in [
@@ -1289,6 +1361,8 @@ impl Windows {
             ] {
                 paths.push(format!("/Users/{user}/{folder}"));
             }
+            // The user's registry hive file.
+            paths.push(format!("/Users/{user}/NTUSER.DAT"));
         }
         for path in paths {
             let virtual_path: engine::VirtualPath = path.parse()?;

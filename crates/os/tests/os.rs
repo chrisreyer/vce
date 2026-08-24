@@ -1,6 +1,6 @@
 //! Integration tests for the OS layer.
 
-use engine::Error;
+use engine::{self, Error};
 use os::linux::Linux;
 use os::macos::MacOS;
 use os::unix::UnixAttrs;
@@ -672,6 +672,23 @@ fn windows_services_shares_users_and_firewall_are_registry_state() {
         "share value carries the real Path line: {}",
         c_share.data
     );
+
+    // Users: the account cache is persisted in the SAM hive, in the main
+    // tree where the state lives on a real machine.
+    let demo = registry
+        .key(admin, "HKLM", "SAM/SAM/Domains/Account/Users/Names/demo")
+        .unwrap()
+        .expect("demo SAM key exists");
+    let rid = registry
+        .value(admin, demo, "RID")
+        .unwrap()
+        .expect("RID exists");
+    assert_eq!(rid.data, "1001");
+    let sam_hive = windows
+        .engine()
+        .lookup(admin, &"/Windows/System32/Config/SAM".parse().unwrap())
+        .expect("the SAM hive is a real directory in the main tree");
+    let _ = sam_hive;
 
     // Firewall: the policy is the registry EnableFirewall value.
     let profile = registry

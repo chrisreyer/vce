@@ -1,13 +1,21 @@
 //! The Windows registry.
 //!
-//! Registry state is Engine state like everything else: a detached
-//! `registry` namespace whose directories are keys and whose files are
-//! values. A value's file content is its data; its `type` extension is the
-//! value type (`REG_SZ`, `REG_DWORD`, ...). The root has one child per
-//! hive, so `reg` and the PowerShell registry cmdlets observe and mutate
-//! genuine state.
+//! Registry state is Engine state like everything else — but like the real
+//! machine, the registry *lives in the main filesystem tree*: the system
+//! hives are the `C:\Windows\System32\Config` directory (`SYSTEM`,
+//! `SOFTWARE`, `SAM`, `SECURITY`, `DEFAULT`), and each user's hive is
+//! `C:\Users\<user>\NTUSER.DAT`. Keys are directories, values are files
+//! (a value's `type` extension is its registry type, `REG_SZ`,
+//! `REG_DWORD`, ...). `reg` and the registry-backed views (`secedit`,
+//! `auditpol`, `net localgroup`, `sc`, `netsh advfirewall`) read and
+//! mutate genuine files a player can inspect.
+//!
+//! Hive aliases resolve to their files: `HKLM\SYSTEM\...` is
+//! `C:\Windows\System32\Config\SYSTEM\...`, `HKCU` is the signed-in
+//! user's `NTUSER.DAT`, `HKCR` is `SOFTWARE\Classes`, and `HKCC` is the
+//! current hardware profile.
 
-use engine::{ActorId, Engine, MetadataPatch, MetadataValue, Name, ObjectId};
+use engine::{ActorId, Engine, Name, ObjectId, VirtualPath};
 
 use crate::OsError;
 
@@ -25,31 +33,41 @@ pub struct RegistryValue {
     pub data: String,
 }
 
-/// A view over the OS's registry state.
+/// A view over the OS's registry state in its hive files.
+///
+/// `hkcu_root` is the main-tree path of the signed-in user's `NTUSER.DAT`
+/// hive; the system hives resolve under `C:\Windows\System32\Config`.
 pub struct RegistryState<'a> {
     engine: &'a Engine,
-    namespace: ObjectId,
+    hkcu_root: VirtualPath,
 }
 
 impl<'a> RegistryState<'a> {
-    /// Creates a view over the registry namespace.
-    pub fn new(engine: &'a Engine, namespace: ObjectId) -> Self {
-        Self { engine, namespace }
+    /// Creates a view over an OS's registry hive files.
+    pub fn new(engine: &'a Engine, hkcu_root: VirtualPath) -> Self {
+        Self { engine, hkcu_root }
     }
 
-    /// Resolves a hive alias to its namespace child name.
-    fn hive_name(hive: &str) -> Option<&'static str> {
-        Some(match hive.to_ascii_uppercase().as_str() {
-            "HKLM" | "HKEY_LOCAL_MACHINE" => "HKLM",
-            "HKCU" | "HKEY_CURRENT_USER" => "HKCU",
-            "HKCR" | "HKEY_CLASSES_ROOT" => "HKCR",
-            "HKU" | "HKEY_USERS" => "HKU",
-            "HKCC" | "HKEY_CURRENT_CONFIG" => "HKCC",
+    /// The main-tree directory holding the system hives.
+    fn system_hives_root() -> VirtualPath {
+        "/Windows/System32/Config".parse().expect("valid path")
+    }
+
+    /// Resolves a hive alias to the main-tree root of its hive.
+    fn hive_root(&self, hive: &str) -> Option<VirtualPath> {
+        Some(match Self::hive_name(hive)? {
+            "HKLM" => Self::system_hives_root(),
+            "HKCU" => self.hkcu_root.clone(),
+            "HKCR" => Self::system_hives_root().join(&Name::new("SOFTWARE").ok()?),
+            "HKU" => self.hkcu_root.clone(),
+            "HKCC" => Self::system_hives_root()
+                .join(&Name::new("SYSTEM").ok()?)
+                .join(&Name::new("CurrentControlSet").ok()?),
             _ => return None,
         })
     }
 
-    /// The engine name of a hive (the `HKEY_LOCAL_MACHINE` display form).
+    /// The engine path of a hive (the `HKEY_LOCAL_MACHINE` display form).
     pub fn hive_display(hive: &str) -> String {
         let canonical = Self::hive_name(hive).unwrap_or("HKLM");
         match canonical {
@@ -66,6 +84,27 @@ impl<'a> RegistryState<'a> {
         Self::hive_name(hive).is_some()
     }
 
+    /// Resolves a hive alias to its canonical name.
+    fn hive_name(hive: &str) -> Option<&'static str> {
+        Some(match hive.to_ascii_uppercase().as_str() {
+            "HKLM" | "HKEY_LOCAL_MACHINE" => "HKLM",
+            "HKCU" | "HKEY_CURRENT_USER" => "HKCU",
+            "HKCR" | "HKEY_CLASSES_ROOT" => "HKCR",
+            "HKU" | "HKEY_USERS" => "HKU",
+            "HKCC" | "HKEY_CURRENT_CONFIG" => "HKCC",
+            _ => return None,
+        })
+    }
+
+    /// The engine path of a key below a hive.
+    fn key_path(&self, hive: &str, path: &str) -> Option<VirtualPath> {
+        let mut current = self.hive_root(hive)?;
+        for component in path.split('/').filter(|part| !part.is_empty()) {
+            current = current.join(&Name::new(component).ok()?);
+        }
+        Some(current)
+    }
+
     /// Walks a key path below a hive, returning the key object if it exists.
     ///
     /// `path` uses `/` separators (`SOFTWARE/Microsoft/Windows`).
@@ -75,49 +114,48 @@ impl<'a> RegistryState<'a> {
         hive: &str,
         path: &str,
     ) -> Result<Option<ObjectId>, OsError> {
-        let Some(hive) = Self::hive_name(hive) else {
+        let Some(path) = self.key_path(hive, path) else {
             return Ok(None);
         };
-        let mut object = self.namespace;
-        if let Some(child) = self.child(actor, object, hive)? {
-            object = child;
-        } else {
-            return Ok(None);
-        }
-        for component in path.split('/').filter(|part| !part.is_empty()) {
-            let Some(child) = self.child(actor, object, component)? else {
-                return Ok(None);
-            };
-            object = child;
-        }
-        Ok(Some(object))
+        Ok(self.engine.lookup(actor, &path).ok())
     }
 
-    /// Creates a key (and any missing ancestors) below a hive.
+    /// Creates a key (and any missing ancestors, including the hive root
+    /// itself) below a hive.
     pub fn create_key(
         &self,
         actor: Option<ActorId>,
         hive: &str,
         path: &str,
     ) -> Result<ObjectId, OsError> {
-        let Some(hive) = Self::hive_name(hive) else {
+        let Some(root) = self.hive_root(hive) else {
             return Err(OsError::InvalidPathArgument(hive.to_owned()));
         };
-        let mut object = self.namespace;
-        for component in
-            std::iter::once(hive).chain(path.split('/').filter(|part| !part.is_empty()))
-        {
-            object = match self.child(actor, object, component)? {
-                Some(child) => child,
-                None => self.engine.create_directory(
-                    actor,
-                    object,
-                    Name::new(component)
-                        .map_err(|_| OsError::InvalidPathArgument(component.to_owned()))?,
-                )?,
+        // Walk the whole chain from the filesystem root, creating any
+        // missing directory: the hive files may not exist yet (registry
+        // seeding runs before the boot layout materializes).
+        let mut current_path = VirtualPath::root();
+        let mut current = self.engine.root();
+        let segments: Vec<String> = root
+            .segments()
+            .iter()
+            .cloned()
+            .chain(
+                path.split('/')
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned),
+            )
+            .collect();
+        for segment in segments {
+            let name = Name::new(&segment)
+                .map_err(|_| OsError::InvalidPathArgument(segment.to_owned()))?;
+            current_path = current_path.join(&name);
+            current = match self.engine.lookup(actor, &current_path) {
+                Ok(object) => object,
+                Err(_) => self.engine.create_directory(actor, current, name)?,
             };
         }
-        Ok(object)
+        Ok(current)
     }
 
     /// The child object of a directory by name.
@@ -148,7 +186,7 @@ impl<'a> RegistryState<'a> {
                 let value_type = metadata
                     .extension(TYPE_KEY)
                     .and_then(|value| match value {
-                        MetadataValue::String(text) => Some(text.clone()),
+                        engine::MetadataValue::String(text) => Some(text.clone()),
                         _ => None,
                     })
                     .unwrap_or_else(|| "REG_SZ".to_owned());
@@ -182,7 +220,7 @@ impl<'a> RegistryState<'a> {
                 let value_type = metadata
                     .extension(TYPE_KEY)
                     .and_then(|value| match value {
-                        MetadataValue::String(text) => Some(text.clone()),
+                        engine::MetadataValue::String(text) => Some(text.clone()),
                         _ => None,
                     })
                     .unwrap_or_else(|| "REG_SZ".to_owned());
@@ -249,24 +287,24 @@ impl<'a> RegistryState<'a> {
             )?,
         };
         if existing.is_none() {
-            let patch = MetadataPatch {
+            let patch = engine::MetadataPatch {
                 extensions: [(
                     TYPE_KEY.to_owned(),
-                    Some(MetadataValue::String(value_type.to_owned())),
+                    Some(engine::MetadataValue::String(value_type.to_owned())),
                 )]
                 .into(),
-                ..MetadataPatch::default()
+                ..engine::MetadataPatch::default()
             };
             self.engine.update_metadata(actor, object, &patch)?;
         } else {
             self.engine.write(actor, object, data.as_bytes().to_vec())?;
-            let patch = MetadataPatch {
+            let patch = engine::MetadataPatch {
                 extensions: [(
                     TYPE_KEY.to_owned(),
-                    Some(MetadataValue::String(value_type.to_owned())),
+                    Some(engine::MetadataValue::String(value_type.to_owned())),
                 )]
                 .into(),
-                ..MetadataPatch::default()
+                ..engine::MetadataPatch::default()
             };
             self.engine.update_metadata(actor, object, &patch)?;
         }
@@ -303,17 +341,7 @@ impl<'a> RegistryState<'a> {
         let Some(key) = self.key(actor, hive, path)? else {
             return Ok(false);
         };
-        let parent = self.key(actor, hive, parent_of(path))?;
         self.engine.delete(actor, key)?;
-        let _ = parent;
         Ok(true)
-    }
-}
-
-/// The parent of a `/`-separated key path (empty for a top-level key).
-fn parent_of(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(index) => &path[..index],
-        None => "",
     }
 }
