@@ -3,6 +3,7 @@ name = "terminal"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "VCE Terminal layer: virtual screen, ANSI parsing, key events"
+description = "VCE Terminal layer: reference implementation of the engine's terminal interface (screen, ANSI parsing, key events)"
 
 [dependencies]
+engine = { path = "../engine" }

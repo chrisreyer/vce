@@ -75,6 +75,11 @@ enum State {
 }
 
 /// Decodes ANSI/VT-style byte sequences into [`Op`]s.
+///
+/// The parser is hardened against hostile streams: sequences with
+/// implausibly many parameters or bytes are abandoned rather than buffered
+/// without bound, and a stream that ends mid-sequence can never consume
+/// more than [`MAX_CSI_BYTES`] bytes of subsequent text.
 #[derive(Clone, Debug)]
 pub struct AnsiParser {
     state: State,
@@ -82,6 +87,16 @@ pub struct AnsiParser {
     raw: Vec<u8>,
     ops: Vec<Op>,
 }
+
+/// The most bytes a single CSI sequence may accumulate before it is
+/// treated as malformed and abandoned.
+const MAX_CSI_BYTES: usize = 32;
+
+/// The most parameters a single CSI sequence may carry.
+const MAX_CSI_PARAMS: usize = 32;
+
+/// The most bytes an OSC string may buffer before it is abandoned.
+const MAX_OSC_BYTES: usize = 4096;
 
 impl AnsiParser {
     /// Creates a parser in the ground state.
@@ -212,10 +227,11 @@ impl AnsiParser {
                 b';' => {
                     self.push_param();
                 }
-                b'?' | b'>' | b'<' | b'!' | b'=' => {
-                    self.raw.clear();
-                }
-                b' '..=b'/' => self.raw.push(byte),
+                // Private markers and intermediate bytes: acknowledged and
+                // ignored (they only matter for sequences this model does
+                // not act on, such as DECSCUSR). They must never reach the
+                // digit fold in `push_param`.
+                b'?' | b'>' | b'<' | b'!' | b'=' | b' '..=b'/' => {}
                 b'@'..=b'~' => {
                     self.push_param();
                     self.state = State::Ground;
@@ -230,10 +246,29 @@ impl AnsiParser {
                 } else if byte == 0x1b {
                     self.state = State::Escape;
                     self.raw.clear();
-                } else {
+                } else if self.raw.len() < MAX_OSC_BYTES {
                     self.raw.push(byte);
+                } else {
+                    // A hostile or unterminated OSC string: abandon it so
+                    // it cannot swallow unbounded subsequent text.
+                    self.state = State::Ground;
+                    self.raw.clear();
                 }
             }
+        }
+        self.abandon_oversized_sequence();
+    }
+
+    /// Bounds the damage a malformed sequence can do: a CSI that keeps
+    /// accumulating without a final byte is abandoned, releasing its state
+    /// instead of eating ordinary text forever.
+    fn abandon_oversized_sequence(&mut self) {
+        if self.state == State::Csi
+            && (self.params.len() > MAX_CSI_PARAMS || self.raw.len() > MAX_CSI_BYTES)
+        {
+            self.state = State::Ground;
+            self.params.clear();
+            self.raw.clear();
         }
     }
 
@@ -244,21 +279,30 @@ impl AnsiParser {
             self.params.clear();
             return;
         }
-        self.params.push(self.raw.drain(..).fold(0u16, |acc, byte| {
-            acc.saturating_mul(10)
-                .saturating_add(u16::from(byte - b'0'))
-        }));
+        let value = self.raw.drain(..).fold(0u16, |acc, byte| {
+            if byte.is_ascii_digit() {
+                acc.saturating_mul(10)
+                    .saturating_add(u16::from(byte - b'0'))
+            } else {
+                acc
+            }
+        });
+        self.params.push(value);
     }
 
     /// Dispatches a complete CSI sequence.
     fn dispatch_csi(&mut self, final_byte: u8) {
         let params = std::mem::take(&mut self.params);
         let param = |index: usize, fallback: u16| params.get(index).copied().unwrap_or(fallback);
+        // Relative movement counts saturate at i16::MAX: an implausible
+        // count moves as far as possible, never in the wrong direction.
+        let count =
+            |index: usize, fallback: u16| i16::try_from(param(index, fallback)).unwrap_or(i16::MAX);
         match final_byte {
-            b'A' => self.ops.push(Op::MoveBy(-(param(0, 1) as i16), 0)),
-            b'B' => self.ops.push(Op::MoveBy(param(0, 1) as i16, 0)),
-            b'C' => self.ops.push(Op::MoveBy(0, param(0, 1) as i16)),
-            b'D' => self.ops.push(Op::MoveBy(0, -(param(0, 1) as i16))),
+            b'A' => self.ops.push(Op::MoveBy(-count(0, 1), 0)),
+            b'B' => self.ops.push(Op::MoveBy(count(0, 1), 0)),
+            b'C' => self.ops.push(Op::MoveBy(0, count(0, 1))),
+            b'D' => self.ops.push(Op::MoveBy(0, -count(0, 1))),
             b'H' | b'f' => {
                 self.ops.push(Op::MoveCursor(
                     param(0, 1).saturating_sub(1),

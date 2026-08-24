@@ -1,20 +1,6 @@
 //! Cells, styles, and screen buffers.
 
-/// The dimensions of a screen, in rows and columns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Size {
-    /// The number of rows (height).
-    pub rows: u16,
-    /// The number of columns (width).
-    pub cols: u16,
-}
-
-impl Size {
-    /// Creates a size.
-    pub fn new(rows: u16, cols: u16) -> Self {
-        Self { rows, cols }
-    }
-}
+use engine::io::Size;
 
 /// An ANSI color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,21 +207,24 @@ impl ScreenBuffer {
 
     /// Erases cells and returns the erased rows for scrollback capture.
     ///
-    /// `mode` follows the ANSI `EL`/`ED` conventions.
+    /// `mode` follows the ANSI `EL`/`ED` conventions: the `*Line` modes are
+    /// bounded by the cursor's own row; the `*Screen` modes span the whole
+    /// buffer.
     pub fn erase(&mut self, mode: EraseMode) -> Vec<Vec<Cell>> {
+        let cols = usize::from(self.cols);
+        let row = usize::from(self.cursor_row);
         match mode {
+            // EL 0: from the cursor through the end of ITS OWN line.
             EraseMode::CursorToEndOfLine => {
-                let start = usize::from(self.cursor_row) * usize::from(self.cols)
-                    + usize::from(self.cursor_col);
-                for cell in &mut self.cells[start..] {
+                let start = row * cols + usize::from(self.cursor_col);
+                for cell in &mut self.cells[start..row * cols + cols] {
                     *cell = Cell::blank();
                 }
             }
+            // EL 1: from the start of the line through the cursor.
             EraseMode::StartOfLineToCursor => {
-                let end = usize::from(self.cursor_row) * usize::from(self.cols)
-                    + usize::from(self.cursor_col)
-                    + 1;
-                for cell in &mut self.cells[..end] {
+                let end = row * cols + usize::from(self.cursor_col) + 1;
+                for cell in &mut self.cells[row * cols..end] {
                     *cell = Cell::blank();
                 }
             }

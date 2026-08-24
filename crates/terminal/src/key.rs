@@ -1,114 +1,13 @@
-//! Structured key events and parsing of host byte sequences.
+//! Host byte-sequence parsing into structured key events.
+//!
+//! The structured key model — [`Key`] and [`KeyEvent`] — is an Engine
+//! primitive (`engine::io`). This module provides the *host-side*
+//! translation: parsing raw terminal bytes (escape sequences and control
+//! bytes) into key events, and a small queue for buffering them.
 
 use std::collections::VecDeque;
 
-/// A keyboard key, independent of modifiers (spec §33).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Key {
-    /// A printable character (carried in [`KeyEvent::character`]).
-    Character,
-    /// The Enter / Return key.
-    Enter,
-    /// The Escape key.
-    Escape,
-    /// The Backspace key.
-    Backspace,
-    /// The Tab key.
-    Tab,
-    /// The Insert key.
-    Insert,
-    /// The Delete key.
-    Delete,
-    /// The Home key.
-    Home,
-    /// The End key.
-    End,
-    /// The Page Up key.
-    PageUp,
-    /// The Page Down key.
-    PageDown,
-    /// The Up arrow.
-    ArrowUp,
-    /// The Down arrow.
-    ArrowDown,
-    /// The Left arrow.
-    ArrowLeft,
-    /// The Right arrow.
-    ArrowRight,
-    /// A function key F1..F12.
-    Function(u8),
-    /// An unparsed escape sequence (the raw bytes are preserved for
-    /// future handling).
-    Unknown(String),
-}
-
-impl Key {
-    /// Returns `true` for a key that produces text when typed (ignoring
-    /// modifiers).
-    pub fn is_character(&self) -> bool {
-        *self == Key::Character
-    }
-}
-
-/// A single structured key press (spec §33).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyEvent {
-    /// The pressed key.
-    pub key: Key,
-    /// The character produced, for character keys.
-    pub character: Option<char>,
-    /// Whether Ctrl was held.
-    pub ctrl: bool,
-    /// Whether Alt was held.
-    pub alt: bool,
-    /// Whether Shift was held.
-    pub shift: bool,
-}
-
-impl KeyEvent {
-    /// Creates a plain character press.
-    pub fn character(ch: char) -> Self {
-        Self {
-            key: Key::Character,
-            character: Some(ch),
-            ctrl: false,
-            alt: false,
-            shift: false,
-        }
-    }
-
-    /// Creates a modifier-free special key press.
-    pub fn special(key: Key) -> Self {
-        Self {
-            key,
-            character: None,
-            ctrl: false,
-            alt: false,
-            shift: false,
-        }
-    }
-
-    /// Creates a Ctrl-modified character press (for example Ctrl+C).
-    pub fn ctrl(ch: char) -> Self {
-        Self {
-            key: Key::Character,
-            character: Some(ch),
-            ctrl: true,
-            alt: false,
-            shift: false,
-        }
-    }
-
-    /// Returns `true` for Ctrl+C.
-    pub fn is_ctrl_c(&self) -> bool {
-        self.ctrl && self.character == Some('c')
-    }
-
-    /// Returns `true` for Ctrl+Z.
-    pub fn is_ctrl_z(&self) -> bool {
-        self.ctrl && self.character == Some('z')
-    }
-}
+use engine::io::{Key, KeyEvent};
 
 /// Parses raw host bytes into [`KeyEvent`]s.
 ///

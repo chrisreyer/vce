@@ -1,65 +1,22 @@
-//! The terminal facade and the virtual terminal model.
+//! The virtual terminal model: the reference [`Terminal`] implementation.
 
 use std::collections::VecDeque;
 
+use engine::io::{InputMode, KeyEvent, Size, Terminal};
+
 use crate::ansi::{AnsiParser, Op};
-use crate::key::{KeyEvent, KeyQueue};
-use crate::screen::{Cell, EraseMode, ScreenBuffer, Size, Style};
+use crate::key::KeyQueue;
+use crate::screen::{Cell, EraseMode, ScreenBuffer, Style};
 
 /// The maximum number of scrollback lines retained.
 pub const SCROLLBACK_LIMIT: usize = 2000;
 
-/// The input mode of the terminal (spec §34).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum InputMode {
-    /// Line-oriented canonical input (shell).
-    #[default]
-    Canonical,
-    /// Raw/immediate input (man, nano, vim).
-    Raw,
-}
-
-/// The interactive terminal facade consumed by the Shell and interactive
-/// programs.
-///
-/// Implementations are pure virtual-terminal state (see
-/// [`TerminalModel`]); a host adapter feeds [`KeyEvent`]s in and renders
-/// the screen out.
-pub trait Terminal {
-    /// The current screen size.
-    fn size(&self) -> Size;
-
-    /// Returns the next pending key event, if any.
-    fn next_key(&mut self) -> Option<KeyEvent>;
-
-    /// Queues key events as if typed by the user.
-    fn push_keys(&mut self, keys: &[KeyEvent]);
-
-    /// Writes bytes, interpreting ANSI/VT control sequences.
-    fn write(&mut self, bytes: &[u8]);
-
-    /// Enters the alternate screen buffer.
-    fn enter_alternate_screen(&mut self);
-
-    /// Leaves the alternate screen buffer, restoring the main screen.
-    fn leave_alternate_screen(&mut self);
-
-    /// The current input mode.
-    fn input_mode(&self) -> InputMode;
-
-    /// Sets the input mode.
-    fn set_input_mode(&mut self, mode: InputMode);
-
-    /// Flushes any buffered output.
-    fn flush(&mut self);
-}
-
 /// A complete virtual terminal: main screen, alternate screen, scrollback,
 /// cursor, key queue, and an ANSI parser.
 ///
-/// This is the reference [`Terminal`] implementation. It is pure state —
-/// no host I/O — so interactive programs and the Shell can be tested
-/// without a real terminal.
+/// This is the reference [`Terminal`] implementation. It is pure state — no
+/// host I/O — so interactive programs and the Shell can be tested without a
+/// real terminal.
 #[derive(Clone, Debug)]
 pub struct TerminalModel {
     size: Size,
@@ -274,8 +231,14 @@ impl TerminalModel {
                 self.version += 1;
             }
             Op::Reset => {
+                // RIS semantics: back to the main screen, default style,
+                // visible cursor, saved cursor cleared, scrollback dropped.
+                self.alternate = None;
+                self.in_alternate = false;
                 self.style = Style::plain();
                 self.cursor_visible = true;
+                self.saved_cursor = (0, 0);
+                self.scrollback.clear();
                 self.version += 1;
             }
         }
@@ -324,7 +287,7 @@ impl Terminal for TerminalModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key::Key;
+    use engine::io::Key;
 
     #[test]
     fn alternate_screen_preserves_the_main_screen() {
