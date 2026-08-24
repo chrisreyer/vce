@@ -880,6 +880,62 @@ fn macos_credentials(macos: &MacOS) -> (Credentials, Credentials) {
 }
 
 #[test]
+fn macos_directory_service_holds_the_system_accounts() {
+    // The `_` system accounts live in the directory service (the database
+    // `dscl` reads), exactly as on a real macOS — not only in the static
+    // `/etc/passwd` file.
+    let macos = macos();
+    let unix = macos.unix();
+
+    for name in [
+        "_sshd",
+        "_www",
+        "_mysql",
+        "_windowserver",
+        "_spotlight",
+        "_oahd",
+        "daemon",
+        "nobody",
+    ] {
+        assert!(
+            unix.users().by_name(name).is_some(),
+            "dscl must list {name}: the account is in the directory service"
+        );
+    }
+    // The seeded service accounts are locked: they exist, they cannot
+    // authenticate.
+    let sshd = unix.users().by_name("_sshd").unwrap();
+    assert!(
+        !unix
+            .users()
+            .authenticate("_sshd", "anything", unix.groups())
+            .is_ok(),
+        "system accounts cannot log in"
+    );
+    let _ = sshd;
+
+    // The groups carry their real memberships, and the standard user
+    // joined the seeded `staff` and `admin` groups (root stays a member).
+    let admin = unix.groups().by_name("admin").unwrap();
+    assert!(admin.members().contains(&UserId::new(501)));
+    assert!(admin.members().contains(&UserId::ROOT));
+    let staff = unix.groups().by_name("staff").unwrap();
+    assert!(staff.members().contains(&UserId::new(501)));
+
+    // `dscl . -list /Users` and the static passwd agree on the account
+    // set, like the real machine.
+    let passwd = read_root_macos(&macos, "/etc/passwd");
+    for name in ["_sshd", "_www", "_oahd"] {
+        assert!(
+            passwd
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}:")))
+        );
+    }
+    assert!(passwd.contains("_sshd:*:75:75"), "system hashes are *");
+}
+
+#[test]
 fn macos_defaults_reads_and_writes_the_preference_plists() {
     let macos = macos();
     let (demo, _root) = macos_credentials(&macos);

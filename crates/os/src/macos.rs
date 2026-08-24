@@ -11,7 +11,7 @@
 use engine::Timestamp;
 
 use super::identity::HostIdentity;
-use super::unix::bootstrap::{Entry, render_group};
+use super::unix::bootstrap::Entry;
 use super::unix::group::{GroupId, UnixGroup};
 use super::unix::mode::FileMode;
 use super::unix::password::PasswordState;
@@ -35,9 +35,6 @@ const STANDARD_USER_UID: u32 = 501;
 
 /// The gid of the `staff` group.
 const STAFF_GROUP_GID: u32 = 20;
-
-/// The gid of the `admin` group.
-const ADMIN_GROUP_GID: u32 = 80;
 
 /// The `/System/Library/CoreServices/SystemVersion.plist` content,
 /// matching the OS version this flavor declares.
@@ -200,6 +197,182 @@ _diagnosticservicesd:*:307:307:Diagnostic Services:/var/empty:/usr/bin/false\n\
 _mds_stores:*:308:308:Spotlight File Metadata Index Daemon:/var/empty:/usr/bin/false\n\
 _oahd:*:441:441:OAH Daemon:/var/empty:/usr/bin/false\n";
 
+/// The `/etc/group` content of a fresh macOS: the Open Directory note and
+/// the system groups with their members (passwords are `*`). Like
+/// `/etc/passwd`, this file is consulted only in single-user mode; the
+/// directory service is the live store.
+const GROUP_FILE: &str = "##\n\
+# Group Database\n\
+# \n\
+# Note that this file is consulted directly only when the system is running\n\
+# in single-user mode.  At other times this information is provided by\n\
+# Open Directory.\n\
+#\n\
+# See the opendirectoryd(8) man page for additional information about\n\
+# Open Directory.\n\
+##\n\
+nobody:*:-2:\n\
+nogroup:*:-1:\n\
+wheel:*:0:root\n\
+daemon:*:1:root\n\
+kmem:*:2:root\n\
+sys:*:3:root\n\
+tty:*:4:root\n\
+operator:*:5:root\n\
+mail:*:6:_teamsserver\n\
+bin:*:7:\n\
+procview:*:8:root\n\
+procmod:*:9:root\n\
+owner:*:10:\n\
+everyone:*:12:\n\
+_taskgated:*:13:_taskgated\n\
+group:*:16:\n\
+staff:*:20:root\n\
+_networkd:*:24:\n\
+_installassistant:*:25:\n\
+_lp:*:26:\n\
+_postfix:*:27:\n\
+_postdrop:*:28:\n\
+certusers:*:29:root,_jabber,_postfix,_cyrus,_calendar,_dovecot,_ftp\n\
+_keytabusers:*:30:_calendar,_jabber,_postfix\n\
+_scsd:*:31:\n\
+_ces:*:32:\n\
+_appstore:*:33:_appstore\n\
+utmp:*:45:\n\
+authedusers:*:50:\n\
+interactusers:*:51:\n\
+netusers:*:52:\n\
+consoleusers:*:53:\n\
+_mcxalr:*:54:\n\
+_appleevents:*:55:\n\
+_geod:*:56:\n\
+_devdocs:*:59:\n\
+_sandbox:*:60:\n\
+localaccounts:*:61:\n\
+netaccounts:*:62:\n\
+_mdnsresponder:*:65:\n\
+_uucp:*:66:\n\
+_ard:*:67:\n\
+dialer:*:68:\n\
+network:*:69:\n\
+_www:*:70:_devicemgr,_teamsserver\n\
+_eppc:*:71:_eppc\n\
+_cvs:*:72:\n\
+_svn:*:73:\n\
+_mysql:*:74:\n\
+_sshd:*:75:\n\
+_qtss:*:76:\n\
+_mailman:*:78:\n\
+_appserverusr:*:79:\n\
+admin:*:80:root\n\
+_appserveradm:*:81:\n\
+_clamav:*:82:\n\
+_amavisd:*:83:\n\
+_jabber:*:84:\n\
+_appowner:*:87:\n\
+_windowserver:*:88:\n\
+_spotlight:*:89:\n\
+accessibility:*:90:\n\
+_tokend:*:91:\n\
+_securityagent:*:92:\n\
+_calendar:*:93:_teamsserver\n\
+_teamsserver:*:94:_devicemgr\n\
+_update_sharing:*:95:\n\
+_installer:*:96:\n\
+_atsserver:*:97:\n\
+_lpadmin:*:98:\n\
+_unknown:*:99:\n\
+_lpoperator:*:100:\n\
+_softwareupdate:*:200:_softwareupdate\n\
+_guest:*:201:\n\
+_coreaudiod:*:202:\n\
+_screensaver:*:203:\n\
+_developer:*:204:\n\
+_locationd:*:205:\n\
+_detachedsig:*:207:_locationd\n\
+_trustevaluationagent:*:208:\n\
+_odchpass:*:209:_teamsserver\n\
+_timezone:*:210:\n\
+_lda:*:211:\n\
+_cvms:*:212:\n\
+_usbmuxd:*:213:\n\
+_dpaudio:*:215:_dpaudio\n\
+_postgres:*:216:_devicemgr,_calendar,_teamsserver,_xserverdocs\n\
+_devicemgr:*:220:\n\
+_webauthserver:*:221:_teamsserver,_devicemgr\n\
+_netbios:*:222:\n\
+_warmd:*:224:_warmd\n\
+_dovenull:*:227:\n\
+_netstatistics:*:228:\n\
+_assetcache:*:235:\n\
+_coremediaiod:*:236:\n\
+_launchservicesd:*:239:\n\
+_iconservices:*:240:\n\
+_distnote:*:241:\n\
+_nsurlsessiond:*:242:\n\
+_displaypolicyd:*:244:\n\
+_astris:*:245:\n\
+_gamecontrollerd:*:247:\n\
+_mbsetupuser:*:248:\n\
+_ondemand:*:249:\n\
+_analyticsusers:*:250:_analyticsd,_networkd,_timed,_reportmemoryexception,_mbsetupuser\n\
+_xserverdocs:*:251:\n\
+_wwwproxy:*:252:\n\
+_mobileasset:*:253:\n\
+_findmydevice:*:254:\n\
+_datadetectors:*:257:\n\
+_captiveagent:*:258:\n\
+_ctkd:*:259:\n\
+_applepay:*:260:\n\
+_hidd:*:261:\n\
+_cmiodalassistants:*:262:\n\
+_analyticsd:*:263:_analyticsd\n\
+_webdeveloper:*:264:\n\
+_fpsd:*:265:_fpsd\n\
+_timed:*:266:\n\
+_nearbyd:*:268:_nearbyd\n\
+_reportmemoryexception:*:269:_reportmemoryexception\n\
+_driverkit:*:270:_driverkit\n\
+_diskimagesiod:*:271:_diskimagesiod\n\
+_logd:*:272:_logd\n\
+_appinstalld:*:273:_appinstalld\n\
+_installcoordinationd:*:274:_installcoordinationd\n\
+_demod:*:275:_demod\n\
+_rmd:*:277:_rmd\n\
+_accessoryupdater:*:278:_accessoryupdater\n\
+_knowledgegraphd:*:279:_knowledgegraphd\n\
+_coreml:*:280:_coreml\n\
+_sntpd:*:281:_sntpd,_timed\n\
+_trustd:*:282:_trustd\n\
+_mmaintenanced:*:283:_mmaintenanced\n\
+_darwindaemon:*:284:_darwindaemon\n\
+_notification_proxy:*:285:\n\
+_avphidbridge:*:288:_avphidbridge\n\
+_biome:*:289:_biome\n\
+_backgroundassets:*:291:_backgroundassets\n\
+_mobilegestalthelper:*:293:\n\
+_audiomxd:*:294:\n\
+_terminusd:*:295:\n\
+_neuralengine:*:296:_neuralengine\n\
+_eligibilityd:*:297:_eligibilityd\n\
+_systemstatusd:*:298:_systemstatusd\n\
+_aonsensed:*:300:_aonsensed\n\
+_modelmanagerd:*:301:_modelmanagerd\n\
+_reportsystemmemory:*:302:_reportsystemmemory\n\
+_swtransparencyd:*:303:_swtransparencyd\n\
+_naturallanguaged:*:304:_naturallanguaged\n\
+_spinandd:*:305:_spinandd\n\
+_corespeechd:*:306:_corespeechd\n\
+_diagnosticservicesd:*:307:_diagnosticservicesd\n\
+_mds_stores:*:308:_mds_stores\n\
+com.apple.access_ftp:*:395:\n\
+com.apple.access_disabled:*:396:\n\
+com.apple.access_sessionkey:*:397:\n\
+com.apple.access_screensharing:*:398:\n\
+com.apple.access_ssh:*:399:\n\
+com.apple.access_remote_ae:*:400:\n\
+_oahd:*:441:_oahd\n";
+
 /// The executable search path.
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -236,6 +409,12 @@ impl MacOS {
         let groups = UnixGroupDatabase::new();
         groups.add(UnixGroup::new("wheel", GroupId::ROOT, []))?;
 
+        // The directory service: the system accounts and groups of a real
+        // macOS, parsed from the same static files a fresh machine ships —
+        // so `dscl . -list /Users` reports what `cat /etc/passwd` shows,
+        // exactly as on the real machine.
+        seed_directory_service(&users, &groups)?;
+
         let standard_user = if identity.is_reserved_username() {
             None
         } else {
@@ -249,16 +428,15 @@ impl MacOS {
                 SHELL,
                 PasswordState::hashed(&name),
             ))?;
-            groups.add(UnixGroup::new(
-                "staff",
-                GroupId::new(STAFF_GROUP_GID),
-                [UserId::new(STANDARD_USER_UID)],
-            ))?;
-            groups.add(UnixGroup::new(
-                "admin",
-                GroupId::new(ADMIN_GROUP_GID),
-                [UserId::new(STANDARD_USER_UID)],
-            ))?;
+            // The standard user joins the seeded `staff` and `admin`
+            // groups, like a real macOS account (root stays a member of
+            // both, exactly as the group file states).
+            if let Some(staff) = groups.by_name("staff") {
+                groups.add_member(staff.gid(), UserId::new(STANDARD_USER_UID))?;
+            }
+            if let Some(admin) = groups.by_name("admin") {
+                groups.add_member(admin.gid(), UserId::new(STANDARD_USER_UID))?;
+            }
             Some(name)
         };
 
@@ -278,13 +456,7 @@ impl MacOS {
             "26.5",
         )?;
 
-        let group_file = render_group(unix.groups(), unix.users());
-
-        unix.bootstrap_filesystem(&macos_layout(
-            group_file,
-            identity.hostname(),
-            standard_user.as_deref(),
-        ))?;
+        unix.bootstrap_filesystem(&macos_layout(identity.hostname(), standard_user.as_deref()))?;
         unix.network()?
             .init_loopback(Some(crate::unix::user::UserId::ROOT.actor_id()))?;
         // Audit logging over the Engine event stream: every mutation lands
@@ -331,6 +503,73 @@ impl OperatingSystem for MacOS {
     }
 }
 
+/// Seeds the Open Directory store with the system accounts and groups a
+/// fresh macOS ships, parsed from the same static files (`/etc/passwd`,
+/// `/etc/group`).
+///
+/// The accounts are all locked: they exist so `dscl` and the group
+/// memberships are real, but none of them can authenticate. The `-1`/`-2`
+/// sentinels of `nogroup` and `nobody` are stored as their unsigned forms,
+/// as the real directory service stores them.
+fn seed_directory_service(
+    users: &UnixUserDatabase,
+    groups: &UnixGroupDatabase,
+) -> Result<(), OsError> {
+    for line in PASSWD_FILE.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        // The `-1`/`-2` sentinels (`nogroup`, `nobody`) appear in the
+        // directory service as their unsigned forms, exactly as the real
+        // machine stores them.
+        let (Ok(uid), Ok(gid)) = (
+            fields[2].parse::<i64>().map(|id| id as u32),
+            fields[3].parse::<i64>().map(|id| id as u32),
+        ) else {
+            continue;
+        };
+        if users.by_name(fields[0]).is_some() {
+            continue;
+        }
+        users.add(UnixUser::new(
+            fields[0],
+            UserId::new(uid),
+            GroupId::new(gid),
+            fields[4],
+            fields[5],
+            fields[6],
+            PasswordState::Locked,
+        ))?;
+    }
+    for line in GROUP_FILE.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let Ok(gid) = fields[2].parse::<i64>().map(|id| id as u32) else {
+            continue;
+        };
+        if groups.by_name(fields[0]).is_some() {
+            continue;
+        }
+        let members: Vec<UserId> = fields
+            .get(3)
+            .into_iter()
+            .flat_map(|list| list.split(','))
+            .filter_map(|name| users.by_name(name).map(|user| user.uid()))
+            .collect();
+        groups.add(UnixGroup::new(fields[0], GroupId::new(gid), members))?;
+    }
+    Ok(())
+}
+
 impl UnixFlavor for MacOS {
     fn unix(&self) -> &UnixOs {
         &self.unix
@@ -350,16 +589,11 @@ fn system_file(path: &str, content: &'static str) -> Entry {
     Entry::file(path, FileMode::FILE_644, "root", "wheel", content)
 }
 
-/// The standard rendered-from-database boot file of macOS.
-fn system_generated(path: &str, content: String) -> Entry {
-    Entry::generated_file(path, FileMode::FILE_644, "root", "wheel", content)
-}
-
 /// The boot filesystem layout of macOS.
 ///
 /// Common entries use [`system_dir`] / [`system_file`]; every full-form
 /// entry is a deliberate deviation and should read as one.
-fn macos_layout(group_file: String, hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
+fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
     let mut entries = vec![
         system_dir("/"),
         Entry::directory("/Applications", FileMode::DIR_755, "root", "admin"),
@@ -431,7 +665,10 @@ fn macos_layout(group_file: String, hostname: &str, standard_user: Option<&str>)
         // no `/etc/shadow` on macOS — authentication is the directory
         // service's.
         system_file("/etc/passwd", PASSWD_FILE),
-        system_generated("/etc/group", group_file),
+        // The group file is static too, like `/etc/passwd`: the note
+        // header and the system groups. Memberships live in the directory
+        // service (`dscl`).
+        system_file("/etc/group", GROUP_FILE),
         system_file(
             "/etc/hosts",
             "##\n# Host Database\n#\n# localhost is used to configure the loopback interface\n# when the system is booting.  Do not change this entry.\n##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1\tlocalhost\n",

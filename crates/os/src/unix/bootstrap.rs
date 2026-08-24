@@ -305,23 +305,22 @@ pub const SUDOERS_FILE: &str = "/etc/sudoers";
 pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
     let engine = os.engine();
     let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+    // On macOS there is nothing to render: `/etc/passwd` and `/etc/group`
+    // are static files consulted only in single-user mode, and account
+    // state lives in the directory service, which account commands
+    // (`dscl`, `sysadminctl`) mutate directly.
+    if os.name() == "macOS" {
+        return Ok(());
+    }
     let passwd = render_passwd(os.users());
     let group_file = render_group(os.groups(), os.users());
     let shadow = render_shadow(os.users(), os.boot_time());
     let options = crate::fs_util::root_file_options();
-    // macOS has no `/etc/shadow`: account state lives in Open Directory,
-    // and the static `/etc/passwd` system-account file is never re-rendered
-    // from the database (accounts are managed through `dscl`).
-    let views: Vec<(&str, String, FileMode)> = if os.name() == "macOS" {
-        vec![(GROUP_FILE, group_file, FileMode::FILE_644)]
-    } else {
-        vec![
-            (PASSWD_FILE, passwd, FileMode::FILE_644),
-            (GROUP_FILE, group_file, FileMode::FILE_644),
-            (SHADOW_FILE, shadow, FileMode::FILE_600),
-        ]
-    };
-    for (path_str, content, mode) in views {
+    for (path_str, content, mode) in [
+        (PASSWD_FILE, passwd, FileMode::FILE_644),
+        (GROUP_FILE, group_file, FileMode::FILE_644),
+        (SHADOW_FILE, shadow, FileMode::FILE_600),
+    ] {
         let path: engine::VirtualPath = path_str.parse().expect("valid path");
         match engine.lookup(actor, &path) {
             Ok(object) => {
