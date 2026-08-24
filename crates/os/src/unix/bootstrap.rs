@@ -309,11 +309,19 @@ pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
     let group_file = render_group(os.groups(), os.users());
     let shadow = render_shadow(os.users(), os.boot_time());
     let options = crate::fs_util::root_file_options();
-    for (path_str, content, mode) in [
-        (PASSWD_FILE, passwd, FileMode::FILE_644),
-        (GROUP_FILE, group_file, FileMode::FILE_644),
-        (SHADOW_FILE, shadow, FileMode::FILE_600),
-    ] {
+    // macOS has no `/etc/shadow`: account state lives in Open Directory,
+    // and the static `/etc/passwd` system-account file is never re-rendered
+    // from the database (accounts are managed through `dscl`).
+    let views: Vec<(&str, String, FileMode)> = if os.name() == "macOS" {
+        vec![(GROUP_FILE, group_file, FileMode::FILE_644)]
+    } else {
+        vec![
+            (PASSWD_FILE, passwd, FileMode::FILE_644),
+            (GROUP_FILE, group_file, FileMode::FILE_644),
+            (SHADOW_FILE, shadow, FileMode::FILE_600),
+        ]
+    };
+    for (path_str, content, mode) in views {
         let path: engine::VirtualPath = path_str.parse().expect("valid path");
         match engine.lookup(actor, &path) {
             Ok(object) => {

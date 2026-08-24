@@ -65,6 +65,24 @@ fn read_as_root(linux: &Linux, path: &str) -> String {
     .expect("utf8")
 }
 
+/// Reads a file as root on macOS (root is reached by elevation, like the
+/// Linux helper).
+fn read_root_macos(macos: &MacOS, path: &str) -> String {
+    let unix = macos.unix();
+    let root = demo_credentials_macos(macos)
+        .elevate(UserId::ROOT, GroupId::ROOT)
+        .expect("elevation to root succeeds");
+    let file = unix
+        .resolve(&root, &path.parse().expect("valid path"))
+        .unwrap();
+    String::from_utf8(
+        unix.read_file(&root, file)
+            .unwrap()
+            .expect("file has content"),
+    )
+    .expect("utf8")
+}
+
 // ----------------------------------------------------------------------
 // Identity
 // ----------------------------------------------------------------------
@@ -173,7 +191,79 @@ fn macos_boots_with_expected_layout() {
     let plist = String::from_utf8(plist).unwrap();
     assert!(plist.contains("<key>ProductName</key>"));
     assert!(plist.contains("<string>macOS</string>"));
-    assert!(plist.contains("<string>15.3.1</string>"));
+    assert!(plist.contains("<string>26.5.1</string>"));
+}
+
+#[test]
+fn macos_fresh_state_matches_a_real_machine() {
+    let macos = macos();
+    let unix = macos.unix();
+
+    // `/etc/passwd` is the static system-account file: the Open Directory
+    // note header and `*` hashes, no interactive user. There is no
+    // `/etc/shadow` on macOS.
+    let passwd = read_root_macos(&macos, "/etc/passwd");
+    assert!(passwd.starts_with("##\n# User Database\n"));
+    assert!(passwd.contains("nobody:*:-2:-2"), "system accounts present");
+    assert!(passwd.contains("_sshd:*:75:75"), "service accounts present");
+    assert!(
+        !passwd.contains("demo:"),
+        "users live in Open Directory, not passwd"
+    );
+    let shadow = unix.engine().lookup(
+        Some(os::unix::user::UserId::ROOT.actor_id()),
+        &"/etc/shadow".parse().unwrap(),
+    );
+    assert!(shadow.is_err(), "macOS has no /etc/shadow");
+
+    // The host-name state is the SystemConfiguration preferences, not
+    // `/etc/hostname`, and `hostname` reads it.
+    let hostname_file = read_root_macos(
+        &macos,
+        "/Library/Preferences/SystemConfiguration/preferences.plist",
+    );
+    assert!(hostname_file.contains("<key>HostName</key>"));
+    assert!(
+        unix.engine()
+            .lookup(
+                Some(os::unix::user::UserId::ROOT.actor_id()),
+                &"/etc/hostname".parse().unwrap(),
+            )
+            .is_err()
+    );
+    assert_eq!(os::unix::unix_os::hostname(unix), "demo-host");
+
+    // A fresh install has the user library and the launchd/preference
+    // homes, all empty of third-party state.
+    for path in [
+        "/Users/demo/Library",
+        "/Users/demo/Library/Preferences",
+        "/Users/demo/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/Library/Preferences",
+        "/System/Library/LaunchDaemons",
+    ] {
+        unix.resolve(&demo_credentials_macos(&macos), &path.parse().unwrap())
+            .expect(path);
+    }
+    // The firewall and FileVault are off on a fresh install: no alf plist,
+    // no recovery-key record.
+    assert!(
+        unix.engine()
+            .lookup(
+                Some(os::unix::user::UserId::ROOT.actor_id()),
+                &"/Library/Preferences/com.apple.alf.plist".parse().unwrap(),
+            )
+            .is_err()
+    );
+    assert!(
+        unix.engine()
+            .lookup(
+                Some(os::unix::user::UserId::ROOT.actor_id()),
+                &"/var/db/FileVaultPRK.plist".parse().unwrap(),
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -746,6 +836,204 @@ fn demo_launch(
         String::from_utf8(stdout.into_bytes()).unwrap(),
         String::from_utf8(stderr.into_bytes()).unwrap(),
     )
+}
+
+/// Runs a command on macOS as the given credentials, capturing output.
+fn macos_launch(
+    macos: &MacOS,
+    credentials: &Credentials,
+    command: impl Fn(&mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError>,
+    argv: Vec<String>,
+) -> (String, String) {
+    let unix = macos.unix();
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(Vec::new());
+    let mut argv = argv;
+    argv.insert(0, "cmd".to_owned());
+    let mut context = CommandContext {
+        os: unix,
+        credentials,
+        cwd: &"/Users/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(credentials),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    let _ = command(&mut context).unwrap();
+    (
+        String::from_utf8(stdout.into_bytes()).unwrap(),
+        String::from_utf8(stderr.into_bytes()).unwrap(),
+    )
+}
+
+/// The macOS credential pair used by the command tests: demo and root.
+fn macos_credentials(macos: &MacOS) -> (Credentials, Credentials) {
+    let demo = demo_credentials_macos(macos);
+    let root = demo
+        .elevate(UserId::ROOT, GroupId::ROOT)
+        .expect("elevation to root succeeds");
+    (demo, root)
+}
+
+#[test]
+fn macos_defaults_reads_and_writes_the_preference_plists() {
+    let macos = macos();
+    let (demo, _root) = macos_credentials(&macos);
+
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::defaults::Defaults.execute(context),
+        vec![
+            "write".to_owned(),
+            "com.example.corp".to_owned(),
+            "BlockAllIncoming".to_owned(),
+            "-int".to_owned(),
+            "1".to_owned(),
+        ],
+    );
+    let _ = out;
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::defaults::Defaults.execute(context),
+        vec![
+            "read".to_owned(),
+            "com.example.corp".to_owned(),
+            "BlockAllIncoming".to_owned(),
+        ],
+    );
+    assert_eq!(out.trim(), "1", "defaults write/read round-trip");
+    // The state is the plist file in the user's preferences.
+    let plist = read_root_macos(
+        &macos,
+        "/Users/demo/Library/Preferences/com.example.corp.plist",
+    );
+    assert!(plist.contains("<key>BlockAllIncoming</key>"), "{plist}");
+    assert!(plist.contains("<integer>1</integer>"), "{plist}");
+
+    let (_, err) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::defaults::Defaults.execute(context),
+        vec![
+            "read".to_owned(),
+            "com.example.corp".to_owned(),
+            "MissingKey".to_owned(),
+        ],
+    );
+    assert!(
+        err.contains("does not exist"),
+        "missing keys fail like real defaults"
+    );
+}
+
+#[test]
+fn macos_firewall_and_filevault_follow_their_state_files() {
+    let macos = macos();
+    let (demo, root) = macos_credentials(&macos);
+
+    // A fresh install: firewall off, FileVault off.
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::socketfilterfw::Socketfilterfw.execute(context),
+        vec!["--getglobalstate".to_owned()],
+    );
+    assert_eq!(out.trim(), "Firewall is disabled. (State = 0)");
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::fdesetup::Fdesetup.execute(context),
+        vec!["status".to_owned()],
+    );
+    assert_eq!(out.trim(), "FileVault is Off.");
+
+    // Enabling the firewall writes the alf preference plist (root, as the
+    // real command requires).
+    let (out, _) = macos_launch(
+        &macos,
+        &root,
+        |context| os::macos::commands::socketfilterfw::Socketfilterfw.execute(context),
+        vec!["--setglobalstate".to_owned(), "on".to_owned()],
+    );
+    assert_eq!(out.trim(), "");
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::socketfilterfw::Socketfilterfw.execute(context),
+        vec!["--getglobalstate".to_owned()],
+    );
+    assert_eq!(out.trim(), "Firewall is enabled. (State = 1)");
+    let plist = read_root_macos(&macos, "/Library/Preferences/com.apple.alf.plist");
+    assert!(plist.contains("<key>globalstate</key>"), "{plist}");
+    assert!(plist.contains("<integer>1</integer>"), "{plist}");
+
+    // Enabling FileVault writes the recovery-key record.
+    macos_launch(
+        &macos,
+        &root,
+        |context| os::macos::commands::fdesetup::Fdesetup.execute(context),
+        vec!["enable".to_owned()],
+    );
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::fdesetup::Fdesetup.execute(context),
+        vec!["status".to_owned()],
+    );
+    assert_eq!(out.trim(), "FileVault is On.");
+    assert!(
+        macos
+            .unix()
+            .engine()
+            .lookup(
+                Some(os::unix::user::UserId::ROOT.actor_id()),
+                &"/var/db/FileVaultPRK.plist".parse().unwrap(),
+            )
+            .is_ok(),
+        "the recovery-key record is the FileVault state"
+    );
+    macos_launch(
+        &macos,
+        &root,
+        |context| os::macos::commands::fdesetup::Fdesetup.execute(context),
+        vec!["disable".to_owned()],
+    );
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::fdesetup::Fdesetup.execute(context),
+        vec!["status".to_owned()],
+    );
+    assert_eq!(out.trim(), "FileVault is Off.");
+}
+
+#[test]
+fn macos_sw_vers_reads_the_system_version_plist() {
+    let macos = macos();
+    let (demo, _root) = macos_credentials(&macos);
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::sw_vers::SwVers.execute(context),
+        vec![],
+    );
+    assert_eq!(
+        out,
+        "ProductName:\tmacOS\nProductVersion:\t26.5.1\nBuildVersion:\t25F80\n"
+    );
+    let (out, _) = macos_launch(
+        &macos,
+        &demo,
+        |context| os::macos::commands::sw_vers::SwVers.execute(context),
+        vec!["-productVersion".to_owned()],
+    );
+    assert_eq!(out, "26.5.1\n");
 }
 
 #[test]

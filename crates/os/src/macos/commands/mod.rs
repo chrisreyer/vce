@@ -1,10 +1,14 @@
 //! macOS-specific commands.
 
 pub mod brew;
+pub mod defaults;
 pub mod dscl;
+pub mod fdesetup;
 pub mod launchctl;
 pub mod networksetup;
 pub mod open;
+pub mod socketfilterfw;
+pub mod sw_vers;
 pub mod sysadminctl;
 
 pub use dscl::Dscl;
@@ -29,6 +33,8 @@ pub fn install(
     // `/bin/zsh` is the standard login shell on macOS (the shared Unix
     // install provides `/bin/sh` and `/bin/bash`).
     let system_bin = ensure_path(engine, actor, "/bin")?;
+    let usr_bin = ensure_path(engine, actor, "/usr/bin")?;
+    let application_firewall = ensure_path(engine, actor, "/usr/libexec/ApplicationFirewall")?;
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
         ("brew", bin, Arc::new(brew::brew())),
@@ -37,6 +43,14 @@ pub fn install(
         ("networksetup", bin, Arc::new(networksetup::Networksetup)),
         ("dscl", bin, Arc::new(Dscl)),
         ("sysadminctl", bin, Arc::new(Sysadminctl)),
+        ("defaults", usr_bin, Arc::new(defaults::Defaults)),
+        ("sw_vers", usr_bin, Arc::new(sw_vers::SwVers)),
+        ("fdesetup", usr_bin, Arc::new(fdesetup::Fdesetup)),
+        (
+            "socketfilterfw",
+            application_firewall,
+            Arc::new(socketfilterfw::Socketfilterfw),
+        ),
         // The standard macOS editor.
         ("vim", system_bin, Arc::new(crate::unix::commands::Vim)),
         ("vi", system_bin, Arc::new(crate::unix::commands::Vim)),

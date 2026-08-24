@@ -65,6 +65,29 @@ pub struct UnixOs {
 
 /// The virtual host name, read from `/etc/hostname` as root.
 pub fn hostname(os: &UnixOs) -> String {
+    // The host-name state lives where the OS keeps it: on macOS in the
+    // SystemConfiguration preferences (there is no `/etc/hostname`),
+    // elsewhere in `/etc/hostname`.
+    if os.name() == "macOS" {
+        let path = "/Library/Preferences/SystemConfiguration/preferences.plist"
+            .parse::<VirtualPath>()
+            .unwrap();
+        if let Ok(object) = os
+            .engine
+            .lookup(Some(super::user::UserId::ROOT.actor_id()), &path)
+            && let Ok(Some(bytes)) = os
+                .engine
+                .read(Some(super::user::UserId::ROOT.actor_id()), object)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(dict) = crate::macos::plist::parse(&text)
+                && let Some(crate::macos::plist::PlistValue::String(name)) = dict.get("HostName")
+            {
+                return name.clone();
+            }
+        }
+        return "vce".to_owned();
+    }
     let path = "/etc/hostname".parse::<VirtualPath>().unwrap();
     if let Ok(object) = os
         .engine
