@@ -1,4 +1,4 @@
-//! Virtual applications.
+//! Virtual macOS applications.
 //!
 //! Applications are filesystem objects plus behavior: a bundle directory
 //! under `/Applications` carrying its version as metadata. The registry is a

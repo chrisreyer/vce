@@ -23,6 +23,7 @@ pub mod mode;
 pub mod package_manager;
 pub mod password;
 pub mod policy;
+pub mod service_state;
 pub mod unix_os;
 pub mod user;
 pub mod user_database;

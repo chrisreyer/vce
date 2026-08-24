@@ -4,15 +4,16 @@
 //! Every service is a key under `HKLM\SYSTEM\CurrentControlSet\Services`
 //! carrying the values real Windows keeps — `Start` (a REG_DWORD start
 //! type), `DisplayName`, `ImagePath`, `ObjectName` — plus `State`, the
-//! run state the SCM database tracks. `reg query`, `sc`, and
-//! `Get-Service` all read and mutate the same facts.
+//! run state the SCM database tracks. `sc`, `Get-Service`, and `reg query`
+//! read and mutate the same facts.
 //!
 //! The state vocabulary is per-OS domain truth: `running`/`stopped`,
 //! `auto`/`demand`/`disabled`, exactly as the real tools report it.
 
-use engine::{ActorId, ObjectId};
+use engine::ObjectId;
 
 use crate::OsError;
+use crate::windows::Windows;
 use crate::windows::registry::RegistryState;
 
 /// The registry path of the service database, below the HKLM hive.
@@ -36,14 +37,9 @@ impl<'a> ServiceState<'a> {
         Self { registry }
     }
 
-    /// The administrator actor the registry service database belongs to.
-    fn admin() -> ActorId {
-        engine::ActorId::new(u64::from(crate::windows::ADMINISTRATOR_RID))
-    }
-
     /// Every service in the database, as `(name, key object)`.
-    pub fn entries(&self, _actor: Option<ActorId>) -> Result<Vec<(String, ObjectId)>, OsError> {
-        let admin = Some(Self::admin());
+    pub fn entries(&self) -> Result<Vec<(String, ObjectId)>, OsError> {
+        let admin = Some(Windows::admin_actor());
         let Some(services) = self.registry.key(admin, "HKLM", SERVICES_KEY)? else {
             return Ok(Vec::new());
         };
@@ -59,8 +55,8 @@ impl<'a> ServiceState<'a> {
 
     /// Finds a service's registry key by name (case-insensitive, like the
     /// real tools).
-    pub fn find(&self, _actor: Option<ActorId>, name: &str) -> Result<Option<ObjectId>, OsError> {
-        let admin = Some(Self::admin());
+    pub fn find(&self, name: &str) -> Result<Option<ObjectId>, OsError> {
+        let admin = Some(Windows::admin_actor());
         let Some(services) = self.registry.key(admin, "HKLM", SERVICES_KEY)? else {
             return Ok(None);
         };
@@ -74,24 +70,19 @@ impl<'a> ServiceState<'a> {
     }
 
     /// A service's run state (`running`/`stopped`), from its `State` value.
-    pub fn state(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.value(actor, object, STATE_VALUE)
+    pub fn state(&self, object: ObjectId) -> String {
+        self.value(object, STATE_VALUE)
     }
 
     /// Sets a service's run state.
-    pub fn set_state(
-        &self,
-        actor: Option<ActorId>,
-        object: ObjectId,
-        state: &str,
-    ) -> Result<(), OsError> {
-        self.set_value(actor, object, STATE_VALUE, "REG_SZ", state)
+    pub fn set_state(&self, object: ObjectId, state: &str) -> Result<(), OsError> {
+        self.set_value(object, STATE_VALUE, "REG_SZ", state)
     }
 
     /// A service's start type (`disabled`/`system`/`auto`/`demand`), from
     /// its `Start` REG_DWORD.
-    pub fn start_type(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        match self.value(actor, object, START_VALUE).trim().parse::<u32>() {
+    pub fn start_type(&self, object: ObjectId) -> String {
+        match self.value(object, START_VALUE).trim().parse::<u32>() {
             Ok(0) => "disabled".to_owned(),
             Ok(1) => "system".to_owned(),
             Ok(2) => "auto".to_owned(),
@@ -101,12 +92,7 @@ impl<'a> ServiceState<'a> {
     }
 
     /// Sets a service's start type, as its `Start` REG_DWORD.
-    pub fn set_start_type(
-        &self,
-        actor: Option<ActorId>,
-        object: ObjectId,
-        start_type: &str,
-    ) -> Result<(), OsError> {
+    pub fn set_start_type(&self, object: ObjectId, start_type: &str) -> Result<(), OsError> {
         let dword = match start_type {
             "disabled" => "0",
             "system" => "1",
@@ -114,28 +100,28 @@ impl<'a> ServiceState<'a> {
             "demand" => "3",
             _ => return Err(OsError::InvalidPathArgument(start_type.to_owned())),
         };
-        self.set_value(actor, object, START_VALUE, "REG_DWORD", dword)
+        self.set_value(object, START_VALUE, "REG_DWORD", dword)
     }
 
     /// A service's display name, from its `DisplayName` value.
-    pub fn display_name(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.value(actor, object, "DisplayName")
+    pub fn display_name(&self, object: ObjectId) -> String {
+        self.value(object, "DisplayName")
     }
 
     /// A service's binary path, from its `ImagePath` value.
-    pub fn binary_path(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.value(actor, object, "ImagePath")
+    pub fn binary_path(&self, object: ObjectId) -> String {
+        self.value(object, "ImagePath")
     }
 
     /// The account a service runs as, from its `ObjectName` value.
-    pub fn account(&self, actor: Option<ActorId>, object: ObjectId) -> String {
-        self.value(actor, object, "ObjectName")
+    pub fn account(&self, object: ObjectId) -> String {
+        self.value(object, "ObjectName")
     }
 
     /// Reads one registry value of a service key.
-    fn value(&self, _actor: Option<ActorId>, object: ObjectId, name: &str) -> String {
+    fn value(&self, object: ObjectId, name: &str) -> String {
         self.registry
-            .value(Some(Self::admin()), object, name)
+            .value(Some(Windows::admin_actor()), object, name)
             .ok()
             .flatten()
             .map(|value| value.data)
@@ -145,13 +131,12 @@ impl<'a> ServiceState<'a> {
     /// Writes one registry value of a service key.
     fn set_value(
         &self,
-        _actor: Option<ActorId>,
         object: ObjectId,
         name: &str,
         value_type: &str,
         data: &str,
     ) -> Result<(), OsError> {
         self.registry
-            .set_value_at(Some(Self::admin()), object, name, value_type, data)
+            .set_value_at(Some(Windows::admin_actor()), object, name, value_type, data)
     }
 }

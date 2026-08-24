@@ -8,9 +8,8 @@
 //! rule — is the same truth `ufw status` reports.
 //!
 //! Windows models its firewall policy in the registry
-//! ([`crate::windows::firewall_state::FirewallState`]).
-//! ([`NamespaceState`]); its faithful home is the registry, and that
-//! conversion is pending.
+//! ([`crate::windows::firewall_state::FirewallState`]): its faithful home
+//! is the registry files of the main tree, where a real machine keeps it.
 
 use engine::{ActorId, Engine, VirtualPath};
 

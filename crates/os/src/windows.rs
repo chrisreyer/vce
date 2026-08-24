@@ -570,7 +570,7 @@ impl Windows {
         // main tree at their real paths (`C:\Windows\System32\Config`).
         {
             let registry = windows.registry().expect("registry view");
-            let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            let admin = Some(Self::admin_actor());
             let run = RUN_KEY; // the autorun key: the classic startup location
             let _ = registry.set_value(
                 admin,
@@ -638,13 +638,13 @@ impl Windows {
         // The firewall policy: enabled by default, like a fresh install.
         let _ = windows
             .firewall()
-            .and_then(|firewall| firewall.set_enabled(None, true));
+            .and_then(|firewall| firewall.set_enabled(true));
         // The network state: a virtual Ethernet adapter (the VM's NIC) and
         // the standard service listeners, so `ipconfig` and
         // `netstat` report real state.
         if let Ok(network) = windows.namespace("network") {
             let state = crate::network::NetworkState::new(&windows.engine, network);
-            let actor = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+            let actor = Some(Self::admin_actor());
             let _ = state.set_interface(actor, "Ethernet", "10.0.2.15", "255.255.255.0");
             let _ = state.set_gateway(actor, "Ethernet", "10.0.2.2");
             for (name, protocol, port) in [
@@ -661,7 +661,7 @@ impl Windows {
         windows.bootstrap_filesystem(standard_user.as_deref())?;
         // Installed programs: the real programs under `C:\Program Files`,
         // each carrying its version as metadata (`wmic product` reads it).
-        let admin_actor = ActorId::new(ADMINISTRATOR_RID as u64);
+        let admin_actor = Self::admin_actor();
         if let Ok(program_files) = windows.engine.lookup(
             Some(admin_actor),
             &"/Program Files".parse().expect("valid path"),
@@ -1014,7 +1014,7 @@ impl Windows {
             ("ADMIN$", "C:\\Windows", "Remote Admin"),
             ("IPC$", "", "Remote IPC"),
         ] {
-            shares.add(None, name, path, remark)?;
+            shares.add(name, path, remark)?;
         }
         Ok(())
     }
@@ -1060,7 +1060,7 @@ impl Windows {
     }
 
     /// The administrator actor, used for OS-level registry maintenance.
-    fn admin_actor() -> engine::ActorId {
+    pub(crate) fn admin_actor() -> engine::ActorId {
         engine::ActorId::new(u64::from(ADMINISTRATOR_RID))
     }
 
@@ -1169,9 +1169,10 @@ impl Windows {
         ))
     }
 
-    /// The registry state: a view over the registry hive files in the main
-    /// tree (`C:\Windows\System32\Config`, and the signed-in user's
-    /// `NTUSER.DAT` for `HKCU`).
+    /// The registry state: the hive files in the main tree
+    /// (`C:\Windows\System32\Config`, and the signed-in user's `NTUSER.DAT`
+    /// for `HKCU`), shared by `reg` and the registry-backed views — where
+    /// a real IT professional looks for it.
     pub fn registry(&self) -> Result<crate::windows::registry::RegistryState<'_>, OsError> {
         let hkcu: engine::VirtualPath = format!("/Users/{}/NTUSER.DAT", self.standard_user)
             .parse()
@@ -1211,10 +1212,7 @@ impl Windows {
         let namespace_name = engine::Name::new(name).expect("valid namespace name");
         let namespace = self
             .engine
-            .create_detached_namespace(
-                Some(engine::ActorId::new(u64::from(ADMINISTRATOR_RID))),
-                namespace_name,
-            )
+            .create_detached_namespace(Some(Self::admin_actor()), namespace_name)
             .map_err(OsError::Engine)?;
         let id = namespace.id();
         namespaces.insert(name.to_owned(), id);
@@ -1341,7 +1339,7 @@ impl Windows {
 
     /// Creates the `C:\` layout as the Administrator.
     fn bootstrap_filesystem(&self, standard_user: Option<&str>) -> Result<(), OsError> {
-        let actor = Some(ActorId::new(ADMINISTRATOR_RID as u64));
+        let actor = Some(Self::admin_actor());
         let options = engine::CreateOptions::default();
         let mut paths: Vec<String> = LAYOUT.iter().map(|path| path.to_string()).collect();
         // The registry hive files: the system hives live in the main tree

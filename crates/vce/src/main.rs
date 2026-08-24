@@ -87,7 +87,8 @@ fn main() {
     }
 }
 
-/// Boots Windows, authenticates, and runs the PowerShell session.
+/// Boots Windows, authenticates, and runs the session (PowerShell by
+/// default, cmd with `--shell cmd`).
 fn run_windows(
     booted: Result<Windows, OsError>,
     identity: &HostIdentity,
@@ -291,5 +292,5 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
 
 /// The usage message.
 fn usage() -> String {
-    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell] [--user NAME] [--password WORD]".to_owned()
+    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell|cmd] [--user NAME] [--password WORD]".to_owned()
 }

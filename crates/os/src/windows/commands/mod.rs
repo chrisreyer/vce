@@ -23,7 +23,7 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
     let engine = windows.engine();
     // Windows commands live under /Windows/System32
     let system32_path: engine::VirtualPath = "/Windows/System32".parse().expect("valid path");
-    let admin_actor = engine::ActorId::new(u64::from(crate::windows::ADMINISTRATOR_RID));
+    let admin_actor = crate::windows::Windows::admin_actor();
     let system32 = engine.lookup(Some(admin_actor), &system32_path)?;
 
     let commands: Vec<(&str, std::sync::Arc<dyn WindowsCommand>)> = vec![

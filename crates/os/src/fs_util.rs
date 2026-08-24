@@ -15,9 +15,9 @@ pub const DEV_NULL: &str = "/dev/null";
 
 /// The standard attributes of a system file: root-owned, world-readable.
 ///
-/// This is the single statement of that policy; every OS-side writer of a
-/// system file (`ufw.conf`, unit definitions, `/run` state, audit logs,
-/// scenario seeding) cites it rather than restating the attributes.
+/// This is the statement of that policy for the boot layout; every
+/// OS-side writer that needs different attributes ([`Self::root_file_options_with_mode`])
+/// or writes through [`Self::write_root_file`] names the policy directly.
 pub fn root_file_options() -> CreateOptions {
     root_file_options_with_mode(FileMode::FILE_644)
 }
@@ -38,8 +38,9 @@ pub fn root_file_options_with_mode(mode: FileMode) -> CreateOptions {
 /// chain when missing and overwriting when present.
 ///
 /// This is the single implementation of "the OS maintains a system file"
-/// over the virtual filesystem. Anything that stores truth in a visible
-/// file writes through it, so ownership policy has one blast radius.
+/// over the virtual filesystem. Every writer of authoritative system state
+/// (`ufw.conf`, unit definitions, `/run` state, setup tools, the bootstrap)
+/// writes through it, so ownership policy has one blast radius.
 pub fn write_root_file(
     engine: &Engine,
     actor: Option<ActorId>,

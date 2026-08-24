@@ -11,13 +11,28 @@
 //!
 //! # Modules
 //!
+//! - [`audit`] — audit logging over the Engine's event stream.
+//! - [`datetime`] — virtual time formatting (shared by `date` and friends).
 //! - [`environment`] — the process environment and PATH.
+//! - [`error`] — the OS-layer error type.
+//! - [`firewall`] — the ufw firewall state, backed by its `/etc/ufw` files.
+//! - [`fs_util`] — shared filesystem helpers.
+//! - [`identity`] — the host-machine identity used to name a virtual machine.
+//! - [`network`] — virtual networking state (kernel state in a detached
+//!   namespace).
 //! - [`operating_system`] — the [`OperatingSystem`] trait implemented by each
 //!   concrete virtual OS.
+//! - [`process`] — the OS-visible process schema (kernel state in a detached
+//!   namespace).
+//! - [`programs`] — the shared installed-program representation.
+//! - [`runtime`] — command execution: behavior bindings, resolution, jobs.
 //! - [`security`] — credentials and authentication (OS-level concepts).
-//! - [`unix`] — the Unix security model and shared Unix operating system.
+//! - [`setup`] — the public machine-setup surface for scenarios and tests.
+//! - [`unix`] — the Unix security model, the shared Unix operating system,
+//!   and its systemd unit-file service state.
 //! - [`linux`] — the concrete Linux (Ubuntu-flavored) operating system.
-//! - [`macos`] — the concrete macOS operating system.
+//! - [`macos`] — the concrete macOS operating system, including the
+//!   `/Applications` bundle registry.
 //! - [`windows`] — the concrete Windows foundation.
 //!
 //! # Architecture notes
@@ -49,7 +64,6 @@
 //!   deliberate exemption to the default-host-dependence rule:
 //!   only identity *names* come from the host, never state.
 
-pub mod applications;
 pub mod audit;
 pub mod datetime;
 pub mod environment;
@@ -65,7 +79,6 @@ pub mod process;
 pub mod programs;
 pub mod runtime;
 pub mod security;
-pub mod service_state;
 pub mod setup;
 pub mod unix;
 pub mod windows;

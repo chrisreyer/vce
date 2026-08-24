@@ -1,17 +1,18 @@
 //! The [`Shell`] trait: the interface every shell implementation exposes.
 //!
 //! The Shell layer is a command language plus execution
-//! coordination. Concrete shells — a Bash-flavored shell, a Zsh flavor, and
-//! PowerShell for Windows — differ in their language flavor, prompt style,
-//! and builtins, but the application drives them through this trait, so a VM
+//! coordination. Concrete shells — Bash and Zsh on Unix, PowerShell and
+//! cmd on Windows — differ in their language flavor, prompt style, and
+//! builtins, but the application drives them through this trait, so a VM
 //! boots into whichever shell its OS declares (or the user selects with
 //! `--shell`).
 //!
 //! The trait is deliberately OS-agnostic: shells may sit on a Unix OS
 //! ([`Bash`](crate::bash::Bash), [`Zsh`](crate::zsh::Zsh)) or on Windows
-//! ([`PowerShell`](crate::powershell::PowerShell)), so the application
-//! (changing from Zsh → Bash changes shell behavior while preserving OS
-//! state) treats them uniformly.
+//! ([`PowerShell`](crate::powershell::PowerShell),
+//! [`Cmd`](crate::cmd::Cmd)), so the application (changing from Zsh → Bash
+//! changes shell behavior while preserving OS state) treats them
+//! uniformly.
 
 use engine::{Engine, Input, Output, Terminal, Timestamp, VirtualPath};
 use os::ExitStatus;
@@ -50,8 +51,8 @@ pub trait Shell {
     fn prompt(&self, hostname: &str) -> String;
 
     /// The banner printed before the first prompt, or `None` when the
-    /// shell prints none. Unix shells print the `Last login` line;
-    /// PowerShell prints its copyright banner.
+    /// shell prints none. Unix shells print the `Last login` line; the
+    /// Windows shells print their startup banners.
     fn banner(&self) -> Option<String>;
 
     /// Reports the terminal size, exported as `COLUMNS`/`LINES` so commands

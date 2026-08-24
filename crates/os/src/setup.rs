@@ -37,9 +37,9 @@ pub fn rerender_accounts(os: &UnixOs) -> Result<(), OsError> {
 /// Writes a root-owned system file, creating missing parents, with the
 /// given mode.
 ///
-/// The single implementation of "the OS maintains a system file": setup
-/// tools, command implementations, and the bootstrap all write through it,
-/// so ownership policy has one blast radius.
+/// The public spelling of the OS's system-file writer: every setup tool
+/// writes through it, and it delegates to the single implementation in
+/// [`crate::fs_util`], so ownership policy has one blast radius.
 pub fn write_system_file(
     engine: &Engine,
     actor: Option<ActorId>,

@@ -1393,7 +1393,6 @@ impl<'os> PowerShell<'os> {
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let actor = Some(self.actor);
         let services = match self.os.service_state() {
             Ok(services) => services,
             Err(error) => {
@@ -1402,7 +1401,7 @@ impl<'os> PowerShell<'os> {
             }
         };
         if let Some(target) = argv.get(1) {
-            let Some(object) = services.find(actor, target).unwrap_or(None) else {
+            let Some(object) = services.find(target).unwrap_or(None) else {
                 let _ = stderr.write(
                     format!(
                         "Get-Service : Cannot find any service with service name '{target}'.\n"
@@ -1412,12 +1411,12 @@ impl<'os> PowerShell<'os> {
                 return ExitStatus::FAILURE;
             };
             let (name, state) = services
-                .entries(actor)
+                .entries()
                 .unwrap_or_default()
                 .into_iter()
                 .find(|(_, entry_object)| *entry_object == object)
-                .map(|(name, _)| (name, services.state(actor, object)))
-                .unwrap_or_else(|| (target.to_owned(), services.state(actor, object)));
+                .map(|(name, _)| (name, services.state(object)))
+                .unwrap_or_else(|| (target.to_owned(), services.state(object)));
             let _ = stdout.write(
                 format!(
                     "Status   Name               DisplayName\n------   ----               -----------\n{:<7} {:<18} {}\n",
@@ -1430,8 +1429,8 @@ impl<'os> PowerShell<'os> {
         let _ = stdout.write(
             b"Status   Name               DisplayName\n------   ----               -----------\n",
         );
-        for (entry, object) in services.entries(actor).unwrap_or_default() {
-            let state = services.state(actor, object);
+        for (entry, object) in services.entries().unwrap_or_default() {
+            let state = services.state(object);
             let _ = stdout.write(format!("{:<7} {:<18} {}\n", state, entry, entry).as_bytes());
         }
         ExitStatus::SUCCESS

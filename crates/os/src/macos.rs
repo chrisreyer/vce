@@ -20,6 +20,7 @@ use super::unix::user::{UnixUser, UserId};
 use super::unix::{UnixGroupDatabase, UnixUserDatabase};
 use super::{Environment, OperatingSystem, OsError, UnixFlavor};
 
+pub mod applications;
 pub mod commands;
 
 /// The login shell of all default accounts.
@@ -148,7 +149,7 @@ impl MacOS {
         crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
         // A real bundle in `/Applications` with realistic metadata:
         // observable installation state without modeling the GUI.
-        let firefox_main = crate::applications::ApplicationRegistry::new().install(
+        let firefox_main = crate::macos::applications::ApplicationRegistry::new().install(
             unix.engine(),
             Some(crate::unix::user::UserId::ROOT.actor_id()),
             "Firefox",
@@ -160,7 +161,7 @@ impl MacOS {
             .expect("command map lock poisoned")
             .insert(
                 firefox_main,
-                std::sync::Arc::new(crate::applications::ApplicationCommand::new(
+                std::sync::Arc::new(crate::macos::applications::ApplicationCommand::new(
                     "Firefox", "17.2",
                 )),
             );

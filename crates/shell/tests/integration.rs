@@ -10,7 +10,7 @@ use shell::bash::Bash;
 use terminal::{Size, Terminal, TerminalModel};
 
 #[test]
-fn spec52_success_criteria() {
+fn end_to_end_shell_operations() {
     let linux = Linux::with_identity(
         &HostIdentity::new("demo", "demo-host"),
         Timestamp::from_nanos(1_772_323_200 * 1_000_000_000),

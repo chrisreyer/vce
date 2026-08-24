@@ -2,13 +2,13 @@
 //!
 //! Real systems keep `service` alongside `systemctl` as two spellings of
 //! one fact, and so does this OS: both commands read and mutate the same
-//! [`crate::service_state`] view (one fact, one authority). `service
+//! [`crate::unix::service_state`] view (one fact, one authority). `service
 //! --status-all` lists every installed unit; `status`/`start`/`stop`/
 //! `restart` report and change a unit's runtime state.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
-use crate::service_state::ServiceState;
+use crate::unix::service_state::ServiceState;
 
 /// The `service` command.
 pub struct Service;

@@ -7,7 +7,7 @@
 //! accounts, and environments.
 //!
 //! The OS-facing helpers (`create_file`, `chmod`, ...) are the primitives
-//! that OS commands (Phase 8) are built on. They always run their engine
+//! that OS commands are built on. They always run their engine
 //! mutations through the actor derived from the caller's credentials, so the
 //! policy is enforced on every operation.
 
@@ -198,11 +198,15 @@ impl UnixOs {
     /// The OS-visible detached namespace with the given name, creating it on
     /// first access.
     ///
-    /// Namespaces are created as root and are world-readable (0755), so every
-    /// user can observe the OS state they hold (`ps`, `ufw status`, ...);
-    /// individual objects inside a namespace carry their own ownership and
-    /// permissions. The handle is stable for the OS's lifetime, so multiple
-    /// sessions and runtimes share one namespace per OS.
+    /// Detached namespaces hold the OS state that has no file home on a real
+    /// machine — kernel state like processes and network interfaces, or a
+    /// remote server's registry like a package index — so it cannot live in
+    /// the main filesystem tree. Namespaces are created as root and are
+    /// world-readable (0755), so every user can observe the OS state they
+    /// hold (`ps`, `ufw status`, ...); individual objects inside a namespace
+    /// carry their own ownership and permissions. The handle is stable for
+    /// the OS's lifetime, so multiple sessions and runtimes share one
+    /// namespace per OS.
     pub fn namespace(&self, name: &str) -> Result<ObjectId, OsError> {
         let mut namespaces = self.namespaces.lock().expect("namespaces lock poisoned");
         if let Some(id) = namespaces.get(name) {
@@ -242,8 +246,8 @@ impl UnixOs {
 
     /// The service state of this OS: systemd's unit files,
     /// wants entries, and /run runtime state — the files themselves.
-    pub fn service_state(&self) -> Result<crate::service_state::ServiceState<'_>, OsError> {
-        Ok(crate::service_state::ServiceState::new(&self.engine))
+    pub fn service_state(&self) -> Result<crate::unix::service_state::ServiceState<'_>, OsError> {
+        Ok(crate::unix::service_state::ServiceState::new(&self.engine))
     }
 
     /// Allocates a process id for this OS.

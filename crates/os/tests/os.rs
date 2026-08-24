@@ -637,17 +637,15 @@ fn windows_services_shares_users_and_firewall_are_registry_state() {
     assert_eq!(start.data, "3", "TermService is demand start");
     let services = windows.service_state().expect("service state");
     let term_object = services
-        .find(None, "termService")
+        .find("termService")
         .unwrap()
         .expect("case-insensitive find");
     assert_eq!(
-        services.display_name(None, term_object),
+        services.display_name(term_object),
         "Remote Desktop Services"
     );
-    assert_eq!(services.start_type(None, term_object), "demand");
-    services
-        .set_start_type(None, term_object, "disabled")
-        .unwrap();
+    assert_eq!(services.start_type(term_object), "demand");
+    services.set_start_type(term_object, "disabled").unwrap();
     let start = registry
         .value(admin, term, "Start")
         .unwrap()
@@ -704,11 +702,7 @@ fn windows_services_shares_users_and_firewall_are_registry_state() {
         .unwrap()
         .expect("EnableFirewall exists");
     assert_eq!(enabled.data, "1");
-    windows
-        .firewall()
-        .unwrap()
-        .set_enabled(None, false)
-        .unwrap();
+    windows.firewall().unwrap().set_enabled(false).unwrap();
     let enabled = registry
         .value(admin, profile, "EnableFirewall")
         .unwrap()
@@ -1150,7 +1144,7 @@ fn macos_application_bundle_is_filesystem_state() {
     let root = demo_credentials_macos(&macos)
         .elevate(os::unix::user::UserId::ROOT, os::unix::group::GroupId::ROOT)
         .unwrap();
-    let registry = os::applications::ApplicationRegistry::new();
+    let registry = os::macos::applications::ApplicationRegistry::new();
     let apps = registry.list(unix.engine(), Some(root.actor())).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "Firefox.app");

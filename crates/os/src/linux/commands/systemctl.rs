@@ -1,9 +1,11 @@
-//! The `systemctl` command (Linux): systemd unit control over the
-//! unit state namespace.
+//! The `systemctl` command (Linux): systemd unit control over the unit
+//! state files.
 //!
-//! Units are objects whose content is `active` or `inactive`; `enable`/
-//! `disable` flip the `start_type` metadata. Output mirrors the real
-//! `systemctl` closely enough that the familiar forms read the same.
+//! Units are files: a definition under `/lib/systemd/system`, a wants
+//! entry when enabled, and a runtime-state file under `/run/systemd`;
+//! `enable`/`disable` create or remove the wants entry. Output mirrors
+//! the real `systemctl` closely enough that the familiar forms read the
+//! same.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -119,7 +121,7 @@ impl Systemctl {
     fn services<'os>(
         &self,
         context: &CommandContext<'os, '_, '_, '_>,
-    ) -> Result<crate::service_state::ServiceState<'os>, OsError> {
+    ) -> Result<crate::unix::service_state::ServiceState<'os>, OsError> {
         context.os.service_state()
     }
 

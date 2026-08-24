@@ -2,8 +2,8 @@
 //!
 //! These are genuine implementations over OS state: `net` reads
 //! and mutates the user and group databases and the password policy, `sc`
-//! controls the service state namespace, and the identity commands report
-//! the virtual computer.
+//! controls the service state in the registry service database, and the
+//! identity commands report the virtual computer.
 
 use engine::Input;
 
@@ -365,9 +365,8 @@ impl Net {
     /// `net share`: the share table and its mutations, over the registry
     /// share table.
     fn share(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
-        let actor = Some(context.actor);
         let shares = context.os.shares()?;
-        let entries = shares.entries(actor)?;
+        let entries = shares.entries()?;
         let args: Vec<String> = context.argv.iter().skip(2).cloned().collect();
         let Some(argument) = args.first() else {
             let _ = context.stdout.write(
@@ -391,7 +390,7 @@ impl Net {
                 let _ = context.stderr.write(b"The share name was not found.\n");
                 return Ok(ExitStatus::FAILURE);
             };
-            shares.remove(actor, name)?;
+            shares.remove(name)?;
             let _ = context
                 .stdout
                 .write(format!("{name} was deleted successfully.\n").as_bytes());
@@ -415,7 +414,7 @@ impl Net {
             .find_map(|arg| arg.strip_prefix("/remark:"))
             .map(ToOwned::to_owned)
             .unwrap_or_default();
-        shares.add(actor, name, resource, &remark)?;
+        shares.add(name, resource, &remark)?;
         let _ = context
             .stdout
             .write(b"The command completed successfully.\n");
@@ -423,7 +422,7 @@ impl Net {
     }
 }
 
-/// The `sc` command: service control over the service state namespace.
+/// The `sc` command: service control over the registry service database.
 /// `query`, `queryex`, `start`, `stop`, `config`, and `delete`
 /// are genuine: they read or mutate the service state, and every failure is
 /// a real Windows error.
@@ -453,7 +452,7 @@ impl WindowsCommand for Sc {
 }
 
 impl Sc {
-    /// The `services` namespace view of this OS.
+    /// The service state view of this OS.
     ///
     /// The view borrows only the OS, never the whole context, so commands
     /// can hold it while writing to the context's streams.
@@ -498,8 +497,8 @@ impl Sc {
     ) -> Result<String, OsError> {
         let name = engine.metadata(actor, object)?.name().as_str().to_owned();
         let services = self.services(context)?;
-        let state = services.state(actor, object);
-        let start_type = services.start_type(actor, object);
+        let state = services.state(object);
+        let start_type = services.start_type(object);
         let mut block = format!("SERVICE_NAME: {name}\n");
         block.push_str("        TYPE               : 20  WIN32_SHARE_PROCESS\n");
         block.push_str(self.start_type_line(&start_type));
@@ -512,15 +511,15 @@ impl Sc {
             let services = self.services(context)?;
             block.push_str(&format!(
                 "        BINARY_PATH_NAME     : {}\n",
-                services.binary_path(actor, object)
+                services.binary_path(object)
             ));
             block.push_str(&format!(
                 "        SERVICE_START_NAME   : {}\n",
-                services.account(actor, object)
+                services.account(object)
             ));
             block.push_str(&format!(
                 "        DISPLAY_NAME         : {}\n",
-                services.display_name(actor, object)
+                services.display_name(object)
             ));
             block.push_str("        DEPENDENCIES         : \n");
         }
@@ -535,11 +534,9 @@ impl Sc {
     fn find_service(
         &self,
         context: &WindowsCommandContext<'_>,
-        _engine: &engine::Engine,
-        actor: Option<engine::ActorId>,
         name: &str,
     ) -> Result<Option<engine::ObjectId>, OsError> {
-        self.services(context)?.find(actor, name)
+        self.services(context)?.find(name)
     }
 
     /// `sc query` and `sc queryex`: all services, or one by name.
@@ -560,7 +557,7 @@ impl Sc {
             }
         }
         if let Some(name) = named {
-            let Some(object) = self.find_service(context, engine, actor, &name)? else {
+            let Some(object) = self.find_service(context, &name)? else {
                 let _ = context.stderr.write(
                     b"[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
                 );
@@ -571,7 +568,7 @@ impl Sc {
             return Ok(ExitStatus::SUCCESS);
         }
         let mut output = String::new();
-        for (_entry, object) in self.services(context)?.entries(actor)? {
+        for (_entry, object) in self.services(context)?.entries()? {
             output.push_str(&self.status_block(context, engine, actor, object, extended, true)?);
         }
         let _ = context.stdout.write(output.as_bytes());
@@ -586,26 +583,25 @@ impl Sc {
             let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
-        let Some(object) = self.find_service(context, engine, actor, name)? else {
+        let Some(object) = self.find_service(context, name)? else {
             let _ = context.stderr.write(
                 b"[SC] StartService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
             );
             return Ok(ExitStatus::FAILURE);
         };
-        if self.services(context)?.start_type(actor, object) == "disabled" {
+        if self.services(context)?.start_type(object) == "disabled" {
             let _ = context.stderr.write(
                 b"[SC] StartService FAILED 1058:\n\nThe service cannot be started, either because it is disabled or because it has no enabled devices associated with it.\n",
             );
             return Ok(ExitStatus::FAILURE);
         }
-        if self.services(context)?.state(actor, object) == "running" {
+        if self.services(context)?.state(object) == "running" {
             let _ = context.stderr.write(
                 b"[SC] StartService FAILED 1056:\n\nAn instance of the service is already running.\n",
             );
             return Ok(ExitStatus::FAILURE);
         }
-        self.services(context)?
-            .set_state(actor, object, "running")?;
+        self.services(context)?.set_state(object, "running")?;
         let block = self.status_block(context, engine, actor, object, false, false)?;
         let _ = context.stdout.write(block.as_bytes());
         Ok(ExitStatus::SUCCESS)
@@ -619,20 +615,19 @@ impl Sc {
             let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
-        let Some(object) = self.find_service(context, engine, actor, name)? else {
+        let Some(object) = self.find_service(context, name)? else {
             let _ = context.stderr.write(
                 b"[SC] ControlService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
             );
             return Ok(ExitStatus::FAILURE);
         };
-        if self.services(context)?.state(actor, object) == "stopped" {
+        if self.services(context)?.state(object) == "stopped" {
             let _ = context
                 .stderr
                 .write(b"[SC] ControlService FAILED 1062:\n\nThe service has not been started.\n");
             return Ok(ExitStatus::FAILURE);
         }
-        self.services(context)?
-            .set_state(actor, object, "stopped")?;
+        self.services(context)?.set_state(object, "stopped")?;
         let block = self.status_block(context, engine, actor, object, false, false)?;
         let _ = context.stdout.write(block.as_bytes());
         Ok(ExitStatus::SUCCESS)
@@ -640,13 +635,11 @@ impl Sc {
 
     /// `sc config <name> start= <auto|demand|disabled>`: the start type.
     fn config(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
-        let actor = Some(context.actor);
-        let engine = context.os.engine();
         let Some(name) = context.argv.get(2) else {
             let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
-        let Some(object) = self.find_service(context, engine, actor, name)? else {
+        let Some(object) = self.find_service(context, name)? else {
             let _ = context.stderr.write(
                 b"[SC] ChangeServiceConfig FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
             );
@@ -676,8 +669,7 @@ impl Sc {
                 return Ok(ExitStatus::FAILURE);
             }
         };
-        self.services(context)?
-            .set_start_type(actor, object, canonical)?;
+        self.services(context)?.set_start_type(object, canonical)?;
         let _ = context
             .stdout
             .write(b"[SC] ChangeServiceConfig SUCCESS\n\nThe operation completed successfully.\n");
@@ -692,7 +684,7 @@ impl Sc {
             let _ = context.stderr.write(SC_INVALID_SYNTAX);
             return Ok(ExitStatus::FAILURE);
         };
-        let Some(object) = self.find_service(context, engine, actor, name)? else {
+        let Some(object) = self.find_service(context, name)? else {
             let _ = context.stderr.write(
                 b"[SC] DeleteService FAILED 1072:\n\nThe specified service has already been deleted.\n",
             );

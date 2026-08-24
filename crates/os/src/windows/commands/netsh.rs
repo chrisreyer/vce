@@ -65,10 +65,7 @@ impl Netsh {
         };
         // Changing firewall state requires administrative rights.
         context.require_administrator()?;
-        context
-            .os
-            .firewall()?
-            .set_enabled(Some(context.actor), enabled)?;
+        context.os.firewall()?.set_enabled(enabled)?;
         let _ = context.stdout.write(b"Ok.\n");
         Ok(ExitStatus::SUCCESS)
     }
@@ -84,7 +81,7 @@ impl Netsh {
         }
         let state_only = args.get(1).is_some_and(|arg| arg == "state");
         let firewall = context.os.firewall()?;
-        let enabled = firewall.is_enabled(Some(context.actor))?;
+        let enabled = firewall.is_enabled()?;
         let state = if enabled { "ON" } else { "OFF" };
         let mut output = String::new();
         for profile in ["Domain", "Private", "Public"] {
@@ -168,10 +165,7 @@ impl Netsh {
         };
         // Changing firewall rules requires administrative rights.
         context.require_administrator()?;
-        context
-            .os
-            .firewall()?
-            .add_rule(Some(context.actor), &rule)?;
+        context.os.firewall()?.add_rule(&rule)?;
         let _ = context.stdout.write(b"Ok.\n");
         Ok(ExitStatus::SUCCESS)
     }
@@ -189,11 +183,7 @@ impl Netsh {
         };
         // Changing firewall rules requires administrative rights.
         context.require_administrator()?;
-        if !context
-            .os
-            .firewall()?
-            .remove_named_rule(Some(context.actor), name)?
-        {
+        if !context.os.firewall()?.remove_named_rule(name)? {
             let _ = context
                 .stderr
                 .write(b"No rules match the specified criteria.\n");
@@ -212,7 +202,7 @@ impl Netsh {
             return Ok(ExitStatus::FAILURE);
         }
         let firewall = context.os.firewall()?;
-        let rules = firewall.rules(Some(context.actor))?;
+        let rules = firewall.rules()?;
         if rules.is_empty() {
             let _ = context
                 .stdout

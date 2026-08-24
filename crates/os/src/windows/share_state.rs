@@ -1,14 +1,13 @@
-//! Windows file-share state, stored where a real IT professional looks
-//! for it: the registry.
+//! Windows file-share state, stored where a real IT professional looks for
+//! it: the registry share table.
 //!
-//! `net share` is a thin view over the `Shares` registry key of the
-//! LanmanServer service: one REG_MULTI_SZ value per share, named by the
-//! share, carrying `Path=` and `Remark=` lines exactly as real Windows
-//! stores them. `reg query` shows what `net share` reports.
-
-use engine::ActorId;
+//! Every share is one REG_MULTI_SZ value of the `Shares` key under the
+//! LanmanServer service, named by the share and carrying `Path=` and
+//! `Remark=` lines exactly as real Windows stores them. `net share` and
+//! `reg query` read and mutate the same facts.
 
 use crate::OsError;
+use crate::windows::Windows;
 use crate::windows::registry::RegistryState;
 
 /// The registry path of the share table, below the HKLM hive.
@@ -28,22 +27,14 @@ impl<'a> ShareState<'a> {
         Self { registry }
     }
 
-    /// The administrator actor the share table belongs to.
-    fn admin() -> ActorId {
-        engine::ActorId::new(u64::from(crate::windows::ADMINISTRATOR_RID))
-    }
-
     /// Every share, as `(name, resource path, remark)`.
-    pub fn entries(
-        &self,
-        _actor: Option<ActorId>,
-    ) -> Result<Vec<(String, String, String)>, OsError> {
-        let admin = Some(Self::admin());
+    pub fn entries(&self) -> Result<Vec<(String, String, String)>, OsError> {
+        let admin = Some(Windows::admin_actor());
         let Some(key) = self.registry.key(admin, "HKLM", SHARES_KEY)? else {
             return Ok(Vec::new());
         };
         let mut shares = Vec::new();
-        for value in self.registry.values(Some(Self::admin()), key)? {
+        for value in self.registry.values(admin, key)? {
             let mut path = String::new();
             let mut remark = String::new();
             for line in value.data.lines() {
@@ -59,14 +50,8 @@ impl<'a> ShareState<'a> {
     }
 
     /// Adds or replaces a share.
-    pub fn add(
-        &self,
-        _actor: Option<ActorId>,
-        name: &str,
-        path: &str,
-        remark: &str,
-    ) -> Result<(), OsError> {
-        let admin = Some(Self::admin());
+    pub fn add(&self, name: &str, path: &str, remark: &str) -> Result<(), OsError> {
+        let admin = Some(Windows::admin_actor());
         let data = format!("Path={path}\nRemark={remark}\nType=0");
         self.registry
             .set_value(admin, "HKLM", SHARES_KEY, name, SHARE_VALUE_TYPE, &data)?;
@@ -74,8 +59,8 @@ impl<'a> ShareState<'a> {
     }
 
     /// Removes a share; returns whether it existed.
-    pub fn remove(&self, _actor: Option<ActorId>, name: &str) -> Result<bool, OsError> {
-        let admin = Some(Self::admin());
+    pub fn remove(&self, name: &str) -> Result<bool, OsError> {
+        let admin = Some(Windows::admin_actor());
         let Some(key) = self.registry.key(admin, "HKLM", SHARES_KEY)? else {
             return Ok(false);
         };

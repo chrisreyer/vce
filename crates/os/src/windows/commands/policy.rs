@@ -402,9 +402,7 @@ pub(crate) fn write_policy_file(
                 name,
                 Some(content.to_vec()),
                 engine::CreateOptions {
-                    owner: Some(engine::ActorId::new(u64::from(
-                        crate::windows::ADMINISTRATOR_RID,
-                    ))),
+                    owner: Some(crate::windows::Windows::admin_actor()),
                     ..engine::CreateOptions::default()
                 },
             )?;

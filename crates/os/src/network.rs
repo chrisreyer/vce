@@ -1,9 +1,11 @@
 //! Virtual networking state.
 //!
-//! Networking is OS-layer state modeled via Engine detached namespace
-//! objects. Each interface is an object in the OS's `network` namespace with
-//! its address and netmask stored as metadata extensions, so `ifconfig` and
-//! `ip` observe and modify real state rather than scripted responses.
+//! Real network state is kernel state: no file on disk holds it (`ifconfig`
+//! reads the kernel, not `/etc`), so there is no place for it in the main
+//! filesystem tree. It lives in the OS's detached `network` namespace
+//! instead. Each interface is an object in that namespace with its address
+//! and netmask stored as metadata extensions, so `ifconfig` and `ip`
+//! observe and modify real state rather than scripted responses.
 
 use engine::{ActorId, CreateOptions, Engine, MetadataPatch, MetadataValue, Name, ObjectId};
 

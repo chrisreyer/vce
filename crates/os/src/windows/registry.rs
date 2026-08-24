@@ -173,6 +173,35 @@ impl<'a> RegistryState<'a> {
         Ok(None)
     }
 
+    /// Reads a value file object into a [`RegistryValue`].
+    fn read_value(
+        &self,
+        actor: Option<ActorId>,
+        object: ObjectId,
+        name: &str,
+    ) -> Result<RegistryValue, OsError> {
+        let metadata = self.engine.metadata(actor, object)?;
+        let value_type = metadata
+            .extension(TYPE_KEY)
+            .and_then(|value| match value {
+                engine::MetadataValue::String(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "REG_SZ".to_owned());
+        let data = self
+            .engine
+            .read(actor, object)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        Ok(RegistryValue {
+            name: name.to_owned(),
+            value_type,
+            data,
+        })
+    }
+
     /// Returns a value of a key, if it exists.
     pub fn value(
         &self,
@@ -180,31 +209,10 @@ impl<'a> RegistryState<'a> {
         key: ObjectId,
         name: &str,
     ) -> Result<Option<RegistryValue>, OsError> {
-        for (entry, object) in self.engine.list(actor, key)? {
-            if entry.as_str() == name {
-                let metadata = self.engine.metadata(actor, object)?;
-                let value_type = metadata
-                    .extension(TYPE_KEY)
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "REG_SZ".to_owned());
-                let data = self
-                    .engine
-                    .read(actor, object)
-                    .ok()
-                    .flatten()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
-                return Ok(Some(RegistryValue {
-                    name: name.to_owned(),
-                    value_type,
-                    data,
-                }));
-            }
-        }
-        Ok(None)
+        let Some(object) = self.child(actor, key, name)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.read_value(actor, object, name)?))
     }
 
     /// All values of a key.
@@ -216,26 +224,7 @@ impl<'a> RegistryState<'a> {
         let mut values = Vec::new();
         for (entry, object) in self.engine.list(actor, key)? {
             if self.engine.read(actor, object).ok().flatten().is_some() {
-                let metadata = self.engine.metadata(actor, object)?;
-                let value_type = metadata
-                    .extension(TYPE_KEY)
-                    .and_then(|value| match value {
-                        engine::MetadataValue::String(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "REG_SZ".to_owned());
-                let data = self
-                    .engine
-                    .read(actor, object)
-                    .ok()
-                    .flatten()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
-                values.push(RegistryValue {
-                    name: entry.as_str().to_owned(),
-                    value_type,
-                    data,
-                });
+                values.push(self.read_value(actor, object, entry.as_str())?);
             }
         }
         Ok(values)

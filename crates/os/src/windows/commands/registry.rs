@@ -1,5 +1,5 @@
-//! The `reg` command: registry queries and mutations over the
-//! registry state namespace, with real Windows output and errors.
+//! The `reg` command: registry queries and mutations over the registry
+//! hive files in the main tree, with real Windows output and errors.
 
 use engine::ObjectId;
 

@@ -1,6 +1,9 @@
 //! The OS-visible process representation.
 //!
-//! An invocation is recorded as an object in the OS's `processes` detached
+//! Processes are kernel state on a real machine: no file on disk holds the
+//! process table (`ps` asks the kernel, not `/proc` entries), so the state
+//! has no home in the main filesystem tree and lives in the OS's detached
+//! `processes` namespace. An invocation is recorded as an object in that
 //! namespace: its name is the pid, and every observable fact about it is
 //! metadata extensions. This module is the single authoritative description
 //! of that schema — the Unix and Windows runtimes create and finalize
