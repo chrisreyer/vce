@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/os", "crates/shell", "crates/terminal", "crates/vce", "cyber_range"]
+members = ["crates/engine", "crates/os", "crates/shell", "crates/terminal", "crates/vce"]
 
 [workspace.package]
 edition = "2024"
