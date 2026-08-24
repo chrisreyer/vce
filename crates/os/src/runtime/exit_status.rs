@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// The exit status of a finished command invocation (spec §29).
+/// The exit status of a finished command invocation.
 ///
 /// The Shell uses exit status for `&&`/`||`, `if`/`while`/`until`, scripts,
 /// and pipelines. Zero is success; any other value is a failure carrying a

@@ -1,4 +1,4 @@
-//! Windows path conventions (spec §46).
+//! Windows path conventions.
 //!
 //! Windows paths use backslashes and drive prefixes; the engine's internal
 //! form uses `/` with no drive. This module is the single translation
@@ -15,7 +15,15 @@ pub fn normalize(path: &str) -> String {
     {
         normalized.drain(..2);
     }
-    normalized.trim_end_matches('/').to_owned()
+    if normalized.is_empty() {
+        return "/".to_owned();
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// The display form of an engine path: `C:\Users\Rey`.

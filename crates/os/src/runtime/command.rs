@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use engine::{Input, Output, VirtualPath};
+use engine::{Input, Output, Terminal, VirtualPath};
 
 use crate::environment::Environment;
 use crate::error::OsError;
@@ -15,7 +15,7 @@ use super::exit_status::ExitStatus;
 /// A command's execution result: the exit status, or a runtime error.
 pub type CommandResult = Result<ExitStatus, OsError>;
 
-/// A command implementation (spec §20).
+/// A command implementation.
 ///
 /// Commands are genuine implementations: they perform actual operations
 /// against virtual state and must not return scripted results unrelated to
@@ -31,7 +31,7 @@ pub trait Command: Send + Sync {
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> CommandResult;
 }
 
-/// Everything a command invocation can access (spec §16, §20).
+/// Everything a command invocation can access.
 ///
 /// The runtime constructs one context per invocation: the OS, the session
 /// credentials, the working directory, the argument vector (program name in
@@ -61,10 +61,11 @@ pub struct CommandContext<'os, 'a, 't, 'l> {
     pub stdout: &'a mut dyn Output,
     /// Standard error.
     pub stderr: &'a mut dyn Output,
-    /// The terminal, when the invocation owns one.
-    pub terminal: Option<&'t mut dyn terminal::Terminal>,
+    /// The terminal, when the invocation owns one (the engine's generic
+    /// terminal interface; the concrete implementation lives above the OS).
+    pub terminal: Option<&'t mut dyn Terminal>,
     /// A launcher for starting further invocations, when the command may
-    /// re-enter execution (spec §27). Commands such as `sudo` use it to run
+    /// re-enter execution. Commands such as `sudo` use it to run
     /// a target command with the session's standard streams; ordinary
     /// commands receive `None`.
     pub launcher: Option<&'l mut dyn Launcher>,

@@ -1,4 +1,4 @@
-//! The `netstat` command (Linux, spec §40): network connections.
+//! The `netstat` command (Linux): network connections.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};

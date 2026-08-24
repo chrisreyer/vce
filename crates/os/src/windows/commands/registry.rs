@@ -1,4 +1,4 @@
-//! The `reg` command (spec §46): registry queries and mutations over the
+//! The `reg` command: registry queries and mutations over the
 //! registry state namespace, with real Windows output and errors.
 
 use engine::ObjectId;

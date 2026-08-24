@@ -1,4 +1,4 @@
-//! Virtual networking state (spec §40).
+//! Virtual networking state.
 //!
 //! Networking is OS-layer state modeled via Engine detached namespace
 //! objects. Each interface is an object in the OS's `network` namespace with
@@ -43,7 +43,7 @@ pub struct Interface {
     pub gateway: String,
 }
 
-/// A listening socket, as reported by `netstat` (spec §40).
+/// A listening socket, as reported by `netstat`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listener {
     /// The service name (for example `RpcSs`).
@@ -181,7 +181,7 @@ impl<'a> NetworkState<'a> {
             .into_iter()
             .find(|entry| entry.0.as_str() == name)
             .map(|entry| entry.1)
-            .ok_or(engine::Error::ObjectNotFound(ObjectId::new(0)))?;
+            .ok_or_else(|| OsError::UnknownInterface(name.to_owned()))?;
         let patch = MetadataPatch {
             extensions: [(
                 GATEWAY_KEY.to_owned(),

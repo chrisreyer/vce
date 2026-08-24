@@ -1,11 +1,11 @@
-//! Password prompts (spec §10.1).
+//! Password prompts.
 //!
 //! `sudo` and `su` must read a password without echoing it. Interactive
 //! commands have an empty byte stdin (the session drives the terminal), so
 //! the prompt reads keys from the terminal when one is available and falls
 //! back to a line of byte stdin otherwise (scripts, pipes).
 
-use engine::{Input, Output};
+use engine::{Input, Key, Output, Terminal};
 
 /// Reads a password without echoing it.
 ///
@@ -13,7 +13,7 @@ use engine::{Input, Output};
 /// a real terminal in no-echo mode); otherwise one line is read from the
 /// byte stream. Returns `None` when input is exhausted.
 pub fn read_password(
-    terminal: Option<&mut &mut dyn terminal::Terminal>,
+    terminal: Option<&mut &mut dyn Terminal>,
     stdin: &mut dyn Input,
     prompt: &str,
     prompt_out: &mut dyn Output,
@@ -23,11 +23,11 @@ pub fn read_password(
         let mut password = String::new();
         while let Some(key) = terminal.next_key() {
             match key.key {
-                terminal::Key::Enter => break,
-                terminal::Key::Backspace => {
+                Key::Enter => break,
+                Key::Backspace => {
                     password.pop();
                 }
-                terminal::Key::Character => {
+                Key::Character => {
                     if let Some(character) = key.character {
                         password.push(character);
                     }

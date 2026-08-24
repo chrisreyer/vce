@@ -1,4 +1,4 @@
-//! Unix permission modes (spec §10).
+//! Unix permission modes.
 //!
 //! A [`FileMode`] holds the 9 read/write/execute bits for the owner, group,
 //! and other classes, plus the setuid, setgid, and sticky bits. The Engine
@@ -29,6 +29,10 @@ impl FileMode {
     pub const FILE_755: Self = Self(0o755);
     /// The conventional file mode `rw-r--r--` (0644).
     pub const FILE_644: Self = Self(0o644);
+
+    /// A world read/writable file — the classic "everyone can tamper with
+    /// this" misconfiguration.
+    pub const WORLD_READ_WRITE: Self = Self(0o666);
     /// The private file mode `rw-------` (0600), used for `/etc/shadow` and similar.
     pub const FILE_600: Self = Self(0o600);
     /// The private directory mode `rwx------` (0700), used for `/root`.

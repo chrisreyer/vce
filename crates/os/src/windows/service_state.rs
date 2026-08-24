@@ -1,16 +1,14 @@
-//! Service and unit state as Engine state (spec §46).
+//! Windows service state as Engine state.
 //!
-//! Windows services and Linux systemd units are the same underlying
-//! relation: a named unit in the OS's `services` detached namespace whose
-//! *content* is its run state, with its start type and description as
-//! metadata extensions. This module is the single description of that
-//! schema, so `sc`, `systemctl`, and `Get-Service` observe and mutate the
-//! same shape instead of each restating it.
+//! A service is a named unit in the OS's `services` detached namespace
+//! whose *content* is its run state, with its start type and description
+//! as metadata extensions. This module is the single description of that
+//! schema, so `sc` and `Get-Service` observe and mutate the same shape.
+//! The faithful home of this state is the registry; that conversion is
+//! pending.
 //!
-//! The state vocabulary is per-OS domain truth and lives with each flavor
-//! (Windows: `running`/`stopped`, `auto`/`demand`/`disabled`; Linux:
-//! `active`/`inactive`, `enabled`/`disabled`), exactly as the real tools
-//! report it.
+//! The state vocabulary is per-OS domain truth: `running`/`stopped`,
+//! `auto`/`demand`/`disabled`, exactly as the real tools report it.
 
 use engine::{ActorId, Engine, MetadataPatch, MetadataValue, ObjectId};
 

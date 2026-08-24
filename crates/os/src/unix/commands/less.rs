@@ -1,4 +1,6 @@
-//! The `less` pager (spec §31).
+//! The `less` pager.
+
+use engine::Key;
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -34,16 +36,63 @@ impl Command for Less {
         }
 
         if let Some(terminal) = context.terminal.as_mut() {
+            // Paged view like `man`, so scroll wheel / arrows actually scroll.
+            let size = terminal.size();
+            let view_rows = usize::from(size.rows).max(5) - 1;
+            let text = String::from_utf8_lossy(&content).into_owned();
+            let lines: Vec<String> = text.lines().map(|l| l.to_owned()).collect();
+            let mut offset = 0usize;
             terminal.enter_alternate_screen();
-            terminal.write(&content);
-            // Wait for q
-            while let Some(event) = terminal.next_key() {
+            loop {
+                let visible = &lines[offset..offset.saturating_add(view_rows).min(lines.len())];
+                let mut frame = String::new();
+                frame.push_str("\x1b[2J\x1b[H");
+                for line in visible {
+                    frame.push_str(line);
+                    frame.push_str("\x1b[K\n");
+                }
+                for _ in visible.len()..view_rows {
+                    frame.push_str("\x1b[K\n");
+                }
+                frame.push_str(&format!(
+                    "\x1b[K{}  {}/{}",
+                    "(END)",
+                    offset + 1,
+                    lines.len().max(1)
+                ));
+                terminal.write(frame.as_bytes());
+
+                let Some(event) = terminal.next_key() else {
+                    continue;
+                };
                 if event.character == Some('q')
                     || event.character == Some('Q')
-                    || event.key == terminal::Key::Enter
+                    || event.key == Key::Enter
                     || event.is_ctrl_c()
                 {
                     break;
+                }
+                match event.key {
+                    Key::Character if event.character == Some(' ') => {
+                        offset = offset
+                            .saturating_add(view_rows)
+                            .min(lines.len().saturating_sub(1));
+                    }
+                    Key::PageDown => {
+                        offset = offset
+                            .saturating_add(view_rows)
+                            .min(lines.len().saturating_sub(1));
+                    }
+                    Key::ArrowDown => {
+                        offset = offset.saturating_add(1).min(lines.len().saturating_sub(1));
+                    }
+                    Key::PageUp => {
+                        offset = offset.saturating_sub(view_rows);
+                    }
+                    Key::ArrowUp => {
+                        offset = offset.saturating_sub(1);
+                    }
+                    _ => {}
                 }
             }
             terminal.leave_alternate_screen();

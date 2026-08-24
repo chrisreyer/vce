@@ -1,4 +1,4 @@
-//! The `man` command (spec §31, §52).
+//! The `man` command.
 //!
 //! Displays manual pages on the alternate screen in the BSD style macOS
 //! ships: a header (`LS(1)  System General Commands Manual  LS(1)`),
@@ -6,6 +6,8 @@
 //! HISTORY, BUGS), a footer, and the `(END)` marker from the pager. The
 //! page is formatted to the terminal width and pages through it with
 //! `space`, the arrows, and Page Up/Down; `q`, `Enter`, or Ctrl+C quits.
+
+use engine::Key;
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -16,7 +18,7 @@ const FOOTER_DATE: &str = "August 31, 2020";
 /// The pager status shown at the end of the page.
 const END_MARKER: &str = "(END)";
 
-/// Displays a manual page on the alternate screen (spec §32).
+/// Displays a manual page on the alternate screen.
 pub struct Man;
 
 impl Command for Man {
@@ -69,25 +71,28 @@ impl Command for Man {
                 let Some(event) = terminal.next_key() else {
                     continue;
                 };
-                if event.character == Some('q')
-                    || event.key == terminal::Key::Enter
-                    || event.is_ctrl_c()
-                {
+                if event.character == Some('q') || event.key == Key::Enter || event.is_ctrl_c() {
                     break;
                 }
                 match event.key {
-                    terminal::Key::Character if event.character == Some(' ') => {
+                    Key::Character if event.character == Some(' ') => {
                         offset = offset
                             .saturating_add(view_rows)
                             .min(page.len().saturating_sub(1));
                     }
-                    terminal::Key::PageDown | terminal::Key::ArrowDown => {
+                    Key::PageDown => {
                         offset = offset
                             .saturating_add(view_rows)
                             .min(page.len().saturating_sub(1));
                     }
-                    terminal::Key::PageUp | terminal::Key::ArrowUp => {
+                    Key::ArrowDown => {
+                        offset = offset.saturating_add(1).min(page.len().saturating_sub(1));
+                    }
+                    Key::PageUp => {
                         offset = offset.saturating_sub(view_rows);
+                    }
+                    Key::ArrowUp => {
+                        offset = offset.saturating_sub(1);
                     }
                     _ => {}
                 }

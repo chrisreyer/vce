@@ -4,6 +4,7 @@ use engine::{ActorId, CreateOptions, Engine, Name, ObjectId, VirtualPath};
 
 use crate::OsError;
 use crate::unix::attrs::UnixAttrs;
+use crate::unix::group::GroupId;
 use crate::unix::mode::FileMode;
 
 /// The path of the virtual null device.
@@ -11,6 +12,89 @@ use crate::unix::mode::FileMode;
 /// The OS owns the semantics: writes to it are discarded, reads yield
 /// nothing.
 pub const DEV_NULL: &str = "/dev/null";
+
+/// The standard attributes of a system file: root-owned, world-readable.
+///
+/// This is the single statement of that policy; every OS-side writer of a
+/// system file (`ufw.conf`, unit definitions, `/run` state, audit logs,
+/// scenario seeding) cites it rather than restating the attributes.
+pub fn root_file_options() -> CreateOptions {
+    root_file_options_with_mode(FileMode::FILE_644)
+}
+
+/// [`Self::root_file_options`] with an explicit mode.
+pub fn root_file_options_with_mode(mode: FileMode) -> CreateOptions {
+    CreateOptions {
+        owner: Some(crate::unix::user::UserId::ROOT.actor_id()),
+        authorization: UnixAttrs {
+            mode,
+            gid: GroupId::ROOT,
+        }
+        .to_authorization(),
+    }
+}
+
+/// Writes a root-owned, world-readable system file, creating its parent
+/// chain when missing and overwriting when present.
+///
+/// This is the single implementation of "the OS maintains a system file"
+/// over the virtual filesystem. Anything that stores truth in a visible
+/// file writes through it, so ownership policy has one blast radius.
+pub fn write_root_file(
+    engine: &Engine,
+    actor: Option<ActorId>,
+    path: &str,
+    content: &[u8],
+) -> Result<ObjectId, OsError> {
+    write_root_file_with_mode(engine, actor, path, content, FileMode::FILE_644)
+}
+
+/// [`Self::write_root_file`] with an explicit mode, for the rare system
+/// file whose real counterpart is not world-readable (an executable
+/// planted script, a private key).
+pub fn write_root_file_with_mode(
+    engine: &Engine,
+    actor: Option<ActorId>,
+    path: &str,
+    content: &[u8],
+    mode: FileMode,
+) -> Result<ObjectId, OsError> {
+    let path: VirtualPath = path.parse()?;
+    let options = CreateOptions {
+        owner: Some(crate::unix::user::UserId::ROOT.actor_id()),
+        authorization: UnixAttrs {
+            mode,
+            gid: GroupId::ROOT,
+        }
+        .to_authorization(),
+    };
+    match engine.lookup(actor, &path) {
+        Ok(object) => {
+            engine.write(actor, object, content.to_vec())?;
+            Ok(object)
+        }
+        Err(_) => {
+            let parent = path.parent().expect("absolute path has a parent").clone();
+            let dir_options = CreateOptions {
+                owner: Some(crate::unix::user::UserId::ROOT.actor_id()),
+                authorization: UnixAttrs {
+                    mode: FileMode::DIR_755,
+                    gid: GroupId::ROOT,
+                }
+                .to_authorization(),
+            };
+            let parent = ensure_directory_chain(engine, actor, &parent, &dir_options)?;
+            let name = Name::new(path.name().expect("absolute path has a name"))?;
+            Ok(engine.create_file_with_options(
+                actor,
+                parent,
+                name,
+                Some(content.to_vec()),
+                options,
+            )?)
+        }
+    }
+}
 
 /// Returns `true` when the path refers to the virtual null device.
 pub fn is_null_device(path: &VirtualPath) -> bool {
@@ -21,9 +105,8 @@ pub fn is_null_device(path: &VirtualPath) -> bool {
 /// the given `options`.
 ///
 /// This is the single implementation of `mkdir -p` semantics over the virtual
-/// filesystem (spec §6). Both Unix bootstrap and Windows bootstrap use it,
-/// so a change to directory-creation policy has a single blast radius (spec
-/// “no structural DRY violation”).
+/// filesystem. Both Unix bootstrap and Windows bootstrap use it, so a change
+/// to directory-creation policy has a single blast radius.
 pub(crate) fn ensure_directory_chain(
     engine: &Engine,
     actor: Option<ActorId>,
@@ -49,7 +132,7 @@ pub(crate) fn ensure_directory_chain(
 
 /// Creates an executable file in `directory` if it does not already exist.
 ///
-/// This is the single implementation for `*/bin/*` population (spec §21).
+/// This is the single implementation for `*/bin/*` population.
 /// All OS layers (Unix shared, Linux, macOS, Windows) use this helper so a
 /// change to executable-file policy has a single blast radius.
 pub(crate) fn create_executable(

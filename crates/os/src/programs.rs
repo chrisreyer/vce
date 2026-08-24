@@ -1,4 +1,4 @@
-//! Installed programs (spec §37).
+//! Installed programs.
 //!
 //! An installed program is the same relation on every OS flavor: a
 //! directory under the programs directory carrying its version as the

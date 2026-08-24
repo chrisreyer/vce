@@ -70,6 +70,9 @@ impl Command for Find {
 }
 
 impl Find {
+    /// Walks one path, reporting per-entry errors instead of aborting the
+    /// whole traversal (a single unreadable directory must not hide the
+    /// rest of the tree).
     fn walk(
         &self,
         context: &mut CommandContext<'_, '_, '_, '_>,
@@ -79,7 +82,15 @@ impl Find {
         type_filter: &Option<String>,
     ) -> Result<(), OsError> {
         let actor = Some(context.credentials.actor());
-        let object = context.os.engine().lookup(actor, path)?;
+        let object = match context.os.engine().lookup(actor, path) {
+            Ok(object) => object,
+            Err(_) => {
+                let _ = context
+                    .stderr
+                    .write(format!("find: '{display}': Permission denied\n").as_bytes());
+                return Ok(());
+            }
+        };
         let is_directory = context.os.engine().children(actor, object).is_ok();
 
         let name = path
@@ -105,7 +116,16 @@ impl Find {
         }
 
         if is_directory {
-            for (child_name, _) in context.os.engine().list(actor, object)? {
+            let children = match context.os.engine().list(actor, object) {
+                Ok(children) => children,
+                Err(_) => {
+                    let _ = context
+                        .stderr
+                        .write(format!("find: '{display}': Permission denied\n").as_bytes());
+                    return Ok(());
+                }
+            };
+            for (child_name, _) in children {
                 let child = path.join(&child_name);
                 let child_display = if display == "/" {
                     format!("/{child_name}")

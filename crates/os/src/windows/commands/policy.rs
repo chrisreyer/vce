@@ -1,4 +1,4 @@
-//! Windows security-policy tools: `secedit` and `auditpol` (spec §46).
+//! Windows security-policy tools: `secedit` and `auditpol`.
 //!
 //! Both operate on the OS's authoritative policy state: `secedit` exports
 //! and imports the whole policy as a real INF-format file, and `auditpol`
@@ -61,6 +61,8 @@ impl Secedit {
 
     /// `secedit /configure /db <file> /cfg <file>`: apply a policy file.
     fn configure(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        // Rewriting security policy requires administrative rights.
+        context.require_administrator()?;
         let Some(cfg) = context.argv.iter().position(|arg| arg == "/cfg") else {
             let _ = context.stderr.write(b"secedit: missing /cfg <file>\n");
             return Ok(ExitStatus::FAILURE);
@@ -290,6 +292,8 @@ impl Auditpol {
 
     /// `auditpol /set /category:<name> /success:... /failure:...`.
     fn set(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        // Changing the audit policy requires administrative rights.
+        context.require_administrator()?;
         let mut audit = context.os.audit_policy();
         let Some(category) = context
             .argv
@@ -398,7 +402,9 @@ pub(crate) fn write_policy_file(
                 name,
                 Some(content.to_vec()),
                 engine::CreateOptions {
-                    owner: Some(engine::ActorId::new(500)),
+                    owner: Some(engine::ActorId::new(u64::from(
+                        crate::windows::ADMINISTRATOR_RID,
+                    ))),
                     ..engine::CreateOptions::default()
                 },
             )?;

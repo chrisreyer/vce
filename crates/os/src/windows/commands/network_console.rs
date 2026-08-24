@@ -1,4 +1,4 @@
-//! Windows network console commands: `ipconfig` and `netstat` (spec §40).
+//! Windows network console commands: `ipconfig` and `netstat`.
 //!
 //! Both read the Windows network state: `ipconfig` reports the Ethernet
 //! adapter configuration, `netstat` the service listeners.

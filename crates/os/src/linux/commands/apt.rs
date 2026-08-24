@@ -1,4 +1,4 @@
-//! The `apt` package manager (spec §42, §43) — the Linux dialect of the
+//! The `apt` package manager — the Linux dialect of the
 //! shared package manager.
 
 use crate::unix::package_manager::{Package, PackageManager, PackageManagerConfig};

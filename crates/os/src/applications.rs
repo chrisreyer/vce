@@ -1,4 +1,4 @@
-//! Virtual applications (spec §37).
+//! Virtual applications.
 //!
 //! Applications are filesystem objects plus behavior: a bundle directory
 //! under `/Applications` carrying its version as metadata. The registry is a
@@ -10,7 +10,7 @@ use engine::{ActorId, CreateOptions, Engine, ObjectId, VirtualPath};
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
-/// The virtual behavior of a launched application (spec §37): launching an
+/// The virtual behavior of a launched application: launching an
 /// application invokes its actual virtual behavior — here an honest launch
 /// banner — while the runtime records the process state.
 pub struct ApplicationCommand {
@@ -66,7 +66,7 @@ impl ApplicationRegistry {
 
     /// Installs an application as a bundle directory under `/Applications`.
     ///
-    /// The bundle carries its version as metadata (spec §37). Installing an
+    /// The bundle carries its version as metadata. Installing an
     /// existing bundle updates its version.
     pub fn install(
         &self,
@@ -99,7 +99,7 @@ impl ApplicationRegistry {
             },
         )?;
         // The bundle's main executable, so launching the application
-        // invokes a real executable object (spec §37).
+        // invokes a real executable object.
         let main_path = format!(
             "{path}/Contents/MacOS/{}",
             bundle_name.trim_end_matches(".app")

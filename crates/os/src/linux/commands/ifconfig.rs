@@ -1,4 +1,4 @@
-//! The `ifconfig` command (Linux, spec §40).
+//! The `ifconfig` command (Linux).
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};

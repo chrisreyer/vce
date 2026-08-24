@@ -1,4 +1,4 @@
-//! The Linux operating system (spec §18).
+//! The Linux operating system.
 //!
 //! The default flavor is Ubuntu 24.04 LTS: the filesystem layout, default
 //! accounts, PATH, and `/etc` files match that system. OS flavors (Ubuntu,
@@ -10,15 +10,18 @@
 
 use engine::Timestamp;
 
-use super::host::HostIdentity;
-use super::unix::bootstrap::{Entry, render_group, render_passwd, render_shadow};
+use super::identity::HostIdentity;
+use super::unix::bootstrap::{
+    Entry, GROUP_FILE, PASSWD_FILE, SHADOW_FILE, SUDOERS_FILE, render_group, render_passwd,
+    render_shadow,
+};
 use super::unix::group::{GroupId, UnixGroup};
 use super::unix::mode::FileMode;
 use super::unix::password::PasswordState;
 use super::unix::unix_os::UnixOs;
 use super::unix::user::{UnixUser, UserId};
 use super::unix::{UnixGroupDatabase, UnixUserDatabase};
-use super::{Environment, OperatingSystem, OsError};
+use super::{Environment, OperatingSystem, OsError, UnixFlavor};
 
 pub mod commands;
 
@@ -29,7 +32,7 @@ const SHELL: &str = "/bin/bash";
 const PRIVILEGED_GROUP: &str = "sudo";
 
 /// The uid and gid of the standard user account.
-const STANDARD_USER_UID: u32 = 1000;
+const STANDARD_USER_UID: u32 = crate::unix::user::FIRST_SYSTEM_UID;
 
 /// The gid of the `sudo` group.
 const SUDO_GROUP_GID: u32 = 27;
@@ -53,13 +56,21 @@ BUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\n";
 const SUDOERS: &str = "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n";
 
 /// The `/etc/hosts` content of a clean install.
-const HOSTS: &str = "127.0.0.1\tlocalhost\n127.0.1.1\tdemo\n\n\
+///
+/// The `127.0.1.1` line names the machine: `hostname` writes `/etc/hostname`
+/// and `/etc/hosts` must agree with it, so the line is rendered from the
+/// boot identity at layout time.
+fn hosts_file(hostname: &str) -> String {
+    format!(
+        "127.0.0.1\tlocalhost\n127.0.1.1\t{hostname}\n\n\
 # The following lines are desirable for IPv6 capable hosts\n\
 ::1     ip6-localhost ip6-loopback\n\
 fe00::0 ip6-localnet\n\
 ff00::0 ip6-mcastprefix\n\
 ff02::1 ip6-allnodes\n\
-ff02::2 ip6-allrouters\n";
+ff02::2 ip6-allrouters\n"
+    )
+}
 
 /// The `/etc/resolv.conf` content of a clean install.
 const RESOLV_CONF: &str = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n";
@@ -115,15 +126,20 @@ impl Linux {
             None
         } else {
             let name = identity.username().to_owned();
-            users.add(UnixUser::new(
-                &name,
-                UserId::new(STANDARD_USER_UID),
-                GroupId::new(STANDARD_USER_UID),
-                &name,
-                format!("/home/{name}"),
-                SHELL,
-                PasswordState::hashed(&name),
-            ))?;
+            users.add(
+                UnixUser::new(
+                    &name,
+                    UserId::new(STANDARD_USER_UID),
+                    GroupId::new(STANDARD_USER_UID),
+                    &name,
+                    format!("/home/{name}"),
+                    SHELL,
+                    // The default account convention: the password equals
+                    // the user name, and the hint says so.
+                    PasswordState::hashed(&name),
+                )
+                .with_hint(&name),
+            )?;
             groups.add(UnixGroup::new(&name, GroupId::new(STANDARD_USER_UID), []))?;
             groups.add(UnixGroup::new(
                 "sudo",
@@ -167,81 +183,42 @@ impl Linux {
         ))?;
         unix.network()?
             .init_loopback(Some(crate::unix::user::UserId::ROOT.actor_id()))?;
-        // The systemd unit state (spec §46): one object per unit, content
-        // `active` or `inactive`, with the start type and description as
-        // metadata. `systemctl` reads and mutates this.
-        if let Ok(services) = unix.namespace("services") {
-            let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
-            for (name, state, start_type, description) in [
-                ("ssh", "inactive", "disabled", "OpenBSD Secure Shell server"),
-                (
-                    "cron",
-                    "active",
-                    "enabled",
-                    "Regular background program processing daemon",
-                ),
-                ("rsyslog", "active", "enabled", "System Logging Service"),
-                (
-                    "systemd-resolved",
-                    "active",
-                    "enabled",
-                    "Network Name Resolution",
-                ),
-                ("ufw", "active", "enabled", "Uncomplicated firewall"),
-                ("cups", "inactive", "enabled", "CUPS Scheduler"),
-                ("bluetooth", "inactive", "disabled", "Bluetooth service"),
-                (
-                    "avahi-daemon",
-                    "inactive",
-                    "disabled",
-                    "Avahi mDNS/DNS-SD Stack",
-                ),
-                ("ModemManager", "inactive", "disabled", "Modem Manager"),
-            ] {
-                let object = unix.engine().create_file_with_options(
-                    actor,
-                    services,
-                    engine::Name::new(name).expect("valid unit name"),
-                    Some(state.as_bytes().to_vec()),
-                    engine::CreateOptions {
-                        owner: actor,
-                        authorization: crate::unix::attrs::UnixAttrs {
-                            mode: crate::unix::mode::FileMode::FILE_644,
-                            gid: crate::unix::group::GroupId::ROOT,
-                        }
-                        .to_authorization(),
-                    },
-                );
-                let Ok(object) = object else {
-                    continue;
-                };
-                let _ = unix.engine().update_metadata(
-                    actor,
-                    object,
-                    &engine::MetadataPatch {
-                        extensions: [
-                            (
-                                "start_type".to_owned(),
-                                Some(engine::MetadataValue::String(start_type.to_owned())),
-                            ),
-                            (
-                                "description".to_owned(),
-                                Some(engine::MetadataValue::String(description.to_owned())),
-                            ),
-                        ]
-                        .into(),
-                        ..engine::MetadataPatch::default()
-                    },
-                );
-            }
+        // The systemd units: each unit is three file facts —
+        // its definition (carrying the description), its wants entry when
+        // enabled, and its runtime state under /run/systemd. A fresh
+        // Ubuntu install ships with these defaults.
+        let services = unix.service_state()?;
+        let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+        for (name, state, enabled, description) in [
+            ("ssh", "inactive", false, "OpenBSD Secure Shell server"),
+            (
+                "cron",
+                "active",
+                true,
+                "Regular background program processing daemon",
+            ),
+            ("rsyslog", "active", true, "System Logging Service"),
+            (
+                "systemd-resolved",
+                "active",
+                true,
+                "Network Name Resolution",
+            ),
+            ("ufw", "active", true, "Uncomplicated firewall"),
+            ("cups", "inactive", true, "CUPS Scheduler"),
+            ("bluetooth", "inactive", false, "Bluetooth service"),
+            ("avahi-daemon", "inactive", false, "Avahi mDNS/DNS-SD Stack"),
+            ("ModemManager", "inactive", false, "Modem Manager"),
+        ] {
+            services.install_unit(actor, name, description, state, enabled)?;
         }
-        // Audit logging over the Engine event stream (spec §44): every
+        // Audit logging over the Engine event stream: every
         // mutation lands in the virtual log file, observable by commands.
         crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
-        // Install shared Unix executables (spec §18, §21). Failures are fatal
+        // Install shared Unix executables. Failures are fatal
         // at boot: a system without `ls` is not a usable Linux.
         unix.install_default_commands()?;
-        // Install Linux-specific commands (spec §18: apt, useradd, systemctl, ufw, ...).
+        // Install Linux-specific commands (apt, useradd, systemctl, ufw, ...).
         let linux_bindings =
             crate::linux::commands::install(&unix, crate::unix::user::UserId::ROOT)?;
         unix.extend_commands(linux_bindings);
@@ -259,12 +236,36 @@ impl OperatingSystem for Linux {
         "Linux"
     }
 
+    /// The flavor's display name, as `/etc/os-release` states it.
+    fn display_name(&self) -> String {
+        // The value of PRETTY_NAME, the line real tools read.
+        OS_RELEASE
+            .lines()
+            .find(|line| line.starts_with("PRETTY_NAME="))
+            .and_then(|line| {
+                let value = line.strip_prefix("PRETTY_NAME=\"")?;
+                value.strip_suffix('"')
+            })
+            .unwrap_or(self.name())
+            .to_owned()
+    }
+
     fn engine(&self) -> &engine::Engine {
         self.unix.engine()
     }
 }
 
+impl UnixFlavor for Linux {
+    fn unix(&self) -> &UnixOs {
+        &self.unix
+    }
+}
+
 /// The boot filesystem layout of the default Linux flavor.
+///
+/// Common entries use [`Entry::standard_dir`] / [`Entry::standard_file`]
+/// (root-owned, standard modes); every full-form entry is a deliberate
+/// deviation from that default and should read as one.
 fn linux_layout(
     passwd: String,
     group_file: String,
@@ -273,83 +274,89 @@ fn linux_layout(
     standard_user: Option<&str>,
 ) -> Vec<Entry> {
     let mut entries = vec![
-        Entry::directory("/", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/bin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/sbin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/lib", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/lib64", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/bin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/sbin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/lib", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/local", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/local/bin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/local/sbin", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/usr/share", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/etc", FileMode::DIR_755, "root", "root"),
-        Entry::generated_file("/etc/passwd", FileMode::FILE_644, "root", "root", passwd),
-        Entry::generated_file("/etc/group", FileMode::FILE_644, "root", "root", group_file),
-        Entry::generated_file("/etc/shadow", FileMode::FILE_600, "root", "root", shadow),
-        Entry::file("/etc/sudoers", FileMode::FILE_440, "root", "root", SUDOERS),
-        Entry::generated_file(
-            "/etc/hostname",
-            FileMode::FILE_644,
-            "root",
-            "root",
-            hostname.to_owned(),
+        Entry::standard_dir("/"),
+        // System binary trees.
+        Entry::standard_dir("/bin"),
+        Entry::standard_dir("/sbin"),
+        Entry::standard_dir("/lib"),
+        Entry::standard_dir("/lib64"),
+        Entry::standard_dir("/usr"),
+        Entry::standard_dir("/usr/bin"),
+        Entry::standard_dir("/usr/sbin"),
+        Entry::standard_dir("/usr/lib"),
+        Entry::standard_dir("/usr/local"),
+        Entry::standard_dir("/usr/local/bin"),
+        Entry::standard_dir("/usr/local/sbin"),
+        Entry::standard_dir("/usr/share"),
+        // Identity state: rendered from the user and group
+        // databases; `useradd` and friends rewrite these files.
+        Entry::standard_dir("/etc"),
+        Entry::standard_generated(PASSWD_FILE, passwd),
+        Entry::standard_generated(GROUP_FILE, group_file),
+        // The password database is readable by root alone.
+        Entry::generated_file(SHADOW_FILE, FileMode::FILE_600, "root", "root", shadow),
+        // sudo policy is root-only by design (`visudo` territory).
+        Entry::file(SUDOERS_FILE, FileMode::FILE_440, "root", "root", SUDOERS),
+        // The ufw configuration: the firewall's entire state.
+        // A fresh Ubuntu install ships with ufw installed but inactive.
+        Entry::standard_dir("/etc/ufw"),
+        Entry::standard_file(
+            "/etc/ufw/ufw.conf",
+            "# /etc/ufw/ufw.conf\n#\n\nENABLED=no\n",
         ),
-        Entry::file("/etc/hosts", FileMode::FILE_644, "root", "root", HOSTS),
-        Entry::file(
-            "/etc/resolv.conf",
-            FileMode::FILE_644,
-            "root",
-            "root",
-            RESOLV_CONF,
-        ),
-        Entry::file("/etc/fstab", FileMode::FILE_644, "root", "root", FSTAB),
-        Entry::file(
-            "/etc/apt/sources.list",
-            FileMode::FILE_644,
-            "root",
-            "root",
-            APT_SOURCES,
-        ),
-        Entry::file(
-            "/etc/os-release",
-            FileMode::FILE_644,
-            "root",
-            "root",
-            OS_RELEASE,
-        ),
-        Entry::directory("/home", FileMode::DIR_755, "root", "root"),
+        Entry::standard_file("/etc/ufw/user.rules", ""),
+        // Host identity and network configuration.
+        Entry::standard_generated("/etc/hostname", hostname.to_owned()),
+        Entry::standard_generated("/etc/hosts", hosts_file(hostname)),
+        Entry::standard_file("/etc/resolv.conf", RESOLV_CONF),
+        Entry::standard_file("/etc/fstab", FSTAB),
+        Entry::standard_file("/etc/apt/sources.list", APT_SOURCES),
+        Entry::standard_file("/etc/os-release", OS_RELEASE),
+        // The systemd file facts: unit definitions, the wants
+        // directory whose entries mark enabled units. Runtime state lives
+        // under /run/systemd below. `systemctl` reads and mutates these
+        // files; nothing else stores service truth.
+        Entry::standard_dir("/etc/systemd"),
+        Entry::standard_dir("/etc/systemd/system"),
+        Entry::standard_dir("/etc/systemd/system/multi-user.target.wants"),
+        Entry::standard_dir("/lib/systemd"),
+        Entry::standard_dir("/lib/systemd/system"),
+        Entry::standard_dir("/home"),
+        // The superuser's home is private.
         Entry::directory("/root", FileMode::DIR_700, "root", "root"),
+        // World-writable scratch space carries the sticky bit, like real
+        // /tmp directories.
         Entry::directory("/tmp", FileMode::DIR_1777, "root", "root"),
-        Entry::directory("/var", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/var/log", FileMode::DIR_755, "root", "root"),
+        Entry::standard_dir("/var"),
+        Entry::standard_dir("/var/log"),
         // System-wide bash startup file (Ubuntu-style): sourced by every
-        // interactive session before the prompt (spec §24).
-        Entry::file(
+        // interactive session before the prompt.
+        Entry::standard_file(
             "/etc/bash.bashrc",
-            FileMode::FILE_644,
-            "root",
-            "root",
             "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n",
         ),
         Entry::directory("/var/tmp", FileMode::DIR_1777, "root", "root"),
-        Entry::directory("/var/lib", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/var/cache", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/var/spool", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/dev", FileMode::DIR_755, "root", "root"),
+        Entry::standard_dir("/var/lib"),
+        Entry::standard_dir("/var/cache"),
+        Entry::standard_dir("/var/spool"),
+        Entry::standard_dir("/dev"),
+        // Device nodes are world read/writable, like real ones.
         Entry::file("/dev/null", FileMode::new(0o666), "root", "root", ""),
+        // Kernel interfaces expose nothing to file tools here; process and
+        // interface truth lives in detached namespaces.
         Entry::directory("/proc", FileMode::DIR_555, "root", "root"),
         Entry::directory("/sys", FileMode::DIR_555, "root", "root"),
-        Entry::directory("/run", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/mnt", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/media", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/opt", FileMode::DIR_755, "root", "root"),
-        Entry::directory("/srv", FileMode::DIR_755, "root", "root"),
+        Entry::standard_dir("/run"),
+        // Runtime unit state: one file per unit under
+        // /run/systemd, exactly where systemd tracks it.
+        Entry::standard_dir("/run/systemd"),
+        Entry::standard_dir("/mnt"),
+        Entry::standard_dir("/media"),
+        Entry::standard_dir("/opt"),
+        Entry::standard_dir("/srv"),
     ];
     if let Some(user) = standard_user {
+        // The home tree belongs to the user, not to root.
         entries.push(Entry::directory(
             &format!("/home/{user}"),
             FileMode::DIR_755,

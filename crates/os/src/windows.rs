@@ -1,4 +1,4 @@
-//! The Windows operating system (spec §18).
+//! The Windows operating system.
 //!
 //! This is a deliberate foundation, not a full model: Windows boots with a
 //! realistic `C:\` layout, user accounts (modeled by their security
@@ -26,9 +26,24 @@ pub mod command;
 pub mod commands;
 pub mod path;
 pub mod registry;
+pub mod service_state;
 
 /// The RID of the built-in `Administrator` account.
-const ADMINISTRATOR_RID: u32 = 500;
+///
+/// Every site that acts as or references the built-in administrator cites
+/// this constant — the actor id *is* the RID (one fact, one authority).
+pub(crate) const ADMINISTRATOR_RID: u32 = 500;
+
+/// The registry path of the per-user autorun key (the classic persistence
+/// location `msconfig`/Autoruns expose).
+const RUN_KEY: &str = "SOFTWARE/Microsoft/Windows/CurrentVersion/Run";
+
+/// The registry path of the system-wide UAC/shell policy keys.
+const POLICIES_SYSTEM_KEY: &str = "SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System";
+
+/// The registry path of the LSA security policy keys (LM hash,
+/// `RestrictAnonymous`, and friends).
+const LSA_KEY: &str = "SYSTEM/CurrentControlSet/Control/Lsa";
 
 /// The RID of the first non-built-in (standard) user account.
 const FIRST_STANDARD_USER_RID: u32 = 1001;
@@ -83,6 +98,8 @@ pub struct WindowsUser {
     password: String,
     /// Whether the account's password expires per the policy.
     password_expires: bool,
+    /// The logon-screen password hint, like real Windows local accounts.
+    hint: Option<String>,
 }
 
 impl WindowsUser {
@@ -94,7 +111,24 @@ impl WindowsUser {
             enabled: true,
             password: password_digest(""),
             password_expires: true,
+            hint: None,
         }
+    }
+
+    /// Sets the logon hint (builder form).
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// The logon hint, if any.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Replaces the hint.
+    pub fn set_hint(&mut self, hint: Option<String>) {
+        self.hint = hint;
     }
 
     /// Marks the account enabled or disabled (builder form).
@@ -151,14 +185,25 @@ impl WindowsUser {
     }
 }
 
+/// The FNV-1a 64-bit digest of a byte stream.
+///
+/// This is the project's single statement of that algorithm: wherever a
+/// deterministic, non-cryptographic digest stands in for a real hash
+/// (password digests, derived machine SIDs), it goes through here.
+pub(crate) fn fnv1a64(bytes: impl Iterator<Item = u8>) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 /// A deterministic digest of a password, in place of a real hash.
 fn password_digest(password: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in password.bytes().chain([0xff]) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", fnv1a64(password.bytes().chain([0xff])))
 }
 
 /// The Windows user database.
@@ -339,7 +384,7 @@ impl Default for PasswordPolicy {
     }
 }
 
-/// The audit policy (secpol "Audit Policy", spec §46): which categories
+/// The audit policy (secpol "Audit Policy"): which categories
 /// record success and/or failure events. `secedit` exports it and
 /// `auditpol` reads and sets it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -410,17 +455,29 @@ pub struct Windows {
     environment: Environment,
     commands: Arc<Mutex<BTreeMap<engine::ObjectId, std::sync::Arc<dyn command::WindowsCommand>>>>,
     boot_time: Timestamp,
-    /// The local groups (spec §18: OS state commands observe and mutate).
-    groups: Arc<Mutex<Vec<WindowsGroup>>>,
-    /// The password policy (`net accounts`).
-    policy: Arc<Mutex<PasswordPolicy>>,
-    /// The audit policy (`auditpol`, `secedit`).
-    audit_policy: Arc<Mutex<AuditPolicy>>,
     /// The cached detached namespaces.
     namespaces: Mutex<BTreeMap<String, engine::ObjectId>>,
-    /// The next process id to allocate (spec §38).
+    /// The next process id to allocate.
     next_pid: AtomicU32,
 }
+
+/// The registry path of the local-group membership store: one subkey per
+/// group under the SAM, with the group's members in a `Members` value —
+/// the shape `net localgroup` reads and `reg query` can inspect.
+const GROUPS_KEY: &str = "SAM/SAM/Domains/Account/Groups/Names";
+
+/// The registry path of the password policy, as one REG_DWORD per
+/// `secedit` field, so the exported INF and the registry agree line for
+/// line.
+const POLICY_KEY: &str = "SAM/SAM/Domains/Account";
+
+/// The registry path of the audit policy: one REG_DWORD bitmask per
+/// category (`1` success, `2` failure, `3` both), under the SECURITY hive
+/// where real Windows keeps it.
+const AUDIT_KEY: &str = "SECURITY/Policy/PolAdtEv";
+
+/// The registry value holding a group's member account names, one per line.
+const MEMBERS_VALUE: &str = "Members";
 
 impl Windows {
     /// Boots a Windows system at the given virtual time, mirroring the host
@@ -443,7 +500,11 @@ impl Windows {
             None
         } else {
             let name = identity.username().to_owned();
-            users.add(WindowsUser::new(&name, FIRST_STANDARD_USER_RID))?;
+            users.add(
+                WindowsUser::new(&name, FIRST_STANDARD_USER_RID)
+                    .with_password(&name)
+                    .with_hint(&name),
+            )?;
             Some(name)
         };
 
@@ -456,45 +517,34 @@ impl Windows {
         environment.set(COMPUTERNAME_KEY, identity.hostname());
 
         // The standard local groups, with the standard user and the
-        // built-in accounts as members.
+        // built-in accounts as members. These are seeded into the registry
+        // below; the vector is only the boot-time seed shape.
         let all_users: Vec<String> = users
             .users()
             .iter()
             .map(|user| user.name().to_owned())
             .collect();
-        let groups = vec![
-            WindowsGroup {
-                name: "Administrators".to_owned(),
-                members: all_users.clone(),
-            },
-            WindowsGroup {
-                name: "Users".to_owned(),
-                members: all_users.clone(),
-            },
-            WindowsGroup {
-                name: "Guests".to_owned(),
-                members: Vec::new(),
-            },
-        ];
         let windows = Self {
             engine,
             users,
             environment,
             commands: Arc::new(Mutex::new(BTreeMap::new())),
             boot_time,
-            groups: Arc::new(Mutex::new(groups)),
-            policy: Arc::new(Mutex::new(PasswordPolicy::default())),
-            audit_policy: Arc::new(Mutex::new(AuditPolicy::default())),
             namespaces: Mutex::new(BTreeMap::new()),
             next_pid: AtomicU32::new(1024),
         };
+        // Seed the registry state: the standard groups with the booted
+        // accounts, the default password policy, and the default audit
+        // policy — the same facts a fresh install's SAM and SECURITY
+        // hives carry.
+        let _ = windows.seed_registry_state(&all_users);
         // The service state model: the standard Windows services, as
-        // Engine objects in a detached namespace (spec §46: OS state
+        // Engine objects in a detached namespace (OS state
         // commands such as `sc` observe). Each object's content is its
         // state; its metadata carries the display name, binary path, and
         // account of the real service.
         if let Ok(services) = windows.namespace("services") {
-            let admin = engine::ActorId::new(500);
+            let admin = engine::ActorId::new(u64::from(ADMINISTRATOR_RID));
             for (name, state, display, binary, account, start_type) in [
                 (
                     "PlugPlay",
@@ -644,7 +694,7 @@ impl Windows {
         if let Ok(registry) = windows.namespace("registry") {
             let state = crate::windows::registry::RegistryState::new(&windows.engine, registry);
             let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
-            let run = "SOFTWARE/Microsoft/Windows/CurrentVersion/Run";
+            let run = RUN_KEY; // the autorun key: the classic startup location
             let _ = state.set_value(
                 admin,
                 "HKLM",
@@ -664,7 +714,7 @@ impl Windows {
             let _ = state.set_value(
                 admin,
                 "HKLM",
-                "SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System",
+                POLICIES_SYSTEM_KEY,
                 "EnableLUA",
                 "REG_DWORD",
                 "1",
@@ -672,7 +722,7 @@ impl Windows {
             let _ = state.set_value(
                 admin,
                 "HKLM",
-                "SOFTWARE/Microsoft/Windows/CurrentVersion/Policies/System",
+                POLICIES_SYSTEM_KEY,
                 "ConsentPromptBehaviorAdmin",
                 "REG_DWORD",
                 "5",
@@ -680,7 +730,7 @@ impl Windows {
             let _ = state.set_value(
                 admin,
                 "HKLM",
-                "SYSTEM/CurrentControlSet/Control/Lsa",
+                LSA_KEY,
                 "RestrictAnonymous",
                 "REG_DWORD",
                 "0",
@@ -688,21 +738,14 @@ impl Windows {
             let _ = state.set_value(
                 admin,
                 "HKLM",
-                "SYSTEM/CurrentControlSet/Control/Lsa",
+                LSA_KEY,
                 "LimitBlankPasswordUse",
                 "REG_DWORD",
                 "1",
             );
-            let _ = state.set_value(
-                admin,
-                "HKLM",
-                "SYSTEM/CurrentControlSet/Control/Lsa",
-                "NoLMHash",
-                "REG_DWORD",
-                "1",
-            );
+            let _ = state.set_value(admin, "HKLM", LSA_KEY, "NoLMHash", "REG_DWORD", "1");
         }
-        // The share state (spec §46): the default administrative shares of
+        // The share state: the default administrative shares of
         // a fresh install. Each share is an object with its resource path
         // and remark as metadata; `net share` lists and mutates them.
         if let Ok(shares) = windows.namespace("shares") {
@@ -738,14 +781,14 @@ impl Windows {
                 }
             }
         }
-        // The firewall (spec §41): enabled by default, like a fresh install.
+        // The firewall: enabled by default, like a fresh install.
         if let Ok(firewall) = windows.namespace("firewall") {
-            let state = crate::firewall::FirewallState::new(&windows.engine, firewall);
+            let state = crate::firewall::NamespaceState::new(&windows.engine, firewall);
             let admin = Some(ActorId::new(ADMINISTRATOR_RID as u64));
             let _ = state.set_enabled(admin, true);
         }
         // The network state: a virtual Ethernet adapter (the VM's NIC) and
-        // the standard service listeners (spec §40), so `ipconfig` and
+        // the standard service listeners, so `ipconfig` and
         // `netstat` report real state.
         if let Ok(network) = windows.namespace("network") {
             let state = crate::network::NetworkState::new(&windows.engine, network);
@@ -791,7 +834,7 @@ impl Windows {
             }
         }
 
-        // Install Windows-specific commands (spec §18).
+        // Install Windows-specific commands.
         if let Ok(bindings) = crate::windows::commands::install(&windows) {
             let mut commands = windows
                 .commands
@@ -809,72 +852,277 @@ impl Windows {
         self.boot_time
     }
 
-    /// The local groups.
+    /// The local groups, read from the registry (one key per group under
+    /// the SAM, with a `Members` value holding the account names).
     pub fn groups(&self) -> Vec<WindowsGroup> {
-        self.groups
-            .lock()
-            .expect("windows groups lock poisoned")
-            .clone()
+        let Ok(registry) = self.registry() else {
+            return Vec::new();
+        };
+        let actor = Some(Self::admin_actor());
+        let Ok(Some(names)) = registry.key(actor, "HKLM", GROUPS_KEY) else {
+            return Vec::new();
+        };
+        let Ok(subkeys) = registry.subkeys(actor, names) else {
+            return Vec::new();
+        };
+        let mut groups = Vec::new();
+        for name in subkeys {
+            let path = format!("{GROUPS_KEY}/{name}");
+            let Ok(Some(key)) = registry.key(actor, "HKLM", &path) else {
+                continue;
+            };
+            let members = registry
+                .value(actor, key, MEMBERS_VALUE)
+                .ok()
+                .flatten()
+                .map(|value| {
+                    value
+                        .data
+                        .lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            groups.push(WindowsGroup { name, members });
+        }
+        groups
     }
 
-    /// The group membership operation: adds or removes a member.
+    /// The password policy, read from the registry: one REG_DWORD per
+    /// `secedit` field name.
+    pub fn policy(&self) -> PasswordPolicy {
+        let mut policy = PasswordPolicy::default();
+        let Ok(registry) = self.registry() else {
+            return policy;
+        };
+        let actor = Some(Self::admin_actor());
+        let Ok(Some(key)) = registry.key(actor, "HKLM", POLICY_KEY) else {
+            return policy;
+        };
+        let dword = |name: &str, default: u32| {
+            registry
+                .value(actor, key, name)
+                .ok()
+                .flatten()
+                .and_then(|value| value.data.trim().parse::<u32>().ok())
+                .unwrap_or(default)
+        };
+        policy.min_age_days = dword("MinimumPasswordAge", policy.min_age_days);
+        policy.max_age_days = dword("MaximumPasswordAge", policy.max_age_days);
+        policy.min_length = dword("MinimumPasswordLength", policy.min_length);
+        policy.history = dword("PasswordHistorySize", policy.history);
+        policy.complexity = dword("PasswordComplexity", u32::from(policy.complexity)) != 0;
+        policy.reversible_encryption =
+            dword("ClearTextPassword", u32::from(policy.reversible_encryption)) != 0;
+        policy.lockout_threshold = dword("LockoutBadCount", policy.lockout_threshold);
+        policy.lockout_window = dword("ResetLockoutCount", policy.lockout_window);
+        policy.lockout_duration = dword("LockoutDuration", policy.lockout_duration);
+        policy
+    }
+
+    /// Updates the password policy (`net accounts`, `secedit /configure`).
+    pub fn set_policy(&self, policy: PasswordPolicy) {
+        let Ok(registry) = self.registry() else {
+            return;
+        };
+        let actor = Some(Self::admin_actor());
+        let set = |name: &str, value: u32| {
+            let _ = registry.set_value(
+                actor,
+                "HKLM",
+                POLICY_KEY,
+                name,
+                "REG_DWORD",
+                &value.to_string(),
+            );
+        };
+        set("MinimumPasswordAge", policy.min_age_days);
+        set("MaximumPasswordAge", policy.max_age_days);
+        set("MinimumPasswordLength", policy.min_length);
+        set("PasswordHistorySize", policy.history);
+        set("PasswordComplexity", u32::from(policy.complexity));
+        set("ClearTextPassword", u32::from(policy.reversible_encryption));
+        set("LockoutBadCount", policy.lockout_threshold);
+        set("ResetLockoutCount", policy.lockout_window);
+        set("LockoutDuration", policy.lockout_duration);
+    }
+
+    /// The audit policy, read from the registry: one REG_DWORD bitmask
+    /// per category (`1` success, `2` failure, `3` both).
+    pub fn audit_policy(&self) -> AuditPolicy {
+        let mut audit = AuditPolicy::default();
+        let Ok(registry) = self.registry() else {
+            return audit;
+        };
+        let actor = Some(Self::admin_actor());
+        let Ok(Some(key)) = registry.key(actor, "HKLM", AUDIT_KEY) else {
+            return audit;
+        };
+        let mask = |name: &str, default: u32| {
+            registry
+                .value(actor, key, name)
+                .ok()
+                .flatten()
+                .and_then(|value| value.data.trim().parse::<u32>().ok())
+                .unwrap_or(default)
+        };
+        let pair = |name: &str, default: (bool, bool)| {
+            let value = mask(name, u32::from(default.0) | (u32::from(default.1) << 1));
+            (value & 1 != 0, value & 2 != 0)
+        };
+        audit.system = pair("AuditSystemEvents", audit.system);
+        audit.logon = pair("AuditLogonEvents", audit.logon);
+        audit.object_access = pair("AuditObjectAccess", audit.object_access);
+        audit.privilege_use = pair("AuditPrivilegeUse", audit.privilege_use);
+        audit.policy_change = pair("AuditPolicyChange", audit.policy_change);
+        audit.account_management = pair("AuditAccountManage", audit.account_management);
+        audit.account_logon = pair("AuditAccountLogon", audit.account_logon);
+        audit
+    }
+
+    /// Replaces the audit policy (`auditpol`, `secedit`).
+    pub fn set_audit_policy(&self, policy: AuditPolicy) {
+        let Ok(registry) = self.registry() else {
+            return;
+        };
+        let actor = Some(Self::admin_actor());
+        let set = |name: &str, pair: (bool, bool)| {
+            let mask = u32::from(pair.0) | (u32::from(pair.1) << 1);
+            let _ = registry.set_value(
+                actor,
+                "HKLM",
+                AUDIT_KEY,
+                name,
+                "REG_DWORD",
+                &mask.to_string(),
+            );
+        };
+        set("AuditSystemEvents", policy.system);
+        set("AuditLogonEvents", policy.logon);
+        set("AuditObjectAccess", policy.object_access);
+        set("AuditPrivilegeUse", policy.privilege_use);
+        set("AuditPolicyChange", policy.policy_change);
+        set("AuditAccountManage", policy.account_management);
+        set("AuditAccountLogon", policy.account_logon);
+    }
+
+    /// Writes the fresh-install registry state: the standard groups, the
+    /// default password policy, and the default audit policy.
+    fn seed_registry_state(&self, all_users: &[String]) -> Result<(), OsError> {
+        let registry = self.registry()?;
+        let actor = Some(Self::admin_actor());
+        for (name, members) in [
+            ("Administrators", all_users.to_vec()),
+            ("Users", all_users.to_vec()),
+            ("Guests", Vec::new()),
+        ] {
+            let path = format!("{GROUPS_KEY}/{name}");
+            let members = members.join("\n");
+            registry.set_value(
+                actor,
+                "HKLM",
+                &path,
+                MEMBERS_VALUE,
+                "REG_MULTI_SZ",
+                &members,
+            )?;
+        }
+        self.set_policy(PasswordPolicy::default());
+        self.set_audit_policy(AuditPolicy::default());
+        Ok(())
+    }
+
+    /// The administrator actor, used for OS-level registry maintenance.
+    fn admin_actor() -> engine::ActorId {
+        engine::ActorId::new(u64::from(ADMINISTRATOR_RID))
+    }
+
+    /// Returns `true` when the account holds administrative rights: it is
+    /// the built-in Administrator, or a member of the local Administrators
+    /// group. Administrative commands (`net user`, `net localgroup`,
+    /// `netsh advfirewall`, `secedit /configure`, `auditpol /set`) gate on
+    /// this, as their real counterparts gate on the token's elevation.
+    pub fn is_administrator(&self, actor: engine::ActorId) -> bool {
+        if actor.get() == u64::from(ADMINISTRATOR_RID) {
+            return true;
+        }
+        let account = u32::try_from(actor.get())
+            .ok()
+            .and_then(|rid| self.users.get(rid))
+            .map(|user| user.name().to_owned());
+        let Some(account) = account else {
+            return false;
+        };
+        self.groups().iter().any(|group| {
+            group.name.eq_ignore_ascii_case("Administrators")
+                && group
+                    .members
+                    .iter()
+                    .any(|member| member.eq_ignore_ascii_case(&account))
+        })
+    }
+
+    /// The group membership operation: adds or removes a member in the
+    /// registry. Returns `false` when no such group exists.
     pub fn set_group_member(
         &self,
         group_name: &str,
         user_name: &str,
         member: bool,
     ) -> Result<bool, OsError> {
-        let mut groups = self.groups.lock().expect("windows groups lock poisoned");
-        let Some(group) = groups
-            .iter_mut()
-            .find(|group| group.name.eq_ignore_ascii_case(group_name))
+        let registry = self.registry()?;
+        let actor = Some(Self::admin_actor());
+        let Ok(Some(names)) = registry.key(actor, "HKLM", GROUPS_KEY) else {
+            return Ok(false);
+        };
+        let Ok(subkeys) = registry.subkeys(actor, names) else {
+            return Ok(false);
+        };
+        // Group names are case-insensitive; find the stored casing.
+        let Some(actual_name) = subkeys
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(group_name))
         else {
             return Ok(false);
         };
-        let present = group
-            .members
+        let path = format!("{GROUPS_KEY}/{actual_name}");
+        let Some(key) = registry.key(actor, "HKLM", &path)? else {
+            return Ok(false);
+        };
+        let mut members: Vec<String> = registry
+            .value(actor, key, MEMBERS_VALUE)
+            .ok()
+            .flatten()
+            .map(|value| {
+                value
+                    .data
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let present = members
             .iter()
             .any(|member_name| member_name.eq_ignore_ascii_case(user_name));
         if member && !present {
-            group.members.push(user_name.to_owned());
+            members.push(user_name.to_owned());
         } else if !member && present {
-            group
-                .members
-                .retain(|member_name| !member_name.eq_ignore_ascii_case(user_name));
+            members.retain(|member_name| !member_name.eq_ignore_ascii_case(user_name));
         }
+        registry.set_value(
+            actor,
+            "HKLM",
+            &path,
+            MEMBERS_VALUE,
+            "REG_MULTI_SZ",
+            &members.join("\n"),
+        )?;
         Ok(true)
     }
 
-    /// The password policy.
-    pub fn policy(&self) -> PasswordPolicy {
-        self.policy
-            .lock()
-            .expect("windows policy lock poisoned")
-            .clone()
-    }
-
-    /// Updates the password policy (`net accounts`).
-    pub fn set_policy(&self, policy: PasswordPolicy) {
-        *self.policy.lock().expect("windows policy lock poisoned") = policy;
-    }
-
-    /// The audit policy.
-    pub fn audit_policy(&self) -> AuditPolicy {
-        self.audit_policy
-            .lock()
-            .expect("windows audit policy lock poisoned")
-            .clone()
-    }
-
-    /// Replaces the audit policy (`auditpol`, `secedit`).
-    pub fn set_audit_policy(&self, policy: AuditPolicy) {
-        *self
-            .audit_policy
-            .lock()
-            .expect("windows audit policy lock poisoned") = policy;
-    }
-
-    /// The registry state (spec §46).
+    /// The registry state.
     pub fn registry(&self) -> Result<crate::windows::registry::RegistryState<'_>, OsError> {
         let namespace = self.namespace("registry")?;
         Ok(crate::windows::registry::RegistryState::new(
@@ -883,17 +1131,22 @@ impl Windows {
         ))
     }
 
-    /// The firewall state (spec §41).
-    pub fn firewall(&self) -> Result<crate::firewall::FirewallState<'_>, OsError> {
+    /// The firewall state.
+    pub fn firewall(&self) -> Result<crate::firewall::NamespaceState<'_>, OsError> {
         let namespace = self.namespace("firewall")?;
-        Ok(crate::firewall::FirewallState::new(&self.engine, namespace))
+        Ok(crate::firewall::NamespaceState::new(
+            &self.engine,
+            namespace,
+        ))
     }
 
-    /// The service state (spec §46): the `services` namespace view shared
+    /// The service state: the `services` namespace view shared
     /// by `sc` and `Get-Service`.
-    pub fn service_state(&self) -> Result<crate::service_state::ServiceState<'_>, OsError> {
+    pub fn service_state(
+        &self,
+    ) -> Result<crate::windows::service_state::ServiceState<'_>, OsError> {
         let namespace = self.namespace("services")?;
-        Ok(crate::service_state::ServiceState::new(
+        Ok(crate::windows::service_state::ServiceState::new(
             &self.engine,
             namespace,
         ))
@@ -908,21 +1161,24 @@ impl Windows {
         let namespace_name = engine::Name::new(name).expect("valid namespace name");
         let namespace = self
             .engine
-            .create_detached_namespace(Some(engine::ActorId::new(500)), namespace_name)
+            .create_detached_namespace(
+                Some(engine::ActorId::new(u64::from(ADMINISTRATOR_RID))),
+                namespace_name,
+            )
             .map_err(OsError::Engine)?;
         let id = namespace.id();
         namespaces.insert(name.to_owned(), id);
         Ok(id)
     }
 
-    /// The process namespace (spec §38): one object per invocation,
+    /// The process namespace: one object per invocation,
     /// observable by `tasklist` and removable by `taskkill`, mirroring the
     /// Unix process namespace.
     pub fn processes(&self) -> Result<DetachedNamespace, OsError> {
         Ok(DetachedNamespace::new(self.namespace("processes")?))
     }
 
-    /// The virtual network state (spec §40).
+    /// The virtual network state.
     pub fn network(&self) -> Result<crate::network::NetworkState<'_>, OsError> {
         let namespace = self.namespace("network")?;
         Ok(crate::network::NetworkState::new(&self.engine, namespace))
@@ -1093,7 +1349,7 @@ impl Windows {
     }
 
     /// Authenticates a named account against its password and enables a
-    /// session when they match (spec §20).
+    /// session when they match.
     ///
     /// Unknown accounts, disabled accounts, and wrong passwords are all
     /// refused; the account's existence is not revealed by the error.
@@ -1163,7 +1419,13 @@ mod tests {
     fn empty_password_accounts_open_without_a_password() {
         let windows =
             Windows::with_identity(&HostIdentity::new("demo", "vce"), Timestamp::ZERO).unwrap();
-        assert!(!windows.users().by_name("demo").unwrap().has_password());
-        assert!(windows.authenticate("demo", "").is_ok());
+        // Fresh local accounts (like those created by `net user empty /add`)
+        // start with no password and open without one, like a real fresh
+        // install. The standard user now ships with a password (like Unix).
+        let empty = WindowsUser::new("empty", 2001);
+        windows.users().add(empty).unwrap();
+        assert!(!windows.users().by_name("empty").unwrap().has_password());
+        assert!(windows.authenticate("empty", "").is_ok());
+        assert!(windows.users().by_name("demo").unwrap().has_password());
     }
 }

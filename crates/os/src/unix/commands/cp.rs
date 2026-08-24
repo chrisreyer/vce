@@ -218,7 +218,7 @@ fn copy_one(
         destination_directory,
         name,
     )?;
-    // Preserve executable behavior for the copy (spec §22).
+    // Preserve executable behavior for the copy.
     if let Some(launcher) = context.launcher.as_mut()
         && let Some(binding) = launcher.binding(source_object)
     {

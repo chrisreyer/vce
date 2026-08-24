@@ -7,6 +7,10 @@ use crate::unix::password::PasswordState;
 use crate::unix::user::{UnixUser, UserId};
 
 /// Creates a new user account.
+///
+/// Supports the common real forms: `useradd name`, `useradd -m name`
+/// (create the home directory), `useradd -g group [-m] name` (primary
+/// group), and `useradd -s shell name`.
 pub struct UserAdd;
 
 impl Command for UserAdd {
@@ -20,20 +24,42 @@ impl Command for UserAdd {
             return Ok(ExitStatus::FAILURE);
         }
 
-        if context.argv.len() < 2 {
+        // Split options from operands. Value-taking options consume the
+        // following argument; combined short options are not accepted by
+        // the real useradd either.
+        let mut create_home = false;
+        let mut primary_group: Option<&str> = None;
+        let mut shell: Option<&str> = None;
+        let mut operands: Vec<&str> = Vec::new();
+        let mut arguments = context.argv.iter().skip(1).peekable();
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "-m" => create_home = true,
+                "-M" => create_home = false,
+                "-g" | "--gid" => primary_group = arguments.next().map(String::as_str),
+                "-s" | "--shell" => shell = arguments.next().map(String::as_str),
+                other if other.starts_with('-') && other.len() > 1 => {
+                    let _ = context
+                        .stderr
+                        .write(format!("useradd: invalid option '{other}'\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                other => operands.push(other),
+            }
+        }
+        let Some(username) = operands.first().copied() else {
             let _ = context.stderr.write(b"useradd: missing username\n");
             return Ok(ExitStatus::FAILURE);
-        }
-
-        let username = context.argv[1].clone();
-        if context.os.users().by_name(&username).is_some() {
+        };
+        if context.os.users().by_name(username).is_some() {
             let _ = context
                 .stderr
                 .write(format!("useradd: user '{username}' already exists\n").as_bytes());
             return Ok(ExitStatus::FAILURE);
         }
 
-        // Find next available uid/gid (simple: max + 1, starting at 1001).
+        // The next uid is one past the highest in use, at least one past the
+        // first regular user (Debian's UID_MIN convention).
         let next_id = context
             .os
             .users()
@@ -41,44 +67,62 @@ impl Command for UserAdd {
             .into_iter()
             .map(|user| user.uid().get())
             .max()
-            .unwrap_or(1000)
+            .unwrap_or(crate::unix::user::FIRST_SYSTEM_UID)
             + 1;
         let uid = UserId::new(next_id);
-        let gid = GroupId::new(next_id);
+
+        // The primary group: an explicit `-g` must name an existing group;
+        // otherwise a per-user group is created, as on Ubuntu.
+        let (gid, per_user_group) = match primary_group {
+            Some(name) => match context.os.groups().by_name(name) {
+                Some(group) => (group.gid(), false),
+                None => {
+                    let _ = context
+                        .stderr
+                        .write(format!("useradd: group '{name}' does not exist\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+            },
+            None => (GroupId::new(next_id), true),
+        };
 
         let home = format!("/home/{username}");
         let user = UnixUser::new(
-            &username,
+            username,
             uid,
             gid,
-            &username,
+            username,
             &home,
-            "/bin/bash",
-            PasswordState::hashed(&username),
+            shell.unwrap_or("/bin/bash"),
+            PasswordState::hashed(username),
         );
         context.os.users().add(user)?;
 
-        // Create primary group.
-        let group = crate::unix::group::UnixGroup::new(&username, gid, []);
-        let _ = context.os.groups().add(group);
+        if per_user_group {
+            let group = crate::unix::group::UnixGroup::new(username, gid, []);
+            let _ = context.os.groups().add(group);
+        }
 
-        // Create home directory.
-        let home_path: engine::VirtualPath = home.parse().expect("valid home path");
-        let parent_path = home_path.parent().expect("home has parent").clone();
-        let home_name = home_path.name().expect("home has name").to_owned();
-        let parent = context
-            .os
-            .engine()
-            .lookup(Some(context.credentials.actor()), &parent_path)?;
-        let name = engine::Name::new(&home_name)?;
-        context.os.create_directory(
-            context.credentials,
-            parent,
-            name,
-            crate::unix::mode::FileMode::DIR_755,
-        )?;
+        // Create the home directory only when asked, like the real
+        // useradd without CREATE_HOME.
+        if create_home {
+            let home_path: engine::VirtualPath = home.parse().expect("valid home path");
+            let parent_path = home_path.parent().expect("home has parent").clone();
+            let home_name = home_path.name().expect("home has name").to_owned();
+            let parent = context
+                .os
+                .engine()
+                .lookup(Some(context.credentials.actor()), &parent_path)?;
+            let name = engine::Name::new(&home_name)?;
+            context.os.create_directory(
+                context.credentials,
+                parent,
+                name,
+                crate::unix::mode::FileMode::DIR_755,
+            )?;
+        }
 
-        // Re-render /etc files to reflect new user.
+        // Re-render /etc files to reflect the new user.
         crate::unix::bootstrap::rerender_etc(context.os)?;
 
         let _ = context

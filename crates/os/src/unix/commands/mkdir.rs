@@ -6,7 +6,7 @@ use crate::unix::mode::FileMode;
 
 use engine::Name;
 
-/// Creates directories (spec §20).
+/// Creates directories.
 ///
 /// Supports `-p` (parents) which creates missing parents as needed. Without
 /// `-p`, a missing parent is an error.

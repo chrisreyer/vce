@@ -1,4 +1,4 @@
-//! The `systemctl` command (Linux, spec §46): systemd unit control over the
+//! The `systemctl` command (Linux): systemd unit control over the
 //! unit state namespace.
 //!
 //! Units are objects whose content is `active` or `inactive`; `enable`/
@@ -17,27 +17,41 @@ impl Command for Systemctl {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let subcommand = context.argv.get(1).map(String::as_str).unwrap_or("status");
+        // Options may appear in any position (`systemctl disable --now
+        // vsftpd`, `systemctl --quiet status ssh`, ...); everything that is
+        // not an option is an operation or a unit name.
+        let mut now = false;
+        let mut positional: Vec<&str> = Vec::new();
+        for argument in &context.argv[1..] {
+            match argument.as_str() {
+                "--now" => now = true,
+                "--quiet" | "-q" | "--no-block" | "--full" | "-l" | "--no-pager" => {}
+                other if other.starts_with('-') && other.len() > 1 => {
+                    let _ = context
+                        .stderr
+                        .write(format!("systemctl: unrecognized option '{other}'\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                other => positional.push(other),
+            }
+        }
+        let subcommand = positional.first().copied().unwrap_or("status");
+        let unit = positional.get(1).copied();
         match subcommand {
-            "status" => self.status(context),
+            "status" => self.status(context, unit),
             "start" | "stop" | "restart" | "enable" | "disable" => {
                 if !context.credentials.is_root() {
                     let _ = context.stderr.write(
                         format!(
                             "Failed to {subcommand} {}.service: Access denied\n",
-                            context
-                                .argv
-                                .get(2)
-                                .map(String::as_str)
-                                .unwrap_or("")
-                                .trim_end_matches(".service")
+                            unit.unwrap_or("").trim_end_matches(".service")
                         )
                         .as_bytes(),
                     );
                     return Ok(ExitStatus::FAILURE);
                 }
                 if subcommand == "enable" || subcommand == "disable" {
-                    self.enable(context, subcommand == "enable")
+                    self.enable(context, subcommand == "enable", unit, now)
                 } else {
                     self.transition(
                         context,
@@ -47,11 +61,12 @@ impl Command for Systemctl {
                         } else {
                             "active"
                         },
+                        unit,
                     )
                 }
             }
-            "is-active" => self.is_state(context, "active"),
-            "is-enabled" => self.is_state(context, "enabled"),
+            "is-active" => self.is_state(context, "active", unit),
+            "is-enabled" => self.is_state(context, "enabled", unit),
             "daemon-reload" => Ok(ExitStatus::SUCCESS),
             "list-unit-files" => self.list_unit_files(context),
             _ => {
@@ -65,31 +80,39 @@ impl Command for Systemctl {
 }
 
 impl Systemctl {
-    /// Resolves a unit argument (`ssh` or `ssh.service`) to a namespace
-    /// object, plus its canonical name.
-    fn find_unit(
+    /// The `Active:` line's tail, derived from the machine's own virtual
+    /// clock — no fixed timestamp. A frozen clock reports zero uptime,
+    /// which is simply what this machine knows.
+    fn uptime_tail(context: &CommandContext<'_, '_, '_, '_>) -> String {
+        let now = context.os.engine().time().as_nanos();
+        let boot = context.os.boot_time().as_nanos();
+        let since =
+            crate::datetime::format_timestamp(context.os.boot_time(), "%a %Y-%m-%d %H:%M:%S");
+        let seconds = now.saturating_sub(boot) / 1_000_000_000;
+        let minutes = seconds / 60;
+        let hours = minutes / 60;
+        format!("since {since} UTC; {hours}h {}min ago", minutes % 60)
+    }
+
+    /// Resolves a unit argument (`ssh` or `ssh.service`) to its canonical
+    /// name, requiring that the unit is installed.
+    fn canonical_unit(
         &self,
         context: &CommandContext<'_, '_, '_, '_>,
         argument: &str,
-    ) -> Result<Option<(engine::ObjectId, String)>, OsError> {
+    ) -> Result<Option<String>, OsError> {
         let actor = Some(context.credentials.actor());
         let services = context.os.service_state()?;
         // The suffix is tolerated: `systemctl status ssh.service` and
         // `systemctl status ssh` name the same unit.
         let name = argument.strip_suffix(".service").unwrap_or(argument);
-        let Some(object) = services.find(actor, name)? else {
-            return Ok(None);
-        };
-        let canonical = services
-            .entries(actor)?
+        Ok(services
+            .unit_names(actor)?
             .into_iter()
-            .find(|(_, entry_object)| *entry_object == object)
-            .map(|(entry, _)| entry)
-            .unwrap_or_else(|| name.to_owned());
-        Ok(Some((object, canonical)))
+            .find(|installed| installed.eq_ignore_ascii_case(name)))
     }
 
-    /// The `services` namespace view of this OS.
+    /// The unit-file view of this OS.
     ///
     /// The view borrows only the OS, never the whole context, so commands
     /// can hold it while writing to the context's streams.
@@ -101,9 +124,13 @@ impl Systemctl {
     }
 
     /// `systemctl status [unit]`: one unit, or the whole table.
-    fn status(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        if let Some(argument) = context.argv.get(2) {
-            let Some((object, name)) = self.find_unit(context, argument)? else {
+    fn status(
+        &self,
+        context: &mut CommandContext<'_, '_, '_, '_>,
+        unit: Option<&str>,
+    ) -> Result<ExitStatus, OsError> {
+        if let Some(argument) = unit {
+            let Some(name) = self.canonical_unit(context, argument)? else {
                 let _ = context.stderr.write(
                     format!(
                         "Unit {}.service could not be found.\n",
@@ -115,15 +142,17 @@ impl Systemctl {
             };
             let services = self.services(context)?;
             let actor = Some(context.credentials.actor());
+            let state = services.state(actor, &name);
             let _ = context.stdout.write(
                 format!(
-                    "● {}.service - {}\n     Loaded: loaded (/etc/systemd/system/{}.service; {}; preset: enabled)\n     Active: {} ({}) since Mon 2026-08-21 12:00:00 UTC; 1h 0min ago\n",
+                    "● {}.service - {}\n     Loaded: loaded (/lib/systemd/system/{}.service; {}; preset: enabled)\n     Active: {} ({}) {}\n",
                     name,
-                    services.description(actor, object),
+                    services.description(actor, &name),
                     name,
-                    services.start_type(actor, object),
-                    if services.state(actor, object) == "active" { "active" } else { "inactive" },
-                    if services.state(actor, object) == "active" { "running" } else { "dead" }
+                    services.start_type(actor, &name),
+                    if state == "active" { "active" } else { "inactive" },
+                    if state == "active" { "running" } else { "dead" },
+                    Self::uptime_tail(context)
                 )
                 .as_bytes(),
             );
@@ -132,15 +161,15 @@ impl Systemctl {
         let actor = Some(context.credentials.actor());
         let services = self.services(context)?;
         let mut output = String::new();
-        for (entry, object) in services.entries(actor)? {
-            let name = entry.trim_end_matches(".service");
-            let state = services.state(actor, object);
+        for name in services.unit_names(actor)? {
+            let state = services.state(actor, &name);
             output.push_str(&format!(
-                "● {name}.service - {}\n     Loaded: loaded (/etc/systemd/system/{name}.service; {}; preset: enabled)\n     Active: {} ({}) since Mon 2026-08-21 12:00:00 UTC; 1h 0min ago\n\n",
-                services.description(actor, object),
-                services.start_type(actor, object),
+                "● {name}.service - {}\n     Loaded: loaded (/lib/systemd/system/{name}.service; {}; preset: enabled)\n     Active: {} ({}) {}\n\n",
+                services.description(actor, &name),
+                services.start_type(actor, &name),
                 if state == "active" { "active" } else { "inactive" },
-                if state == "active" { "running" } else { "dead" }
+                if state == "active" { "running" } else { "dead" },
+                Self::uptime_tail(context)
             ));
         }
         let _ = context.stdout.write(output.as_bytes());
@@ -153,14 +182,15 @@ impl Systemctl {
         context: &mut CommandContext<'_, '_, '_, '_>,
         verb: &str,
         target: &str,
+        unit: Option<&str>,
     ) -> Result<ExitStatus, OsError> {
-        let Some(argument) = context.argv.get(2) else {
+        let Some(argument) = unit else {
             let _ = context
                 .stderr
                 .write(format!("systemctl: missing unit name for '{verb}'\n").as_bytes());
             return Ok(ExitStatus::FAILURE);
         };
-        let Some((object, _)) = self.find_unit(context, argument)? else {
+        let Some(name) = self.canonical_unit(context, argument)? else {
             let _ = context.stderr.write(
                 format!(
                     "Failed to {verb} {}.service: Unit {}.service not found.\n",
@@ -172,23 +202,28 @@ impl Systemctl {
             return Ok(ExitStatus::FAILURE);
         };
         self.services(context)?
-            .set_state(Some(context.credentials.actor()), object, target)?;
+            .set_state(Some(context.credentials.actor()), &name, target)?;
         Ok(ExitStatus::SUCCESS)
     }
 
-    /// `systemctl enable|disable <unit>`.
+    /// `systemctl enable|disable [--now] <unit>`.
+    ///
+    /// `--now` also transitions the unit (`enable --now` starts it,
+    /// `disable --now` stops it), as on a real systemd.
     fn enable(
         &self,
         context: &mut CommandContext<'_, '_, '_, '_>,
         enable: bool,
+        unit: Option<&str>,
+        now: bool,
     ) -> Result<ExitStatus, OsError> {
-        let Some(argument) = context.argv.get(2) else {
+        let Some(argument) = unit else {
             let _ = context
                 .stderr
                 .write(b"systemctl: missing unit name for 'enable'\n");
             return Ok(ExitStatus::FAILURE);
         };
-        let Some((object, name)) = self.find_unit(context, argument)? else {
+        let Some(name) = self.canonical_unit(context, argument)? else {
             let _ = context.stderr.write(
                 format!(
                     "Failed to enable unit: Unit {}.service not found.\n",
@@ -199,17 +234,15 @@ impl Systemctl {
             return Ok(ExitStatus::FAILURE);
         };
         let start_type = if enable { "enabled" } else { "disabled" };
-        self.services(context)?.set_start_type(
-            Some(context.credentials.actor()),
-            object,
-            start_type,
-        )?;
-        let _ = name;
-        let unit = context
-            .argv
-            .get(2)
-            .unwrap_or(argument)
-            .trim_end_matches(".service");
+        {
+            let services = self.services(context)?;
+            let actor = Some(context.credentials.actor());
+            services.set_start_type(actor, &name, start_type)?;
+            if now {
+                services.set_state(actor, &name, if enable { "active" } else { "inactive" })?;
+            }
+        }
+        let unit = name;
         if enable {
             let _ = context.stdout.write(
                 format!(
@@ -231,14 +264,15 @@ impl Systemctl {
         &self,
         context: &mut CommandContext<'_, '_, '_, '_>,
         key: &str,
+        unit: Option<&str>,
     ) -> Result<ExitStatus, OsError> {
-        let Some(argument) = context.argv.get(2) else {
+        let Some(argument) = unit else {
             let _ = context
                 .stderr
                 .write(format!("systemctl: missing unit name for 'is-{key}'\n").as_bytes());
             return Ok(ExitStatus::FAILURE);
         };
-        let Some((object, _)) = self.find_unit(context, argument)? else {
+        let Some(name) = self.canonical_unit(context, argument)? else {
             let _ = context.stderr.write(
                 format!("unknown unit '{}'\n", argument.trim_end_matches(".service")).as_bytes(),
             );
@@ -247,9 +281,9 @@ impl Systemctl {
         let services = self.services(context)?;
         let actor = Some(context.credentials.actor());
         let value = if key == "active" {
-            services.state(actor, object)
+            services.state(actor, &name)
         } else {
-            services.start_type(actor, object)
+            services.start_type(actor, &name)
         };
         let _ = context.stdout.write(format!("{value}\n").as_bytes());
         if value == key {
@@ -266,20 +300,23 @@ impl Systemctl {
     ) -> Result<ExitStatus, OsError> {
         let actor = Some(context.credentials.actor());
         let services = self.services(context)?;
+        let names = services.unit_names(actor)?;
         let _ = context
             .stdout
             .write(b"UNIT FILE                              STATE   \n");
-        for (entry, object) in services.entries(actor)? {
+        for name in &names {
             let _ = context.stdout.write(
                 format!(
                     "{:<40} {}\n",
-                    format!("{}.service", entry.trim_end_matches(".service")),
-                    services.start_type(actor, object)
+                    format!("{name}.service"),
+                    services.start_type(actor, name)
                 )
                 .as_bytes(),
             );
         }
-        let _ = context.stdout.write(b"\n9 unit files listed.\n");
+        let _ = context
+            .stdout
+            .write(format!("\n{} unit files listed.\n", names.len()).as_bytes());
         Ok(ExitStatus::SUCCESS)
     }
 }

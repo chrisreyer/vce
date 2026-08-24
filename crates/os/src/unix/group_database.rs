@@ -7,7 +7,7 @@ use super::group::{GroupId, UnixGroup};
 use super::user::UserId;
 use crate::OsError;
 
-/// The OS's group database (spec §15).
+/// The OS's group database.
 ///
 /// Like the user database, this is the authoritative source of group
 /// identity and membership, shared with the authorization policy.
@@ -74,9 +74,23 @@ impl UnixGroupDatabase {
     }
 
     /// The next free gid above 1000.
+    ///
+    /// Deleted groups leave holes; the first free id is returned, as the
+    /// real `groupadd` chooses, rather than highest+1.
     pub fn next_gid(&self) -> u32 {
         let groups = self.groups.lock().expect("group database lock poisoned");
-        (groups.keys().next_back().map(|id| id.get()).unwrap_or(1000) + 1).max(1001)
+        let mut candidate = 1001u32;
+        for id in groups.keys() {
+            let id = id.get();
+            if id < 1001 {
+                continue;
+            }
+            if id > candidate {
+                break;
+            }
+            candidate = candidate.max(id + 1);
+        }
+        candidate
     }
 
     /// All groups, sorted by id.

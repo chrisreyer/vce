@@ -2,6 +2,12 @@
 
 use engine::ActorId;
 
+/// The uid of the first regular user account (Debian/Ubuntu's `UID_MIN`).
+///
+/// The boot standard user and `useradd`'s id allocation both derive from
+/// this one convention.
+pub const FIRST_SYSTEM_UID: u32 = 1000;
+
 /// A Unix user id (uid).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct UserId(u32);
@@ -49,6 +55,13 @@ pub struct UnixUser {
     home: String,
     shell: String,
     password: super::PasswordState,
+    /// The login-screen password hint (the display-manager convention:
+    /// Windows and macOS accounts carry one; shown after a failed attempt).
+    /// Absent on most real accounts, so it is optional.
+    hint: Option<String>,
+    /// When the password was last changed. `None` means "never changed
+    /// since boot", rendered as the boot date in `/etc/shadow`.
+    password_changed: Option<engine::Timestamp>,
 }
 
 impl UnixUser {
@@ -73,7 +86,36 @@ impl UnixUser {
             home: home.into(),
             shell: shell.into(),
             password,
+            hint: None,
+            password_changed: None,
         }
+    }
+
+    /// Attaches a login-screen hint (builder style, so boot code can set
+    /// the conventional default without changing every constructor call).
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// The account's login-screen hint, if any.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Replaces the hint.
+    pub fn set_hint(&mut self, hint: Option<String>) {
+        self.hint = hint;
+    }
+
+    /// When the password was last changed (`None`: unchanged since boot).
+    pub fn password_changed(&self) -> Option<engine::Timestamp> {
+        self.password_changed
+    }
+
+    /// Records that the password changed at this instant.
+    pub fn set_password_changed(&mut self, at: engine::Timestamp) {
+        self.password_changed = Some(at);
     }
 
     /// The login name.

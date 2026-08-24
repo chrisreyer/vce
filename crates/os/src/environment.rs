@@ -1,6 +1,6 @@
 //! The process environment and PATH.
 //!
-//! The environment is OS-owned state (spec §15). It is a deterministic,
+//! The environment is OS-owned state. It is a deterministic,
 //! sorted map of variables; PATH is a dedicated view over it.
 
 use std::collections::BTreeMap;

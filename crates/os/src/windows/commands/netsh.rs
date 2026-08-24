@@ -1,4 +1,4 @@
-//! The `netsh` command (spec §41): Windows firewall configuration over the
+//! The `netsh` command: Windows firewall configuration over the
 //! shared firewall state.
 //!
 //! `netsh advfirewall` reads and mutates the same state model as `ufw` on
@@ -63,6 +63,8 @@ impl Netsh {
                 return Ok(ExitStatus::FAILURE);
             }
         };
+        // Changing firewall state requires administrative rights.
+        context.require_administrator()?;
         context
             .os
             .firewall()?
@@ -164,6 +166,8 @@ impl Netsh {
             name,
             direction: String::new(),
         };
+        // Changing firewall rules requires administrative rights.
+        context.require_administrator()?;
         context
             .os
             .firewall()?
@@ -183,6 +187,8 @@ impl Netsh {
                 .write(b"Usage: netsh advfirewall firewall delete rule name=<name>\n");
             return Ok(ExitStatus::FAILURE);
         };
+        // Changing firewall rules requires administrative rights.
+        context.require_administrator()?;
         if !context
             .os
             .firewall()?

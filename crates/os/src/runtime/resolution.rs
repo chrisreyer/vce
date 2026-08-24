@@ -1,4 +1,4 @@
-//! Command resolution: from a name to an executable (spec §23).
+//! Command resolution: from a name to an executable.
 
 use engine::{Engine, Name, ObjectId, VirtualPath};
 
@@ -20,7 +20,7 @@ pub enum CommandResolution {
 
 /// Resolves command names through PATH and the filesystem.
 ///
-/// Resolution order (spec §23):
+/// Resolution order:
 ///
 /// 1. A name containing a path separator is treated as a filesystem path
 ///    (absolute, or relative to the working directory).

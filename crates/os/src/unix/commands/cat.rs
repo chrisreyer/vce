@@ -3,7 +3,7 @@
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
-/// Concatenates files to standard output (spec §20).
+/// Concatenates files to standard output.
 ///
 /// Each path argument is resolved against the working directory. When no
 /// path is given, standard input is copied to standard output. Missing files

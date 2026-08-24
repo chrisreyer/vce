@@ -1,4 +1,4 @@
-//! The `nano` editor (spec §32, §52).
+//! The `nano` editor.
 //!
 //! A nano-flavored editor with the real nano chrome: the title bar
 //! (`GNU nano 2.0.6  File: <name>` with a `Modified` marker after edits),
@@ -11,6 +11,8 @@
 //! the file, `^X` exits, and `^C` reports the cursor position. When no
 //! terminal is present, it falls back to reading stdin until EOF and
 //! writing that content to the file.
+
+use engine::{Key, Terminal};
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
@@ -158,7 +160,7 @@ impl Command for Nano {
                     continue;
                 }
                 match event.key {
-                    terminal::Key::Character => {
+                    Key::Character => {
                         if let Some(ch) = event.character
                             && !event.ctrl
                             && !event.alt
@@ -168,31 +170,31 @@ impl Command for Nano {
                             status.clear();
                         }
                     }
-                    terminal::Key::Enter => {
+                    Key::Enter => {
                         split_line(&mut lines, &mut cursor_line, &mut cursor_col);
                         modified = true;
                         status.clear();
                     }
-                    terminal::Key::Backspace => {
+                    Key::Backspace => {
                         if backspace(&mut lines, &mut cursor_line, &mut cursor_col) {
                             modified = true;
                             status.clear();
                         }
                     }
-                    terminal::Key::ArrowUp => {
+                    Key::ArrowUp => {
                         cursor_line = cursor_line.saturating_sub(1);
                         cursor_col = cursor_col.min(lines[cursor_line].chars().count());
                     }
-                    terminal::Key::ArrowDown => {
+                    Key::ArrowDown => {
                         if cursor_line + 1 < lines.len() {
                             cursor_line += 1;
                         }
                         cursor_col = cursor_col.min(lines[cursor_line].chars().count());
                     }
-                    terminal::Key::ArrowLeft => {
+                    Key::ArrowLeft => {
                         cursor_col = cursor_col.saturating_sub(1);
                     }
-                    terminal::Key::ArrowRight => {
+                    Key::ArrowRight => {
                         cursor_col = (cursor_col + 1).min(lines[cursor_line].chars().count());
                     }
                     _ => {}
@@ -201,8 +203,8 @@ impl Command for Nano {
 
             terminal.leave_alternate_screen();
 
-            // Write the buffer back when the exit prompt confirmed it (spec
-            // §52: key-by-key interaction is observable as file mutation).
+            // Write the buffer back when the exit prompt confirmed it
+            // (key-by-key interaction is observable as file mutation).
             if save_on_exit {
                 if let Ok(object) = engine.lookup(actor, &path) {
                     let _ = engine.write(actor, object, buffer_text(&lines));
@@ -350,7 +352,7 @@ fn save(
 /// Returns the display cursor position `(row, col)` in screen coordinates
 /// (0-based), so the caller can place the terminal cursor.
 fn render_nano(
-    terminal: &mut dyn terminal::Terminal,
+    terminal: &mut dyn Terminal,
     lines: &[String],
     cursor: (usize, usize),
     status: &str,

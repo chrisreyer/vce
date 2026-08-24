@@ -26,6 +26,15 @@ impl Command for Uname {
             "6.8.0"
         };
         let nodename = crate::unix::unix_os::hostname(context.os);
+        // The version text follows the flavor, like the kernel name: Ubuntu
+        // reports its Ubuntu kernel version line, macOS its Darwin one.
+        let version_text = if kernel == "Darwin" {
+            "Darwin Kernel Version 24.3.0"
+        } else {
+            "Linux version 6.8.0-31-generic (buildd@lcy02-amd64-018) \
+             (gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu 2.42) 13.2.0) \
+             #31-Ubuntu SMP PREEMPT_DYNAMIC Sat Apr 20 00:40:06 UTC 2024"
+        };
 
         let mut show = Show::default();
         let mut all = false;
@@ -71,8 +80,7 @@ impl Command for Uname {
             parts.push(kernel);
             parts.push(&nodename);
             parts.push(release);
-            parts.push("Darwin Kernel Version");
-            parts.push(release);
+            parts.push(version_text);
             parts.push(arch);
         } else {
             if show.kernel {
@@ -85,7 +93,7 @@ impl Command for Uname {
                 parts.push(release);
             }
             if show.version {
-                parts.push("Darwin Kernel Version");
+                parts.push(version_text);
             }
             if show.machine {
                 parts.push(arch);
@@ -172,7 +180,7 @@ impl Command for Env {
         }
 
         if let Some(utility) = context.argv.get(index) {
-            // Execute the utility with the modified environment (spec §20).
+            // Execute the utility with the modified environment.
             let mut environment = context.environment.clone();
             for (key, value) in &assignments {
                 environment.set(key.clone(), value.clone());

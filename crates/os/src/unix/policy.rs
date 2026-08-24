@@ -1,7 +1,7 @@
 //! The Unix authorization policy.
 //!
 //! This is the Engine policy that gives the OS's permission representation
-//! meaning (spec §10): it maps each generic Engine operation onto a Unix
+//! meaning: it maps each generic Engine operation onto a Unix
 //! permission check against the object's mode bits, owner, and group.
 
 use std::sync::Arc;

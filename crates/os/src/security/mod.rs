@@ -1,4 +1,4 @@
-//! OS-level credentials and authentication (spec §10, §10.1).
+//! OS-level credentials and authentication.
 //!
 //! A [`Credentials`] value represents an authenticated session: the real
 //! user identity plus the *effective* identity used for authorization. The

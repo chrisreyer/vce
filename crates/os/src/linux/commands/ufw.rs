@@ -1,4 +1,4 @@
-//! The `ufw` firewall command (Linux, spec §41).
+//! The `ufw` firewall command (Linux).
 
 use crate::OsError;
 use crate::firewall::Rule;

@@ -1,8 +1,8 @@
 //! Filesystem bootstrap: materializing a declarative layout and rendering
 //! the `/etc` user/group/shadow views.
 //!
-//! The layout is a plain table of entries (spec §42's "declaratively specify"
-//! idea applied to the base system). Real files are created with real
+//! The layout is a plain table of entries (a declarative specification of
+//! the base system). Real files are created with real
 //! content, so `cat /etc/passwd` works; the databases remain authoritative
 //! and the files are rendered views of them.
 
@@ -52,6 +52,28 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Declares a directory with the standard boot attributes: root-owned,
+    /// world-traversable, as a fresh Ubuntu ships.
+    ///
+    /// Layouts should use this for the common case so that the full-form
+    /// [`Entry::directory`] calls left behind mark genuine deviations
+    /// (`/tmp`, `/root`, ...).
+    pub fn standard_dir(path: &str) -> Self {
+        Self::directory(path, FileMode::DIR_755, "root", "root")
+    }
+
+    /// Declares a file with static content and the standard boot
+    /// attributes: root-owned, world-readable.
+    pub fn standard_file(path: &str, content: &'static str) -> Self {
+        Self::file(path, FileMode::FILE_644, "root", "root", content)
+    }
+
+    /// Declares a rendered-from-database file with the standard boot
+    /// attributes (see [`Entry::standard_file`]).
+    pub fn standard_generated(path: &str, content: String) -> Self {
+        Self::generated_file(path, FileMode::FILE_644, "root", "root", content)
+    }
+
     /// Declares a directory.
     pub fn directory(path: &str, mode: FileMode, owner: &str, group: &str) -> Self {
         Self {
@@ -235,16 +257,18 @@ pub fn render_group(groups: &UnixGroupDatabase, users: &UnixUserDatabase) -> Str
 /// The "last changed" day is derived from the boot time, giving the file a
 /// realistic appearance while remaining deterministic.
 pub fn render_shadow(users: &UnixUserDatabase, boot_time: engine::Timestamp) -> String {
-    let last_changed = boot_time.as_nanos() / NANOS_PER_DAY;
     let lines: Vec<String> = users
         .users()
         .into_iter()
         .map(|user| {
+            // Field 3 is the last-change day; an account whose password was
+            // changed shows its own day, unchanged ones show the boot day.
+            let changed = user.password_changed().unwrap_or(boot_time);
             format!(
                 "{}:{}:{}:0:99999:7:::",
                 user.name(),
                 user.password().shadow_field(),
-                last_changed
+                changed.as_nanos() / NANOS_PER_DAY
             )
         })
         .collect();
@@ -255,20 +279,60 @@ pub fn render_shadow(users: &UnixUserDatabase, boot_time: engine::Timestamp) -> 
 /// the user or group databases change (for example `useradd` or `usermod`).
 ///
 /// The databases remain authoritative; the files are rendered views of them.
+/// The canonical account-database file locations (Linux).
+///
+/// The rendered views of the user and group databases and the sudo policy
+/// live at these paths; the renderers below write them, the account
+/// commands rewrite them, and every reader (`passwd`-style inspection,
+/// permission checks, scenario tampering) must name them from here so no
+/// site can silently drift to a different location.
+pub const PASSWD_FILE: &str = "/etc/passwd";
+/// The canonical group-database file location.
+pub const GROUP_FILE: &str = "/etc/group";
+/// The canonical password-hash database location.
+pub const SHADOW_FILE: &str = "/etc/shadow";
+/// The canonical sudo policy file location.
+pub const SUDOERS_FILE: &str = "/etc/sudoers";
+
+/// Re-renders the account-database files from the live user and group
+/// databases, so `/etc` reflects every mutation made through the OS APIs.
+///
+/// A rendered view that has been deleted is recreated at its canonical
+/// location (with its canonical attributes): the file is a projection of
+/// the database, so it cannot be lost without re-rendering it. Only a root
+/// actor can delete these files in the first place, so recreation never
+/// overrides a non-root deletion.
 pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
     let engine = os.engine();
     let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
     let passwd = render_passwd(os.users());
     let group_file = render_group(os.groups(), os.users());
     let shadow = render_shadow(os.users(), os.boot_time());
-    for (path_str, content) in [
-        ("/etc/passwd", passwd),
-        ("/etc/group", group_file),
-        ("/etc/shadow", shadow),
+    let options = crate::fs_util::root_file_options();
+    for (path_str, content, mode) in [
+        (PASSWD_FILE, passwd, FileMode::FILE_644),
+        (GROUP_FILE, group_file, FileMode::FILE_644),
+        (SHADOW_FILE, shadow, FileMode::FILE_600),
     ] {
         let path: engine::VirtualPath = path_str.parse().expect("valid path");
-        if let Ok(object) = engine.lookup(actor, &path) {
-            engine.write(actor, object, content.into_bytes())?;
+        match engine.lookup(actor, &path) {
+            Ok(object) => {
+                engine.write(actor, object, content.into_bytes())?;
+            }
+            Err(_) => {
+                // Recreate a deleted view with its canonical attributes.
+                let parent = path.parent().expect("absolute path has a parent").clone();
+                let parent =
+                    crate::fs_util::ensure_directory_chain(engine, actor, &parent, &options)?;
+                let name = engine::Name::new(path.name().expect("absolute path has a name"))?;
+                engine.create_file_with_options(
+                    actor,
+                    parent,
+                    name,
+                    Some(content.into_bytes()),
+                    crate::fs_util::root_file_options_with_mode(mode),
+                )?;
+            }
         }
     }
     Ok(())
@@ -354,5 +418,66 @@ mod tests {
             .expect("ubuntu line");
         assert!(!ubuntu_line.contains("ubuntu:ubuntu"));
         assert!(ubuntu_line.starts_with("ubuntu:"));
+    }
+}
+
+#[cfg(test)]
+mod shadow_change_tests {
+    use crate::unix::password::PasswordState;
+    use crate::unix::user_database::UnixUserDatabase;
+
+    use super::NANOS_PER_DAY;
+    use engine::Timestamp;
+
+    #[test]
+    fn shadow_shows_the_changed_password_day() {
+        use crate::unix::user::{UnixUser, UserId};
+        let boot = Timestamp::from_nanos(20_000 * NANOS_PER_DAY);
+        let db = UnixUserDatabase::new();
+        db.add(UnixUser::new(
+            "root",
+            UserId::ROOT,
+            crate::unix::group::GroupId::ROOT,
+            "root",
+            "/root",
+            "/bin/bash",
+            PasswordState::Locked,
+        ))
+        .unwrap();
+        db.add(
+            UnixUser::new(
+                "demo",
+                UserId::new(1000),
+                crate::unix::group::GroupId::new(1000),
+                "demo",
+                "/home/demo",
+                "/bin/bash",
+                PasswordState::hashed("demo"),
+            )
+            .with_hint("demo"),
+        )
+        .unwrap();
+
+        // The standard user changed their password three days after boot.
+        db.set_password_changed("demo", Timestamp::from_nanos(20_003 * NANOS_PER_DAY));
+
+        let text = super::render_shadow(&db, boot);
+        let root_line = text.lines().find(|line| line.starts_with("root:")).unwrap();
+        let demo_line = text.lines().find(|line| line.starts_with("demo:")).unwrap();
+        assert!(
+            root_line.contains(":20000:"),
+            "unchanged accounts show the boot day"
+        );
+        assert!(
+            demo_line.contains(":20003:"),
+            "changed accounts show their own day"
+        );
+
+        // The hint rides on the account record.
+        assert_eq!(
+            db.by_name("demo")
+                .and_then(|user| user.hint().map(str::to_owned)),
+            Some("demo".to_owned())
+        );
     }
 }

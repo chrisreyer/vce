@@ -1,9 +1,12 @@
-//! The command runtime: launches, job table, and process state (spec §16).
+//! The command runtime: launches, job table, and process state.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use engine::{DetachedNamespace, Input, ObjectId, Operation, Output, VirtualPath};
+use engine::{
+    DetachedNamespace, Input, ObjectId, Operation, Output, Terminal, Timestamp, VirtualPath,
+};
 
 use crate::environment::Environment;
 use crate::error::OsError;
@@ -12,9 +15,14 @@ use crate::unix::attrs::UnixAttrs;
 use crate::unix::unix_os::UnixOs;
 
 use super::command::{Command, CommandContext};
-use super::executable::{Executable, ResolvedExecutable};
+use super::executable::{Executable, ResolvedExecutable, Shebang};
 use super::exit_status::ExitStatus;
 use super::resolution::CommandResolution;
+
+/// The deepest shebang chain permitted, mirroring the kernel's
+/// `binfmt_script` recursion limit: `#!/a` where `/a` is itself `#!/b`
+/// resolves only this many interpreter hops before failing cleanly.
+const MAX_SHEBANG_DEPTH: u8 = 5;
 
 /// The lifecycle state of a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +47,7 @@ impl ProcessState {
     }
 }
 
-/// Lets a command launch further invocations (spec §27).
+/// Lets a command launch further invocations.
 ///
 /// The runtime implements this trait and passes itself to commands that may
 /// re-enter execution (for example `sudo`, or the Shell when a script's
@@ -49,8 +57,8 @@ impl ProcessState {
 ///
 /// The launcher re-resolves `argv[0]` and runs the resulting executable with
 /// the given session identity and standard streams. The terminal is not
-/// routed through the launcher: terminal ownership is the runtime's concern
-/// (spec §16), and the Shell routes streams and terminals (spec §27).
+/// routed through the launcher: terminal ownership is the runtime's concern,
+/// and the Shell routes streams and terminals.
 pub trait Launcher {
     /// Launches an invocation and returns its exit status.
     ///
@@ -71,7 +79,7 @@ pub trait Launcher {
     /// Returns `true` when the launcher is available to this command.
     fn available(&self) -> bool;
 
-    /// The OS-visible process namespace (spec §17, §38).
+    /// The OS-visible process namespace.
     ///
     /// Commands such as `ps` read it, and `kill` modifies it. The namespace
     /// handle is the runtime's: it is created at runtime construction and is
@@ -81,7 +89,7 @@ pub trait Launcher {
     /// Registers an executable object with its behavior.
     ///
     /// Package managers and `cp` use this to ensure newly created files are
-    /// executable (spec §21, §22, §42).
+    /// executable.
     fn register(&mut self, object: ObjectId, command: std::sync::Arc<dyn crate::runtime::Command>);
 
     /// Returns the behavior bound to an object, if any.
@@ -93,29 +101,37 @@ pub trait Launcher {
 pub struct Job {
     /// The process id.
     pub pid: u32,
-    /// The lifecycle state.
+    /// The lifecycle state. A background job stays `Running` until its
+    /// scheduled completion time arrives (see `completion_at`), even
+    /// though its outcome is already computed — the virtual clock decides
+    /// when it is observable.
     pub state: ProcessState,
-    /// The exit status, once completed.
+    /// The exit status, once computed.
     pub exit_status: Option<ExitStatus>,
     /// Whether the job was launched in the background.
     pub background: bool,
+    /// The virtual time at which the job's work is done. A foreground
+    /// invocation completes as it runs; a background invocation finishes
+    /// at launch time plus the virtual duration its command consumed, and
+    /// the session's clock does not move while launching it (real shells
+    /// do not wait for `&`).
+    pub completion_at: Timestamp,
     /// The command line as launched.
     pub command_line: String,
     /// The executable name.
     pub executable: String,
 }
 
-/// Coordinates command execution for a session (spec §16).
+/// Coordinates command execution for a session.
 ///
-/// The runtime owns the behavior bindings of executable objects (spec §21),
-/// and the job table. The process namespace (spec §17) is owned by the OS
+/// The runtime owns the behavior bindings of executable objects, and the
+/// job table. The process namespace is owned by the OS
 /// and shared by every runtime, so `ps` and `kill` observe one consistent
 /// process table; pids are allocated per-OS for the same reason. Execution
 /// is sequential and deterministic: each invocation runs to completion
 /// synchronously; background jobs likewise complete in virtual time and
 /// remain queryable via the job table. The runtime also records every
-/// invocation as a process object, so commands such as `ps` can observe it
-/// (spec §39).
+/// invocation as a process object, so commands such as `ps` can observe it.
 pub struct CommandRuntime<'os> {
     os: &'os UnixOs,
     processes: DetachedNamespace,
@@ -130,7 +146,7 @@ impl<'os> CommandRuntime<'os> {
     /// Creates a runtime over an OS.
     ///
     /// The process namespace is the OS's own, created once and shared by all
-    /// runtimes (spec §17).
+    /// runtimes.
     pub fn new(os: &'os UnixOs) -> Result<Self, OsError> {
         let processes = DetachedNamespace::new(os.namespace("processes")?);
         let bindings = os.commands_handle();
@@ -186,11 +202,12 @@ impl<'os> CommandRuntime<'os> {
     /// Records a completed background job for an invocation that does not go
     /// through the launcher (for example a backgrounded shell builtin).
     ///
-    /// Background invocations complete immediately in virtual time, so the
-    /// job is recorded as done with a success status — the same outcome
+    /// Builtins consume no virtual time, so the job is recorded as done at
+    /// the current instant with a success status — the same outcome
     /// [`CommandRuntime::execute_background`] produces for executables.
     pub fn record_background_job(&mut self, command_line: String, executable: String) -> u32 {
         let pid = self.os.allocate_pid();
+        let now = self.os.engine().time();
         self.jobs.insert(
             pid,
             Job {
@@ -198,11 +215,79 @@ impl<'os> CommandRuntime<'os> {
                 state: ProcessState::Completed,
                 exit_status: Some(ExitStatus::SUCCESS),
                 background: true,
+                completion_at: now,
                 command_line,
                 executable,
             },
         );
         pid
+    }
+
+    /// Promotes background invocations whose scheduled completion time has
+    /// arrived, and follows external finalizations (a `kill`): their process
+    /// objects finish, and their job-table states follow the authoritative
+    /// process namespace. Observers (`jobs`, `fg`, `bg`, `wait`) call this
+    /// first so what they report is consistent with `ps`.
+    pub fn reconcile(&mut self) {
+        let engine = self.os.engine();
+        let now = engine.time();
+        if let Err(error) =
+            crate::process::reconcile(engine, Some(Self::root_actor()), self.processes.id())
+        {
+            debug_assert!(
+                false,
+                "process reconciliation failed and is unobservable here: {error}"
+            );
+        }
+        let root = Self::root_actor();
+        for job in self.jobs.values_mut() {
+            if !job.background || job.state != ProcessState::Running {
+                continue;
+            }
+            if now >= job.completion_at {
+                job.state = ProcessState::Completed;
+                continue;
+            }
+            // The process namespace is the single authority on liveness:
+            // an object finalized out-of-band (killed) completes its job
+            // immediately with the recorded exit status.
+            match crate::process::find_by_pid(engine, Some(root), self.processes.id(), job.pid) {
+                Ok(Some(object)) => {
+                    let finished =
+                        engine
+                            .metadata(Some(root), object)
+                            .ok()
+                            .is_some_and(|metadata| {
+                                metadata
+                                    .extension(crate::process::STATE_KEY)
+                                    .is_some_and(|value| {
+                                        matches!(value,
+                                        engine::MetadataValue::String(state)
+                                            if state == crate::process::STATE_COMPLETED)
+                                    })
+                            });
+                    if finished {
+                        let exit_code = engine
+                            .metadata(Some(root), object)
+                            .ok()
+                            .and_then(|metadata| {
+                                metadata.extension(crate::process::EXIT_STATUS_KEY).cloned()
+                            })
+                            .and_then(|value| match value {
+                                engine::MetadataValue::Unsigned(code) => u8::try_from(code).ok(),
+                                _ => None,
+                            });
+                        job.exit_status = exit_code.map_or(Some(ExitStatus::FAILURE), |code| {
+                            Some(ExitStatus::new(code))
+                        });
+                        job.completion_at = now;
+                        job.state = ProcessState::Completed;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {}
+            }
+        }
     }
 
     /// The next pid that will be assigned.
@@ -233,6 +318,33 @@ impl<'os> CommandRuntime<'os> {
         )
     }
 
+    /// Resolves a shebang script to its interpreter invocation:
+    /// the interpreter path plus its optional argument, then the script
+    /// itself as `argv[0]` followed by the original arguments. Returns the
+    /// resolved interpreter and the argv to launch it with.
+    fn resolve_shebang(
+        &self,
+        shebang: &Shebang,
+        argv: &[String],
+        credentials: &Credentials,
+        cwd: &VirtualPath,
+        environment: &Environment,
+    ) -> Result<(ResolvedExecutable, Vec<String>), OsError> {
+        let mut interpreter_argv = vec![shebang.interpreter.clone()];
+        if let Some(argument) = &shebang.argument {
+            interpreter_argv.push(argument.clone());
+        }
+        // The script itself is argv[0]; preserve original args.
+        interpreter_argv.push(argv[0].clone());
+        interpreter_argv.extend_from_slice(&argv[1..]);
+        let interp_name = shebang.interpreter.clone();
+        let interp_resolution = self.resolve(&interp_name, credentials, cwd, environment)?;
+        match interp_resolution {
+            CommandResolution::Found(interp_resolved) => Ok((interp_resolved, interpreter_argv)),
+            _ => Err(OsError::CannotExecute(interp_name)),
+        }
+    }
+
     /// Executes a resolved executable as a foreground job.
     ///
     /// The invocation runs synchronously. Its process object and job record
@@ -250,46 +362,10 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
-    ) -> (
-        Result<ExitStatus, OsError>,
-        Option<&'t mut dyn terminal::Terminal>,
-    ) {
-        let executable = match resolution {
-            ResolvedExecutable::Bound(executable) => executable,
-            ResolvedExecutable::Script { object: _, shebang } => {
-                // Shebang resolution (spec §23): execute via interpreter.
-                let mut interpreter_argv = vec![shebang.interpreter.clone()];
-                if let Some(argument) = &shebang.argument {
-                    interpreter_argv.push(argument.clone());
-                }
-                // The script itself is argv[0]; preserve original args.
-                interpreter_argv.push(argv[0].clone());
-                interpreter_argv.extend_from_slice(&argv[1..]);
-                // Resolve and launch the interpreter.
-                let interp_name = shebang.interpreter.clone();
-                let interp_resolution = self.resolve(&interp_name, credentials, cwd, environment);
-                let CommandResolution::Found(interp_resolved) = (match interp_resolution {
-                    Ok(resolution) => resolution,
-                    Err(error) => return (Err(error), terminal),
-                }) else {
-                    return (Err(OsError::CannotExecute(interp_name)), terminal);
-                };
-                return self.execute(
-                    &interp_resolved,
-                    &interpreter_argv,
-                    credentials,
-                    cwd,
-                    environment,
-                    stdin,
-                    stdout,
-                    stderr,
-                    terminal,
-                );
-            }
-        };
-        self.run(
-            executable,
+        terminal: Option<&'t mut dyn Terminal>,
+    ) -> (Result<ExitStatus, OsError>, Option<&'t mut dyn Terminal>) {
+        self.execute_rec(
+            resolution,
             argv,
             credentials,
             cwd,
@@ -299,6 +375,7 @@ impl<'os> CommandRuntime<'os> {
             stderr,
             terminal,
             false,
+            0,
         )
     }
 
@@ -319,29 +396,60 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
-    ) -> (
-        Result<ExitStatus, OsError>,
-        Option<&'t mut dyn terminal::Terminal>,
-    ) {
+        terminal: Option<&'t mut dyn Terminal>,
+    ) -> (Result<ExitStatus, OsError>, Option<&'t mut dyn Terminal>) {
+        self.execute_rec(
+            resolution,
+            argv,
+            credentials,
+            cwd,
+            environment,
+            stdin,
+            stdout,
+            stderr,
+            terminal,
+            true,
+            0,
+        )
+    }
+
+    /// The shared execution path, with shebang-chain depth tracking.
+    ///
+    /// A script whose interpreter is itself a script recurses here; the
+    /// depth cap mirrors the kernel's `binfmt_script` limit, so a
+    /// self-referential shebang fails cleanly instead of overflowing the
+    /// stack (which would abort the whole machine).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_rec<'a, 't>(
+        &mut self,
+        resolution: &ResolvedExecutable,
+        argv: &'a [String],
+        credentials: &'a Credentials,
+        cwd: &'a VirtualPath,
+        environment: &'a Environment,
+        stdin: &'a mut dyn Input,
+        stdout: &'a mut dyn Output,
+        stderr: &'a mut dyn Output,
+        terminal: Option<&'t mut dyn Terminal>,
+        background: bool,
+        shebang_depth: u8,
+    ) -> (Result<ExitStatus, OsError>, Option<&'t mut dyn Terminal>) {
         let executable = match resolution {
             ResolvedExecutable::Bound(executable) => executable,
             ResolvedExecutable::Script { object: _, shebang } => {
-                let mut interpreter_argv = vec![shebang.interpreter.clone()];
-                if let Some(argument) = &shebang.argument {
-                    interpreter_argv.push(argument.clone());
+                if shebang_depth >= MAX_SHEBANG_DEPTH {
+                    return (
+                        Err(OsError::CannotExecute(shebang.interpreter.clone())),
+                        terminal,
+                    );
                 }
-                interpreter_argv.push(argv[0].clone());
-                interpreter_argv.extend_from_slice(&argv[1..]);
-                let interp_name = shebang.interpreter.clone();
-                let interp_resolution = self.resolve(&interp_name, credentials, cwd, environment);
-                let CommandResolution::Found(interp_resolved) = (match interp_resolution {
-                    Ok(resolution) => resolution,
-                    Err(error) => return (Err(error), terminal),
-                }) else {
-                    return (Err(OsError::CannotExecute(interp_name)), terminal);
-                };
-                return self.execute_background(
+                // Shebang resolution: execute via interpreter.
+                let (interp_resolved, interpreter_argv) =
+                    match self.resolve_shebang(shebang, argv, credentials, cwd, environment) {
+                        Ok(resolved) => resolved,
+                        Err(error) => return (Err(error), terminal),
+                    };
+                return self.execute_rec(
                     &interp_resolved,
                     &interpreter_argv,
                     credentials,
@@ -351,6 +459,8 @@ impl<'os> CommandRuntime<'os> {
                     stdout,
                     stderr,
                     terminal,
+                    background,
+                    shebang_depth + 1,
                 );
             }
         };
@@ -364,7 +474,7 @@ impl<'os> CommandRuntime<'os> {
             stdout,
             stderr,
             terminal,
-            true,
+            background,
         )
     }
 
@@ -380,12 +490,9 @@ impl<'os> CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
-        terminal: Option<&'t mut dyn terminal::Terminal>,
+        terminal: Option<&'t mut dyn Terminal>,
         background: bool,
-    ) -> (
-        Result<ExitStatus, OsError>,
-        Option<&'t mut dyn terminal::Terminal>,
-    ) {
+    ) -> (Result<ExitStatus, OsError>, Option<&'t mut dyn Terminal>) {
         if self
             .os
             .engine()
@@ -409,6 +516,7 @@ impl<'os> CommandRuntime<'os> {
         // Save the caller's pid and restore it after the invocation, so a
         // nested launch (for example `sudo`) does not corrupt the parent
         // recorded by the next top-level command.
+        let launched_at = self.os.engine().time();
         let previous_pid = self.current_pid.replace(pid);
         self.jobs.insert(
             pid,
@@ -417,6 +525,7 @@ impl<'os> CommandRuntime<'os> {
                 state: ProcessState::Running,
                 exit_status: None,
                 background,
+                completion_at: launched_at,
                 command_line: command_line.clone(),
                 executable: executable.name.clone(),
             },
@@ -424,7 +533,14 @@ impl<'os> CommandRuntime<'os> {
         // The context borrows the runtime as its launcher, so everything
         // that touches the context happens in this scope; when it ends, the
         // borrow ends and the caller's pid can be restored.
-        let (result, terminal) = {
+        //
+        // A background launch runs with the machine's timeline suspended:
+        // the invocation executes synchronously (and time still advances
+        // locally, so its sleeps observe their own duration), but the
+        // virtual time it consumes is booked as the job's own instead of
+        // passing on to the shared clock. The timeline itself never moves
+        // backwards.
+        let ((result, terminal), consumed) = {
             let mut context = CommandContext {
                 os: self.os,
                 credentials,
@@ -437,24 +553,56 @@ impl<'os> CommandRuntime<'os> {
                 terminal,
                 launcher: Some(self),
             };
-            let result = executable.behavior.execute(&mut context);
-            if let Err(error) = &result {
-                let message = format!("{}\n", error);
-                let _ = context.stderr.write(message.as_bytes());
+            let invocation = move || {
+                let result = executable.behavior.execute(&mut context);
+                if let Err(error) = &result {
+                    let message = format!("{}\n", error);
+                    let _ = context.stderr.write(message.as_bytes());
+                }
+                (result, context.terminal)
+            };
+            if background {
+                engine::Engine::suspend_time(invocation)
+            } else {
+                (invocation(), Duration::ZERO)
             }
-            (result, context.terminal)
         };
         self.current_pid = previous_pid;
+        let finished_at = if background {
+            Timestamp::from_nanos(
+                launched_at
+                    .as_nanos()
+                    .saturating_add(u64::try_from(consumed.as_nanos()).unwrap_or(u64::MAX)),
+            )
+        } else {
+            self.os.engine().time()
+        };
         let (state, exit_status) = match result {
             Ok(status) => (ProcessState::Completed, Some(status)),
             Err(_) => (ProcessState::Completed, Some(ExitStatus::FAILURE)),
         };
-        if let Err(error) = self.finalize_process_object(process, state, exit_status) {
+        if let Some(job) = self.jobs.get_mut(&pid) {
+            job.exit_status = exit_status;
+            job.completion_at = finished_at;
+        }
+        if background {
+            if let Some(job) = self.jobs.get_mut(&pid) {
+                job.state = ProcessState::Running;
+            }
+            if let Err(error) = crate::process::schedule_completion(
+                self.os.engine(),
+                Some(Self::root_actor()),
+                process,
+                finished_at.as_nanos(),
+                exit_status.unwrap_or(ExitStatus::FAILURE).code(),
+            ) {
+                return (Err(error), terminal);
+            }
+        } else if let Err(error) = self.finalize_process_object(process, state, exit_status) {
             return (Err(error), terminal);
         }
-        if let Some(job) = self.jobs.get_mut(&pid) {
+        if !background && let Some(job) = self.jobs.get_mut(&pid) {
             job.state = state;
-            job.exit_status = exit_status;
         }
         (Ok(exit_status.unwrap_or(ExitStatus::FAILURE)), terminal)
     }
@@ -566,7 +714,7 @@ impl<'os> Launcher for CommandRuntime<'os> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::HostIdentity;
+    use crate::identity::HostIdentity;
     use crate::linux::Linux;
     use crate::unix::mode::FileMode;
     use engine::Name;
@@ -614,8 +762,7 @@ mod tests {
     }
 
     /// A test command that re-launches another invocation through the
-    /// context's launcher, as `sudo` or a script interpreter would (spec
-    /// §27).
+    /// context's launcher, as `sudo` or a script interpreter would.
     struct Reentry;
 
     impl Command for Reentry {

@@ -1,4 +1,4 @@
-//! The OS-visible process representation (spec §17, §38).
+//! The OS-visible process representation.
 //!
 //! An invocation is recorded as an object in the OS's `processes` detached
 //! namespace: its name is the pid, and every observable fact about it is
@@ -39,6 +39,15 @@ pub const PARENT_KEY: &str = "parent";
 
 /// The metadata extension key holding the exit status, once completed.
 pub const EXIT_STATUS_KEY: &str = "exit_status";
+
+/// The metadata extension key holding the virtual time at which a
+/// background process's work completes. Present only while it is pending.
+pub const COMPLETION_KEY: &str = "completion_at";
+
+/// The metadata extension key holding the exit status scheduled for a
+/// background process, recorded when its outcome is computed (before its
+/// completion time arrives).
+pub const SCHEDULED_EXIT_KEY: &str = "scheduled_exit_status";
 
 /// The state recorded while an invocation runs.
 pub const STATE_RUNNING: &str = "running";
@@ -195,6 +204,78 @@ pub fn finalize(
         ..MetadataPatch::default()
     };
     engine.update_metadata(actor, object, &patch)?;
+    Ok(())
+}
+
+/// Schedules a background process's completion: the outcome is known now,
+/// but the process stays `running` until the virtual clock reaches
+/// `completion_ns`, when [`reconcile`] finalizes it.
+pub fn schedule_completion(
+    engine: &Engine,
+    actor: Option<ActorId>,
+    object: ObjectId,
+    completion_ns: u64,
+    exit_status: u8,
+) -> Result<(), OsError> {
+    let patch = MetadataPatch {
+        extensions: [
+            (
+                COMPLETION_KEY.to_owned(),
+                Some(MetadataValue::Unsigned(completion_ns)),
+            ),
+            (
+                SCHEDULED_EXIT_KEY.to_owned(),
+                Some(MetadataValue::Unsigned(u64::from(exit_status))),
+            ),
+        ]
+        .into(),
+        ..MetadataPatch::default()
+    };
+    engine
+        .update_metadata(actor, object, &patch)
+        .map_err(OsError::from)
+}
+
+/// Finalizes every scheduled background process whose completion time has
+/// arrived. Observers call this before reporting, so `ps` and
+/// the job table agree with the virtual clock.
+pub fn reconcile(
+    engine: &Engine,
+    actor: Option<ActorId>,
+    namespace: ObjectId,
+) -> Result<(), OsError> {
+    let now = engine.time().as_nanos();
+    for (object, _) in list(engine, actor, namespace)? {
+        let Ok(metadata) = engine.metadata(actor, object) else {
+            continue;
+        };
+        let running = metadata.extension(STATE_KEY).is_some_and(
+            |value| matches!(value, MetadataValue::String(state) if state == STATE_RUNNING),
+        );
+        if !running {
+            continue;
+        }
+        let Some(due) = metadata
+            .extension(COMPLETION_KEY)
+            .and_then(|value| match value {
+                MetadataValue::Unsigned(number) => Some(*number),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if due > now {
+            continue;
+        }
+        let code = metadata
+            .extension(SCHEDULED_EXIT_KEY)
+            .and_then(|value| match value {
+                MetadataValue::Unsigned(number) => u8::try_from(*number).ok(),
+                _ => None,
+            })
+            .unwrap_or(u8::MAX);
+        finalize(engine, actor, object, code)?;
+    }
     Ok(())
 }
 

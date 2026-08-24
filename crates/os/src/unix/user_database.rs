@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use engine::Timestamp;
+
 use super::group::GroupId;
 use super::group_database::UnixGroupDatabase;
 use super::password::PasswordState;
 use super::user::{UnixUser, UserId};
 use crate::OsError;
 
-/// The OS's user database (spec §15).
+/// The OS's user database.
 ///
 /// The database is the authoritative source of user identity, home
 /// directories, and login state. It is shared with the authorization policy
@@ -78,18 +80,49 @@ impl UnixUserDatabase {
     }
 
     /// The next free uid above 1000 (system accounts occupy 0-999).
+    ///
+    /// Deleted accounts leave holes; the first free id is returned, as the
+    /// real `useradd` chooses, rather than highest+1.
     pub fn next_uid(&self) -> u32 {
         let users = self.users.lock().expect("user database lock poisoned");
-        (users.keys().next_back().map(|id| id.get()).unwrap_or(1000) + 1).max(1001)
+        let mut candidate = 1001u32;
+        for id in users.keys() {
+            let id = id.get();
+            if id < 1001 {
+                continue;
+            }
+            if id > candidate {
+                break;
+            }
+            candidate = candidate.max(id + 1);
+        }
+        candidate
     }
 
     /// Replaces a user's password state (the `passwd` command).
     ///
     /// Returns `None` when no such user exists.
-    pub fn set_password(&self, name: &str, state: super::PasswordState) -> Option<()> {
+    pub fn set_password(&self, name: &str, state: super::password::PasswordState) -> Option<()> {
         let mut users = self.users.lock().expect("user database lock poisoned");
         let user = users.values_mut().find(|user| user.name() == name)?;
         user.set_password(state);
+        Some(())
+    }
+
+    /// Records when a user's password changed (the `/etc/shadow` field-3
+    /// fact). Called by `passwd` alongside [`Self::set_password`].
+    pub fn set_password_changed(&self, name: &str, at: Timestamp) -> Option<()> {
+        let mut users = self.users.lock().expect("user database lock poisoned");
+        let user = users.values_mut().find(|user| user.name() == name)?;
+        user.set_password_changed(at);
+        Some(())
+    }
+
+    /// Replaces an account's login-screen hint.
+    pub fn set_hint(&self, name: &str, hint: Option<String>) -> Option<()> {
+        let mut users = self.users.lock().expect("user database lock poisoned");
+        let user = users.values_mut().find(|user| user.name() == name)?;
+        user.set_hint(hint);
         Some(())
     }
 
@@ -133,7 +166,7 @@ impl UnixUserDatabase {
         Ok(result)
     }
 
-    /// Authenticates a user against a password (spec §10.1).
+    /// Authenticates a user against a password.
     ///
     /// - An unknown name and a wrong password both yield
     ///   [`OsError::AuthenticationFailed`], so the existence of an account

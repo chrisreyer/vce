@@ -1,4 +1,4 @@
-//! Windows-specific commands (spec §18).
+//! Windows-specific commands.
 
 pub mod console;
 pub mod netsh;
@@ -10,11 +10,10 @@ pub mod system_admin;
 
 use engine::ObjectId;
 
-use crate::OperatingSystem;
 use crate::error::OsError;
-use crate::runtime::ExitStatus;
+use crate::operating_system::OperatingSystem as _;
 use crate::windows::Windows;
-use crate::windows::command::{WindowsCommand, WindowsCommandContext};
+use crate::windows::command::WindowsCommand;
 
 /// Installed command bindings: executable object to behavior.
 pub type CommandBindings = Vec<(ObjectId, std::sync::Arc<dyn WindowsCommand>)>;
@@ -24,7 +23,7 @@ pub fn install(windows: &Windows) -> Result<CommandBindings, OsError> {
     let engine = windows.engine();
     // Windows commands live under /Windows/System32
     let system32_path: engine::VirtualPath = "/Windows/System32".parse().expect("valid path");
-    let admin_actor = engine::ActorId::new(500);
+    let admin_actor = engine::ActorId::new(u64::from(crate::windows::ADMINISTRATOR_RID));
     let system32 = engine.lookup(Some(admin_actor), &system32_path)?;
 
     let commands: Vec<(&str, std::sync::Arc<dyn WindowsCommand>)> = vec![
@@ -63,9 +62,3 @@ fn create_executable(
 ) -> Result<ObjectId, OsError> {
     crate::fs_util::create_executable(engine, actor, directory, name)
 }
-
-// Keeps the trait import used by the bindings above.
-#[allow(unused_imports)]
-use ExitStatus as _ExitStatus;
-#[allow(unused_imports)]
-use WindowsCommandContext as _WindowsCommandContext;

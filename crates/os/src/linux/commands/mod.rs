@@ -1,4 +1,4 @@
-//! Linux-specific commands (spec §18).
+//! Linux-specific commands.
 
 pub mod account;
 pub mod apt;
@@ -7,6 +7,7 @@ pub mod ifconfig;
 pub mod ip;
 pub mod netstat;
 pub mod route;
+pub mod service;
 pub mod systemctl;
 pub mod ufw;
 pub mod useradd;
@@ -47,6 +48,9 @@ pub fn install(
         ("ip", bin, Arc::new(Ip)),
         ("ufw", usr_bin, Arc::new(Ufw)),
         ("systemctl", bin, Arc::new(systemctl::Systemctl)),
+        // The SysV spelling of the same unit state (one fact, one
+        // authority: both read and mutate `service_state`).
+        ("service", usr_bin, Arc::new(service::Service)),
         ("route", usr_bin, Arc::new(route::Route)),
         ("netstat", usr_bin, Arc::new(netstat::Netstat)),
         ("dpkg", usr_bin, Arc::new(dpkg::Dpkg)),

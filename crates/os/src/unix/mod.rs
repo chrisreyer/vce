@@ -1,11 +1,11 @@
-//! The shared Unix operating-system layer (spec §18).
+//! The shared Unix operating-system layer.
 //!
 //! [`UnixOs`] is the composition of everything a Unix family shares: the
 //! Engine, the user and group databases, the environment, and the filesystem
 //! bootstrap. Linux and macOS configure it with their own layouts, accounts,
 //! and environment.
 //!
-//! The Unix security model (spec §10) lives here:
+//! The Unix security model lives here:
 //!
 //! - mode bits ([`FileMode`]) and the group id are encoded into the Engine's
 //!   opaque [`AuthorizationData`](engine::AuthorizationData) per object;
@@ -18,6 +18,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod group;
 pub mod group_database;
+pub mod login_records;
 pub mod mode;
 pub mod package_manager;
 pub mod password;

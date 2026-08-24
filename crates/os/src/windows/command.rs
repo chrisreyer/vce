@@ -33,6 +33,24 @@ pub struct WindowsCommandContext<'a> {
     pub stderr: &'a mut dyn Output,
 }
 
+impl WindowsCommandContext<'_> {
+    /// Returns `true` when the invoking account holds administrative
+    /// rights (the built-in Administrator or an Administrators member).
+    pub fn is_administrator(&self) -> bool {
+        self.os.is_administrator(self.actor)
+    }
+
+    /// Gates an administrative command: prints the real Windows denial and
+    /// reports failure when the account is not an administrator.
+    pub fn require_administrator(&mut self) -> Result<(), OsError> {
+        if self.is_administrator() {
+            return Ok(());
+        }
+        let _ = self.stderr.write(b"Access is denied.\n");
+        Err(OsError::AccessDenied)
+    }
+}
+
 /// A Windows command implementation.
 pub trait WindowsCommand: Send + Sync {
     /// The command's canonical name (for example `"winget"`).

@@ -1,4 +1,4 @@
-//! Executable files and their behavior bindings (spec §21–§23).
+//! Executable files and their behavior bindings.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use super::command::Command;
 /// The executable object is a filesystem object (for example `/bin/ls`);
 /// the binding is the [`Command`] implementation the object invokes. The
 /// binding is attached by the OS when the runtime is assembled, and it
-/// survives movement of the object (spec §22): `mv /bin/ls /home/rey/ls`
+/// survives movement of the object: `mv /bin/ls /home/rey/ls`
 /// preserves the behavior.
 #[derive(Clone)]
 pub struct Executable {
@@ -53,7 +53,7 @@ impl Shebang {
     }
 }
 
-/// The outcome of resolving a command name to an executable (spec §23).
+/// The outcome of resolving a command name to an executable.
 #[derive(Clone)]
 pub enum ResolvedExecutable {
     /// A filesystem executable with a direct behavior binding.

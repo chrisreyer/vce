@@ -1,4 +1,4 @@
-//! The `route` command (Linux, spec §40): the kernel routing table.
+//! The `route` command (Linux): the kernel routing table.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};

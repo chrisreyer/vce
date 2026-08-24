@@ -5,9 +5,9 @@ use crate::runtime::{Command, CommandContext, ExitStatus};
 
 /// Modifies a user account.
 ///
-/// Supports appending supplementary group memberships
-/// (`usermod -a -G g1,g2 user`), which is recorded in the group database and
-/// reflected in `/etc/group`.
+/// Supports appending supplementary group memberships in the real forms —
+/// `usermod -a -G g1,g2 user` and `usermod -aG g1,g2 user` — recorded in the
+/// group database and reflected in `/etc/group`.
 pub struct UserMod;
 
 impl Command for UserMod {
@@ -22,14 +22,66 @@ impl Command for UserMod {
                 .write(b"usermod: only root may modify a user\n");
             return Ok(ExitStatus::FAILURE);
         }
-        if context.argv.len() < 5 || context.argv[1] != "-a" || context.argv[2] != "-G" {
+        // Options may combine (`-aG`) and appear before or after the group
+        // list, as on a real system; clusters are parsed one flag letter at
+        // a time, with `-G`'s value either glued (`-aGg1,g2`) or following
+        // (`-aG g1,g2`). `-a` appends; without it the group set would be
+        // replaced, which this model does not support.
+        let mut append = false;
+        let mut groups: Option<&str> = None;
+        let mut operands: Vec<&str> = Vec::new();
+        let mut arguments = context.argv.iter().skip(1);
+        while let Some(argument) = arguments.next() {
+            let argument = argument.as_str();
+            match argument {
+                "-a" => append = true,
+                "-G" | "--groups" => groups = arguments.next().map(String::as_str),
+                _ if argument.starts_with("--") => {
+                    let _ = context
+                        .stderr
+                        .write(format!("usermod: unrecognized option '{argument}'\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                _ if argument.starts_with('-') && argument.len() > 1 => {
+                    for (index, flag) in argument.char_indices().skip(1) {
+                        match flag {
+                            'a' => append = true,
+                            'G' => {
+                                // The value is the rest of this token, or
+                                // the next token when nothing follows.
+                                let after = index + flag.len_utf8();
+                                groups = if after < argument.len() {
+                                    Some(&argument[after..])
+                                } else {
+                                    arguments.next().map(String::as_str)
+                                };
+                                break;
+                            }
+                            unsupported => {
+                                let _ = context.stderr.write(
+                                    format!("usermod: unsupported option '-{unsupported}'\n")
+                                        .as_bytes(),
+                                );
+                                return Ok(ExitStatus::FAILURE);
+                            }
+                        }
+                    }
+                }
+                other => operands.push(other),
+            }
+        }
+        let (Some(groups), Some(username), true) = (
+            groups,
+            operands.first().copied(),
+            append && operands.len() == 1,
+        ) else {
             let _ = context
                 .stderr
-                .write(b"usermod: usage: usermod -a -G g1,g2 user\n");
+                .write(b"usermod: usage: usermod [-a] -G g1,g2 user\n");
             return Ok(ExitStatus::FAILURE);
-        }
+        };
 
-        let username = context.argv.last().expect("length checked above").clone();
+        let username = username.to_owned();
         let user = context
             .os
             .users()
@@ -37,7 +89,7 @@ impl Command for UserMod {
             .ok_or_else(|| OsError::UnknownUser(username.clone()))?;
         let mut exit_status = ExitStatus::SUCCESS;
 
-        for group_name in context.argv[3].split(',') {
+        for group_name in groups.split(',') {
             let group_name = group_name.trim();
             if group_name.is_empty() {
                 continue;

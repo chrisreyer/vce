@@ -1,4 +1,4 @@
-//! The shared package manager command (spec §42, §43, §48).
+//! The shared package manager command.
 //!
 //! Linux's `apt` and macOS's `brew` genuinely share package-manager
 //! semantics: a declarative catalog, installation that materializes files
@@ -15,7 +15,7 @@ use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 use crate::unix::mode::FileMode;
 
-/// A declarative package definition (spec §42): the files it materializes,
+/// A declarative package definition: the files it materializes,
 /// with modes and optional content.
 #[derive(Clone, Copy, Debug)]
 pub struct Package {
@@ -30,7 +30,7 @@ pub struct Package {
 pub struct PackageManagerConfig {
     /// The command name (`"apt"`, `"brew"`).
     pub name: &'static str,
-    /// The detached namespace holding installed-package state (spec §43).
+    /// The detached namespace holding installed-package state.
     pub namespace: &'static str,
     /// The package catalog.
     pub packages: &'static [Package],
@@ -155,8 +155,7 @@ impl PackageManager {
                         .to_authorization(),
                     },
                 )?;
-                // Register the new executable so `which` and execution work
-                // (spec §21).
+                // Register the new executable so `which` and execution work.
                 if let Some(launcher) = context.launcher.as_mut() {
                     let stub: Arc<dyn crate::runtime::Command> =
                         Arc::new(PackageStub::new(package.name, self.config.stub_banner));
@@ -164,7 +163,7 @@ impl PackageManager {
                 }
             }
 
-            // Record in the detached package namespace (spec §43).
+            // Record in the detached package namespace.
             record_install(context, self.config.namespace, &package_name)?;
 
             let _ = context
@@ -216,7 +215,7 @@ impl PackageManager {
     }
 
     fn list(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        // Installed state is read from the detached namespace (spec §43);
+        // Installed state is read from the detached namespace;
         // the catalog only explains what could be installed.
         let installed = installed_packages(context, self.config.namespace)?;
         let _ = context.stdout.write(b"Listing... Done\n");
@@ -296,7 +295,7 @@ fn ensure_parent(
     crate::fs_util::ensure_directory_chain(engine, Some(root_actor), parent_path, &options)
 }
 
-/// Records an installation in the detached namespace (spec §43).
+/// Records an installation in the detached namespace.
 fn record_install(
     context: &mut CommandContext<'_, '_, '_, '_>,
     namespace: &str,

@@ -1,11 +1,9 @@
-//! The `tasklist` and `taskkill` commands (spec §38).
+//! The `tasklist` and `taskkill` commands.
 //!
 //! Every command invocation on Windows is recorded as an object in the
 //! process namespace (see `Windows::record_process`), so the process table
-//! is genuine OS state: `tasklist` reports it and `taskkill` removes it,
+//! is genuine OS state: `tasklist` reports it and `taskkill` terminates it,
 //! mirroring `ps` and `kill` on Unix.
-
-use engine::Input;
 
 use crate::OperatingSystem;
 use crate::OsError;
@@ -49,6 +47,10 @@ impl WindowsCommand for Tasklist {
         let engine = context.os.engine();
         let processes = context.os.processes()?;
         for (_, process) in crate::process::list(engine, actor, processes.id())? {
+            // Like real `tasklist`, finished invocations have left the table.
+            if process.state != crate::process::STATE_RUNNING {
+                continue;
+            }
             let executable = process.executable;
             let _ = context.stdout.write(
                 format!(
@@ -62,10 +64,14 @@ impl WindowsCommand for Tasklist {
     }
 }
 
-/// The `taskkill` command: terminates a process (spec §38).
+/// The exit status recorded for a terminated process.
+const TERMINATED_EXIT_STATUS: u8 = 1;
+
+/// The `taskkill` command: terminates a process.
 ///
-/// Virtual semantics mirror Unix `kill`: the process object is removed from
-/// the process namespace, so `tasklist` no longer reports it.
+/// Virtual semantics mirror Unix `kill`: the process object is marked
+/// completed in the authoritative process namespace, so `tasklist` no
+/// longer reports it.
 pub struct Taskkill;
 
 impl WindowsCommand for Taskkill {
@@ -74,23 +80,22 @@ impl WindowsCommand for Taskkill {
     }
 
     fn execute(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        // Positional flag parsing: each /PID and /IM takes the value that
+        // immediately follows it.
         let mut pid: Option<u32> = None;
         let mut image: Option<String> = None;
-        for argument in context.argv.iter().skip(1) {
+        let mut index = 1;
+        while index < context.argv.len() {
+            let argument = &context.argv[index];
             if argument.eq_ignore_ascii_case("/PID") {
                 pid = context
                     .argv
-                    .iter()
-                    .skip(2)
-                    .find(|value| !value.starts_with('/'))
+                    .get(index + 1)
                     .and_then(|value| value.parse::<u32>().ok());
+                index += 2;
             } else if argument.eq_ignore_ascii_case("/IM") {
-                image = context
-                    .argv
-                    .iter()
-                    .skip(2)
-                    .find(|value| !value.starts_with('/'))
-                    .cloned();
+                image = context.argv.get(index + 1).cloned();
+                index += 2;
             } else if argument.starts_with('/') {
                 let _ = context.stderr.write(
                     format!(
@@ -100,6 +105,8 @@ impl WindowsCommand for Taskkill {
                     .as_bytes(),
                 );
                 return Ok(ExitStatus::FAILURE);
+            } else {
+                index += 1;
             }
         }
         if pid.is_none() && image.is_none() {
@@ -116,15 +123,18 @@ impl WindowsCommand for Taskkill {
         for (object, process) in crate::process::list(engine, actor, processes.id())? {
             let process_pid = process.pid;
             let matches = if let Some(pid) = pid {
-                process_pid == pid
+                process_pid == pid && process.state == crate::process::STATE_RUNNING
             } else if let Some(image) = &image {
                 process.executable.eq_ignore_ascii_case(image)
+                    && process.state == crate::process::STATE_RUNNING
             } else {
                 false
             };
             if matches {
                 terminated_pids.push(process_pid);
-                let _ = engine.delete(actor, object);
+                // Termination marks the process completed; the record stays
+                // as genuine OS history.
+                let _ = crate::process::finalize(engine, actor, object, TERMINATED_EXIT_STATUS);
             }
         }
         if let Some(pid) = pid {
@@ -161,7 +171,3 @@ impl WindowsCommand for Taskkill {
         Ok(ExitStatus::SUCCESS)
     }
 }
-
-// Keeps trait imports used by the shared signatures.
-#[allow(unused_imports)]
-use Input as _Input;

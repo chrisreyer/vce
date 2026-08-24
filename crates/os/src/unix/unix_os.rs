@@ -1,4 +1,4 @@
-//! The shared Unix operating system (spec §18, §19).
+//! The shared Unix operating system.
 //!
 //! [`UnixOs`] composes the state every Unix family shares: the Engine with
 //! the Unix authorization policy installed, the user and group databases,
@@ -22,13 +22,14 @@ use engine::{
 use super::attrs::UnixAttrs;
 use super::bootstrap::{Entry, materialize};
 use super::group_database::UnixGroupDatabase;
+use super::login_records;
 use super::mode::FileMode;
 use super::policy::UnixAuthorizationPolicy;
 use super::user::UserId;
 use super::user_database::UnixUserDatabase;
 use crate::OsError;
 use crate::environment::Environment;
-use crate::firewall::FirewallState;
+
 use crate::network::NetworkState;
 use crate::security::credentials::Credentials;
 
@@ -104,7 +105,7 @@ impl UnixOs {
         let commands = Arc::new(Mutex::new(BTreeMap::new()));
         // Executable behavior dies with its object: when a bound executable is
         // deleted (for example `rm /bin/ls` or `apt remove`), its binding is
-        // dropped from the table so no stale behavior survives (spec §21).
+        // dropped from the table so no stale behavior survives.
         {
             let commands_for_cleanup = Arc::clone(&commands);
             engine.subscribe(EventType::ObjectDeleted, move |event| {
@@ -160,7 +161,26 @@ impl UnixOs {
         self.boot_time
     }
 
-    /// The group whose members may elevate to root (spec §10.1).
+    /// Records a login attempt against the account's history
+    /// (`/var/log/wtmp` or `/var/log/btmp`, read by `who` and `last`).
+    pub fn record_login_attempt(&self, user: &str, success: bool) {
+        let _ = login_records::record(
+            &self.engine,
+            Some(crate::unix::user::UserId::ROOT.actor_id()),
+            user,
+            success,
+        );
+    }
+
+    /// The recorded successful logins, oldest first.
+    pub fn login_entries(&self) -> Vec<login_records::LoginEntry> {
+        login_records::entries(
+            &self.engine,
+            Some(crate::unix::user::UserId::ROOT.actor_id()),
+        )
+    }
+
+    /// The group whose members may elevate to root.
     pub fn privileged_group(&self) -> &'static str {
         self.privileged_group
     }
@@ -176,7 +196,7 @@ impl UnixOs {
     }
 
     /// The OS-visible detached namespace with the given name, creating it on
-    /// first access (spec §7).
+    /// first access.
     ///
     /// Namespaces are created as root and are world-readable (0755), so every
     /// user can observe the OS state they hold (`ps`, `ufw status`, ...);
@@ -208,34 +228,36 @@ impl UnixOs {
         Ok(id)
     }
 
-    /// The virtual network state of this OS (spec §40).
+    /// The virtual network state of this OS.
     pub fn network(&self) -> Result<NetworkState<'_>, OsError> {
         let namespace = self.namespace("network")?;
         Ok(NetworkState::new(&self.engine, namespace))
     }
 
-    /// The virtual firewall state of this OS (spec §41).
-    pub fn firewall(&self) -> Result<FirewallState<'_>, OsError> {
-        let namespace = self.namespace("firewall")?;
-        Ok(FirewallState::new(&self.engine, namespace))
+    /// The firewall state of this OS: the ufw configuration
+    /// files under `/etc/ufw`, the same truth `cat` sees.
+    pub fn firewall(&self) -> Result<crate::firewall::UfwState<'_>, OsError> {
+        Ok(crate::firewall::UfwState::new(&self.engine))
     }
 
-    /// The service state (spec §46): the `services` namespace view shared
-    /// by `systemctl` and its friends.
+    /// The service state of this OS: systemd's unit files,
+    /// wants entries, and /run runtime state — the files themselves.
     pub fn service_state(&self) -> Result<crate::service_state::ServiceState<'_>, OsError> {
-        let namespace = self.namespace("services")?;
-        Ok(crate::service_state::ServiceState::new(
-            &self.engine,
-            namespace,
-        ))
+        Ok(crate::service_state::ServiceState::new(&self.engine))
     }
 
     /// Allocates a process id for this OS.
     ///
     /// Pid space is per-OS so that `ps` output is consistent across sessions
-    /// and runtimes (spec §17).
+    /// and runtimes. Pid 0 is reserved and never minted; the
+    /// space wraps past `u32::MAX` only if a session outlives four billion
+    /// allocations.
     pub fn allocate_pid(&self) -> u32 {
-        self.next_pid.fetch_add(1, Ordering::Relaxed)
+        self.next_pid
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pid| {
+                Some(pid.wrapping_add(1).max(1))
+            })
+            .unwrap_or(1)
     }
 
     /// The next process id that will be allocated.
@@ -243,7 +265,7 @@ impl UnixOs {
         self.next_pid.load(Ordering::Relaxed)
     }
 
-    /// Materializes the boot filesystem layout (spec §15: filesystem
+    /// Materializes the boot filesystem layout (filesystem
     /// initialization). Runs as root.
     pub fn bootstrap_filesystem(&self, entries: &[Entry]) -> Result<(), OsError> {
         materialize(&self.engine, &self.users, &self.groups, entries)
@@ -348,9 +370,9 @@ impl UnixOs {
     /// Changes an object's owner and/or group (`chown` semantics).
     ///
     /// `None` leaves the corresponding attribute unchanged. Changing the
-    /// owner requires root by policy (spec §10). The mutation is atomic:
+    /// owner requires root by policy. The mutation is atomic:
     /// owner and group are updated under one lock and their events are
-    /// dispatched as a single chain (spec §12).
+    /// dispatched as a single chain.
     pub fn chown(
         &self,
         credentials: &Credentials,
@@ -403,7 +425,7 @@ impl UnixOs {
         UnixAttrs::read_from(&self.engine, object)
     }
 
-    /// Installs the shared Unix commands as executable files (spec §18, §20).
+    /// Installs the shared Unix commands as executable files.
     ///
     /// Each command is materialized as a file in `/bin` with mode `0755`.
     /// The bindings are cached inside the OS so a [`crate::runtime::CommandRuntime`]

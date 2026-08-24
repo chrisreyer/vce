@@ -22,7 +22,7 @@ pub enum OsError {
     /// Authentication failed because the credentials do not match.
     ///
     /// The same error is returned for unknown users and wrong passwords, so
-    /// the existence of an account is not revealed (spec §10.1).
+    /// the existence of an account is not revealed.
     #[error("authentication failed for `{0}`")]
     AuthenticationFailed(String),
 
@@ -82,4 +82,13 @@ pub enum OsError {
     /// The session is not authorized to execute the object.
     #[error("execute permission denied for object {0}")]
     ExecuteDenied(ObjectId),
+
+    /// A network interface referenced by name does not exist.
+    #[error("no network interface named `{0}`")]
+    UnknownInterface(String),
+
+    /// The account lacks the privileges the operation requires
+    /// (administrative rights on Windows).
+    #[error("Access is denied.")]
+    AccessDenied,
 }

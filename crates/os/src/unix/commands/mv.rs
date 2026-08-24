@@ -110,6 +110,11 @@ impl Command for Mv {
 
         // If destination is an existing directory, move into it.
         if let Ok(destination_object) = destination_lookup {
+            // POSIX: moving a file onto itself succeeds and changes
+            // nothing — the destructive replace path must never run.
+            if destination_object == source_object {
+                return Ok(ExitStatus::SUCCESS);
+            }
             if context
                 .os
                 .engine()
@@ -150,6 +155,11 @@ impl Command for Mv {
                     .stderr
                     .write(format!("mv: not replacing '{destination_str}'\n").as_bytes());
                 return Ok(ExitStatus::FAILURE);
+            }
+            // POSIX: `mv f f` succeeds without changing anything; the
+            // destructive delete-then-move path below must never see it.
+            if destination_object == source_object {
+                return Ok(ExitStatus::SUCCESS);
             }
             if interactive && !force {
                 let _ = context

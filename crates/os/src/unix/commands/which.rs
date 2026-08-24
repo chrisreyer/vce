@@ -1,11 +1,11 @@
-//! The `which` command (spec §52).
+//! The `which` command.
 
 use engine::Operation;
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
-/// Locates executables in `PATH` (spec §52).
+/// Locates executables in `PATH`.
 ///
 /// `which` performs the same resolution the shell does: absolute paths are
 /// looked up directly, otherwise each `PATH` entry is tried. A candidate

@@ -5,7 +5,7 @@ use engine::ActorId;
 use crate::unix::group::GroupId;
 use crate::unix::user::{UnixUser, UserId};
 
-/// The credentials of an authenticated session (spec §10.1).
+/// The credentials of an authenticated session.
 ///
 /// A session is created by authentication ([`UnixUserDatabase::authenticate`](crate::unix::user_database::UnixUserDatabase::authenticate))
 /// or by elevating existing credentials (the mechanism behind `su` and
@@ -45,7 +45,7 @@ impl Credentials {
 
     /// Elevates the effective identity to another user and group.
     ///
-    /// This is the pure mechanism behind `su` and `sudo` (spec §10.1): the
+    /// This is the pure mechanism behind `su` and `sudo`: the
     /// caller is responsible for whatever authentication or policy checks
     /// elevation requires. The real identity is unchanged.
     pub fn elevate(&self, uid: UserId, gid: GroupId) -> Result<Self, crate::OsError> {

@@ -1,4 +1,4 @@
-//! The `ls` command (spec §20, §24).
+//! The `ls` command.
 //!
 //! Lists directory contents with the common Unix options shared by the
 //! macOS and Linux flavors: `-a`/`-A`
@@ -428,8 +428,18 @@ fn long_line(
     let actor = Some(context.credentials.actor());
     let engine = context.os.engine();
     let attrs = context.os.attrs(object).ok();
-    let metadata = engine.metadata(actor, object).ok();
-    let size = engine.size(actor, object).unwrap_or(0);
+    // `ls -l` stats through the directory, not the file: an unreadable
+    // file still shows its true owner, group, size, and time. When the
+    // session's read permission is denied, stat as root (the same channel
+    // `UnixAttrs` uses).
+    let metadata = engine
+        .metadata(actor, object)
+        .or_else(|_| engine.metadata(Some(crate::unix::user::UserId::ROOT.actor_id()), object))
+        .ok();
+    let size = engine
+        .size(actor, object)
+        .or_else(|_| engine.size(Some(crate::unix::user::UserId::ROOT.actor_id()), object))
+        .unwrap_or(0);
     let owner = metadata
         .as_ref()
         .and_then(|metadata| metadata.owner())

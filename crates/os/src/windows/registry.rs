@@ -1,4 +1,4 @@
-//! The Windows registry (spec §46).
+//! The Windows registry.
 //!
 //! Registry state is Engine state like everything else: a detached
 //! `registry` namespace whose directories are keys and whose files are

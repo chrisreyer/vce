@@ -1,6 +1,6 @@
 //! Windows console commands: `net`, `sc`, `whoami`, `hostname`, `ver`.
 //!
-//! These are genuine implementations over OS state (spec §20): `net` reads
+//! These are genuine implementations over OS state: `net` reads
 //! and mutates the user and group databases and the password policy, `sc`
 //! controls the service state namespace, and the identity commands report
 //! the virtual computer.
@@ -171,6 +171,11 @@ impl Net {
                 password = Some(argument.clone());
             }
         }
+        // Mutating an account requires administrative rights, exactly as
+        // the real `net user` requires an elevated token.
+        if delete || add || active.is_some() || password.is_some() {
+            context.require_administrator()?;
+        }
         if delete {
             if !context.os.users().delete(&name) {
                 let _ = context.stderr.write(b"The user name could not be found.\n");
@@ -250,6 +255,8 @@ impl Net {
             .iter()
             .any(|argument| argument.eq_ignore_ascii_case("/delete"));
         if let (Some(user_name), true) = (user_name, add || delete) {
+            // Changing group membership requires administrative rights.
+            context.require_administrator()?;
             if context.os.users().by_name(user_name).is_none() {
                 let _ = context.stderr.write(b"The user name could not be found.\n");
                 return Ok(ExitStatus::FAILURE);
@@ -448,8 +455,8 @@ impl Net {
     }
 }
 
-/// The `sc` command: service control over the service state namespace
-/// (spec §46). `query`, `queryex`, `start`, `stop`, `config`, and `delete`
+/// The `sc` command: service control over the service state namespace.
+/// `query`, `queryex`, `start`, `stop`, `config`, and `delete`
 /// are genuine: they read or mutate the service state, and every failure is
 /// a real Windows error.
 pub struct Sc;
@@ -485,7 +492,7 @@ impl Sc {
     fn services<'os>(
         &self,
         context: &WindowsCommandContext<'os>,
-    ) -> Result<crate::service_state::ServiceState<'os>, OsError> {
+    ) -> Result<crate::windows::service_state::ServiceState<'os>, OsError> {
         context.os.service_state()
     }
 
@@ -835,12 +842,12 @@ impl Whoami {
 }
 
 /// The deterministic domain SID of the computer (`S-1-5-21-a-b-c`).
+///
+/// The three sub-authorities derive from the FNV-1a digest of the computer
+/// name (the shared [`crate::windows::fnv1a64`] primitive), so the same
+/// machine name always yields the same SID.
 fn domain_sid(computer: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in computer.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::windows::fnv1a64(computer.bytes());
     format!(
         "S-1-5-21-{}-{}-{}",
         (hash & 0xffff) as u32,

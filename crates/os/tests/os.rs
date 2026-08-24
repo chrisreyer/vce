@@ -1,4 +1,4 @@
-//! Integration tests for the OS layer (spec §15, §10, §10.1, §52).
+//! Integration tests for the OS layer.
 
 use engine::Error;
 use os::linux::Linux;
@@ -66,7 +66,7 @@ fn read_as_root(linux: &Linux, path: &str) -> String {
 }
 
 // ----------------------------------------------------------------------
-// Identity (spec §15, §48 exemption)
+// Identity
 // ----------------------------------------------------------------------
 
 #[test]
@@ -112,7 +112,7 @@ fn reserved_identities_skip_the_standard_user() {
 }
 
 // ----------------------------------------------------------------------
-// Boot and layout (spec §15)
+// Boot and layout
 // ----------------------------------------------------------------------
 
 #[test]
@@ -204,7 +204,7 @@ fn etc_files_are_real_views_of_the_databases() {
 }
 
 // ----------------------------------------------------------------------
-// Authentication (spec §10.1)
+// Authentication
 // ----------------------------------------------------------------------
 
 #[test]
@@ -250,7 +250,7 @@ fn macos_authentication_uses_its_own_accounts() {
 }
 
 // ----------------------------------------------------------------------
-// Policy enforcement (spec §10)
+// Policy enforcement
 // ----------------------------------------------------------------------
 
 #[test]
@@ -411,8 +411,46 @@ fn chmod_and_chown_follow_unix_semantics() {
     );
 }
 
+#[test]
+fn directory_traversal_requires_search_permission() {
+    let linux = linux();
+    let unix = linux.unix();
+    let creds = demo_credentials(&linux);
+    let root = root_credentials(&linux);
+
+    // Ubuntu ships /root as 0700 root-owned; a file inside is unreachable
+    // even when the file itself is world-readable, because resolution needs
+    // search permission on every directory component.
+    let root_dir = unix.resolve(&root, &"/root".parse().unwrap()).unwrap();
+    let secret = unix
+        .create_file(
+            &root,
+            root_dir,
+            engine::Name::new("secret.txt").unwrap(),
+            Some(b"top".to_vec()),
+            FileMode::new(0o644),
+        )
+        .expect("root creates a file in /root");
+
+    assert!(
+        matches!(
+            unix.resolve(&creds, &"/root/secret.txt".parse().unwrap()),
+            Err(OsError::Engine(Error::NotAuthorized { .. }))
+        ),
+        "a 0700 directory blocks read-through regardless of the file's own mode"
+    );
+
+    // Opening the search bit restores reachability (real Unix semantics).
+    unix.chmod(&root, root_dir, FileMode::DIR_755)
+        .expect("root can chmod");
+    unix.resolve(&creds, &"/root/secret.txt".parse().unwrap())
+        .expect("a searchable directory permits traversal");
+    unix.read_file(&root, secret)
+        .expect("root reads through any directory mode");
+}
+
 // ----------------------------------------------------------------------
-// Environment and PATH (spec §15)
+// Environment and PATH
 // ----------------------------------------------------------------------
 
 #[test]
@@ -458,7 +496,7 @@ fn windows_boots_with_layout_users_and_policy() {
     }
 
     let demo = windows
-        .authenticate("demo", "")
+        .authenticate("demo", "demo")
         .expect("the host user has an account");
     assert_eq!(demo, engine::ActorId::new(1001));
 
@@ -489,8 +527,89 @@ fn windows_boots_with_layout_users_and_policy() {
         .expect("the administrator can act");
 }
 
+#[test]
+fn windows_groups_and_policy_are_registry_state() {
+    // The local groups, password policy, and audit policy must be
+    // observable through the registry — the same state `reg query` and
+    // `secedit` read — never hidden in memory.
+    let windows = Windows::with_identity(&test_identity(), BOOT_TIME).expect("Windows boots");
+    let admin = engine::ActorId::new(500);
+    let registry = windows.registry().expect("registry access");
+
+    // Boot seeds the standard groups; `net localgroup` and the registry
+    // agree.
+    let names = registry
+        .key(Some(admin), "HKLM", "SAM/SAM/Domains/Account/Groups/Names")
+        .unwrap()
+        .expect("groups key exists");
+    let mut group_names = registry.subkeys(Some(admin), names).unwrap();
+    group_names.sort();
+    assert_eq!(group_names, ["Administrators", "Guests", "Users"]);
+
+    // A membership change made through the API is visible in the
+    // registry, and a registry edit is visible through the API.
+    assert!(
+        windows
+            .set_group_member("Administrators", "demo", true)
+            .unwrap()
+    );
+    let administrators = registry
+        .key(
+            Some(admin),
+            "HKLM",
+            "SAM/SAM/Domains/Account/Groups/Names/Administrators",
+        )
+        .unwrap()
+        .expect("Administrators key exists");
+    let members = registry
+        .value(Some(admin), administrators, "Members")
+        .unwrap()
+        .expect("Members value exists");
+    assert!(members.data.lines().any(|line| line == "demo"));
+
+    // The policy is registry DWORDs: `secedit /export` writes the same
+    // names the registry carries.
+    let policy_key = registry
+        .key(Some(admin), "HKLM", "SAM/SAM/Domains/Account")
+        .unwrap()
+        .expect("policy key exists");
+    let max_age = registry
+        .value(Some(admin), policy_key, "MaximumPasswordAge")
+        .unwrap()
+        .expect("MaximumPasswordAge exists");
+    assert_eq!(max_age.data, "42");
+    windows.set_policy(os::windows::PasswordPolicy {
+        min_length: 8,
+        ..os::windows::PasswordPolicy::default()
+    });
+    let min_length = registry
+        .value(Some(admin), policy_key, "MinimumPasswordLength")
+        .unwrap()
+        .expect("MinimumPasswordLength exists");
+    assert_eq!(min_length.data, "8");
+
+    // The audit policy is a bitmask per category under SECURITY.
+    let audit_key = registry
+        .key(Some(admin), "HKLM", "SECURITY/Policy/PolAdtEv")
+        .unwrap()
+        .expect("audit key exists");
+    let system = registry
+        .value(Some(admin), audit_key, "AuditSystemEvents")
+        .unwrap()
+        .expect("AuditSystemEvents exists");
+    assert_eq!(system.data, "0");
+    let mut audit = windows.audit_policy();
+    audit.logon = (true, true);
+    windows.set_audit_policy(audit);
+    let logon = registry
+        .value(Some(admin), audit_key, "AuditLogonEvents")
+        .unwrap()
+        .expect("AuditLogonEvents exists");
+    assert_eq!(logon.data, "3");
+}
+
 // ----------------------------------------------------------------------
-// Commands against real state (spec §10.1, §40, §41, §42, §52)
+// Commands against real state
 // ----------------------------------------------------------------------
 
 use os::runtime::{CommandRuntime, ExitStatus};

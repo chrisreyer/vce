@@ -3,7 +3,7 @@
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
-/// Prints the names of users with active processes (spec §17: process
+/// Prints the names of users with active processes (process
 /// state is Engine state, and `users` reads it).
 pub struct Users;
 
@@ -16,15 +16,34 @@ impl Command for Users {
         let engine = context.os.engine();
         let actor = Some(context.credentials.actor());
         let processes = context.os.namespace("processes")?;
+        // Reconcile first so finished background jobs stop counting as
+        // active sessions.
+        let _ = crate::process::reconcile(
+            engine,
+            Some(crate::unix::user::UserId::ROOT.actor_id()),
+            processes,
+        );
         let mut users: Vec<String> = Vec::new();
         if let Ok(children) = engine.children(actor, processes) {
             for object in children {
-                if let Ok(metadata) = engine.metadata(actor, object)
-                    && let Some(user) = metadata.extension("user").and_then(|value| match value {
-                        engine::MetadataValue::String(name) => Some(name.clone()),
-                        _ => None,
-                    })
-                    && !users.contains(&user)
+                let Ok(metadata) = engine.metadata(actor, object) else {
+                    continue;
+                };
+                // `users` lists users with *running* sessions only.
+                let running = metadata
+                    .extension(crate::process::STATE_KEY)
+                    .is_some_and(|value| {
+                        matches!(value,
+                            engine::MetadataValue::String(state)
+                                if state == crate::process::STATE_RUNNING)
+                    });
+                if !running {
+                    continue;
+                }
+                if let Some(user) = metadata.extension("user").and_then(|value| match value {
+                    engine::MetadataValue::String(name) => Some(name.clone()),
+                    _ => None,
+                }) && !users.contains(&user)
                 {
                     users.push(user);
                 }
@@ -79,6 +98,14 @@ impl Command for Passwd {
         let state = crate::unix::password::PasswordState::hashed(new_password);
         match context.os.users().set_password(&target, state.clone()) {
             Some(()) => {
+                // The shadow field-3 fact follows the change, and the
+                // rendered file follows the database immediately: `cat
+                // /etc/shadow` and `passwd` can never disagree.
+                context
+                    .os
+                    .users()
+                    .set_password_changed(&target, context.os.engine().time());
+                crate::unix::bootstrap::rerender_etc(context.os)?;
                 let _ = context
                     .stdout
                     .write(format!("passwd: password updated for {target}\n").as_bytes());
@@ -91,11 +118,13 @@ impl Command for Passwd {
             }
         }
 
-        // Re-render `/etc/shadow` so the file reflects the database (spec
-        // §10.1: observable state stays consistent).
+        // Re-render `/etc/shadow` so the file reflects the database
+        // (observable state stays consistent).
         let shadow =
             crate::unix::bootstrap::render_shadow(context.os.users(), context.os.boot_time());
-        let shadow_path: engine::VirtualPath = "/etc/shadow".parse().expect("valid path");
+        let shadow_path: engine::VirtualPath = crate::unix::bootstrap::SHADOW_FILE
+            .parse()
+            .expect("valid path");
         if let Ok(object) = context.os.engine().lookup(
             Some(crate::unix::user::UserId::ROOT.actor_id()),
             &shadow_path,

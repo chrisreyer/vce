@@ -3,7 +3,7 @@
 //! By default, a virtual OS mirrors the identity of the machine running it:
 //! the default user account is named after the host user, and the virtual
 //! host name matches the host's. This is a deliberate exemption to the
-//! default-host-dependence rule (spec §48): only *identity names* are read
+//! default-host-dependence rule: only *identity names* are read
 //! from the host (environment variables and the `hostname` command), never
 //! filesystem, networking, or process state. The virtual environment remains
 //! fully self-contained.
@@ -55,7 +55,7 @@ impl HostIdentity {
     /// - host name: `HOSTNAME`, then `COMPUTERNAME` (Windows), then the fallback.
     ///
     /// This deliberately does not spawn the `hostname` command to avoid host
-    /// dependence beyond environment variables (spec §48).
+    /// dependence beyond environment variables.
     pub fn from_host() -> Self {
         let username = USERNAME_ENV_KEYS
             .iter()

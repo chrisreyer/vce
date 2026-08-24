@@ -1,11 +1,11 @@
-//! The `top` command (spec §31).
+//! The `top` command.
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
 /// Displays process information (similar to `ps` but interactive).
 ///
-/// Reads the OS-visible process namespace (spec §17) and renders a process
+/// Reads the OS-visible process namespace and renders a process
 /// table, on the alternate screen when a terminal is present.
 pub struct Top;
 
@@ -19,6 +19,12 @@ impl Command for Top {
         if let Some(launcher) = context.launcher.as_deref() {
             let engine = context.os.engine();
             let actor = Some(context.credentials.actor());
+            // Observers reconcile first, so the table agrees with `ps`.
+            let _ = crate::process::reconcile(
+                engine,
+                Some(crate::unix::user::UserId::ROOT.actor_id()),
+                launcher.processes().id(),
+            );
             let mut rows: Vec<String> = Vec::new();
             for child in engine
                 .children(actor, launcher.processes().id())
@@ -27,6 +33,17 @@ impl Command for Top {
                 let Ok(metadata) = engine.metadata(actor, child) else {
                     continue;
                 };
+                // Like real `top`, finished invocations have left the table.
+                let running = metadata
+                    .extension(crate::process::STATE_KEY)
+                    .is_some_and(|value| {
+                        matches!(value,
+                            engine::MetadataValue::String(state)
+                                if state == crate::process::STATE_RUNNING)
+                    });
+                if !running {
+                    continue;
+                }
                 let pid = metadata
                     .extension("pid")
                     .and_then(|value| match value {

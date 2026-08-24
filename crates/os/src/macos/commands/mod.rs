@@ -31,13 +31,15 @@ pub fn install(
     let system_bin = ensure_path(engine, actor, "/bin")?;
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
-        ("zsh", system_bin, Arc::new(crate::unix::commands::sh::Sh)),
         ("brew", bin, Arc::new(brew::brew())),
         ("open", bin, Arc::new(open::Open)),
         ("launchctl", bin, Arc::new(launchctl::Launchctl)),
         ("networksetup", bin, Arc::new(networksetup::Networksetup)),
         ("dscl", bin, Arc::new(Dscl)),
         ("sysadminctl", bin, Arc::new(Sysadminctl)),
+        // The standard macOS editor.
+        ("vim", system_bin, Arc::new(crate::unix::commands::Vim)),
+        ("vi", system_bin, Arc::new(crate::unix::commands::Vim)),
     ];
 
     let mut bindings = BTreeMap::new();
@@ -45,6 +47,11 @@ pub fn install(
         let object = create_executable(engine, actor, directory, name)?;
         bindings.insert(object, command);
     }
+
+    // The zsh program ships with the system; like `/bin/sh` and `/bin/bash`
+    // its behavior is installed by the Shell layer when a session exists:
+    // the Shell layer assigns the grammar and runs scripts through it.
+    create_executable(engine, actor, system_bin, "zsh")?;
 
     Ok(bindings)
 }

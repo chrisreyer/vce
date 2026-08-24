@@ -7,11 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-brush-parser = "=0.2.20"
 engine = { path = "../engine" }
 sha2 = "0.10"
-terminal = { path = "../terminal" }
 thiserror = "2"
+
+[dev-dependencies]
+terminal = { path = "../terminal" }
 
 [lints]
 workspace = true
