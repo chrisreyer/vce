@@ -57,7 +57,9 @@ things VCE is.
 ## Getting started
 
 Download the latest build for your platform from the
-[releases page](../../releases).
+[releases page](https://github.com/chrisreyer/vce/releases/latest). Each
+archive contains the `vce` executable, README, and licenses; `SHA256SUMS`
+on the release verifies the downloads. Rust is not required.
 
 ```sh
 vce --os linux   --shell bash       --user demo
@@ -75,7 +77,13 @@ printf 'id\nls /etc\nsudo -S cat /etc/shadow\ndemo\n' \
 
 Each run starts from a fresh machine. VCE never reads or touches your host OS.
 
-Building from source requires Rust 1.97 or newer:
+With Rust 1.97 or newer, the same binary can be installed from crates.io:
+
+```sh
+cargo install vce
+```
+
+Or build the workspace from source:
 
 ```sh
 cargo build -p vce --release
@@ -129,7 +137,7 @@ application's concern.
 ```toml
 # Cargo.toml
 [dependencies]
-vce = { path = "path/to/vce/crates/vce" }
+vce = "0.1"
 ```
 
 ```rust

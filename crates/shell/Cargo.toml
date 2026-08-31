@@ -1,19 +1,27 @@
 [package]
-name = "shell"
-version = "0.1.0"
+name = "vce-shell"
+version.workspace = true
 description = "VCE Shell layer: command language, builtins, execution coordination"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/vce-shell"
+
+[lib]
+name = "shell"
 
 [dependencies]
 brush-parser = "=0.2.20"
-engine = { path = "../engine" }
-os = { path = "../os" }
+engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
+os = { package = "vce-os", version = "0.1.0", path = "../os" }
 pwsh-parser = "0.2"
 
 [dev-dependencies]
-terminal = { path = "../terminal" }
+terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
 
 [lints]
 workspace = true

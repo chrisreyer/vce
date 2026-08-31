@@ -1,13 +1,21 @@
 [package]
-name = "terminal"
-version = "0.1.0"
+name = "vce-terminal"
+version.workspace = true
 description = "VCE Terminal layer: reference implementation of the engine's terminal interface (screen, ANSI parsing, key events)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/vce-terminal"
+
+[lib]
+name = "terminal"
 
 [dependencies]
-engine = { path = "../engine" }
+engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
 
 [lints]
 workspace = true

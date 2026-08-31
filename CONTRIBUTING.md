@@ -36,6 +36,12 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps
 cargo build --workspace --release
 ```
 
+Registry publication is deliberately ordered because the public `vce` facade
+is built from four namespaced layer crates: `vce-engine`, `vce-terminal`,
+`vce-os`, and `vce-shell`. Maintainers publish them through the manual
+**Publish crates** workflow. A `vMAJOR.MINOR.PATCH` tag builds all supported
+binary archives and creates the matching GitHub release automatically.
+
 Tests should assert authoritative state as well as command output. A green
 snapshot of text alone does not establish OS coherence.
 

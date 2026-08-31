@@ -4,6 +4,11 @@ The `vce` crate is the supported boundary for applications built with VCE.
 An application should depend on this crate—not on the workspace's `os`,
 `shell`, or `engine` implementation crates.
 
+```toml
+[dependencies]
+vce = "0.1"
+```
+
 VCE owns machine mechanics. The embedding application owns its product rules.
 For example, a cyber-range may generate a scenario and decide that a firewall
 starts disabled; VCE boots the machine, changes the real UFW files, executes

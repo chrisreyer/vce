@@ -1,0 +1,94 @@
+name: Publish crates
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-publication
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+jobs:
+  engine:
+    name: Publish vce-engine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Require crates.io credentials
+        run: test -n "${CARGO_REGISTRY_TOKEN}"
+      - run: cargo publish --locked -p vce-engine
+
+  terminal:
+    name: Publish vce-terminal
+    needs: engine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Wait for vce-engine to enter the index
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          for attempt in {1..30}; do
+            cargo info --registry crates-io "vce-engine@${version}" && exit 0
+            sleep 10
+          done
+          exit 1
+      - run: cargo publish --locked -p vce-terminal
+
+  os:
+    name: Publish vce-os
+    needs: terminal
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Wait for vce-terminal to enter the index
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          for attempt in {1..30}; do
+            cargo info --registry crates-io "vce-terminal@${version}" && exit 0
+            sleep 10
+          done
+          exit 1
+      - run: cargo publish --locked -p vce-os
+
+  shell:
+    name: Publish vce-shell
+    needs: os
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Wait for vce-os to enter the index
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          for attempt in {1..30}; do
+            cargo info --registry crates-io "vce-os@${version}" && exit 0
+            sleep 10
+          done
+          exit 1
+      - run: cargo publish --locked -p vce-shell
+
+  vce:
+    name: Publish vce
+    needs: shell
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Wait for vce-shell to enter the index
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          for attempt in {1..30}; do
+            cargo info --registry crates-io "vce-shell@${version}" && exit 0
+            sleep 10
+          done
+          exit 1
+      - run: cargo publish --locked -p vce

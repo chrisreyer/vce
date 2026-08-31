@@ -1,10 +1,17 @@
 [package]
 name = "vce"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "A stateful virtual OS engine with an embeddable machine and shell API"
+readme = "../../README.md"
+documentation = "https://docs.rs/vce"
+keywords = ["virtual-os", "simulation", "shell", "testing", "cyber-range"]
+categories = ["command-line-utilities", "development-tools::testing", "emulators"]
 
 [[bin]]
 name = "vce"
@@ -16,10 +23,10 @@ path = "src/lib.rs"
 
 [dependencies]
 crossterm = "0.29"
-engine = { path = "../engine" }
-os = { path = "../os" }
-shell = { path = "../shell" }
-terminal = { path = "../terminal" }
+engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
+os = { package = "vce-os", version = "0.1.0", path = "../os" }
+shell = { package = "vce-shell", version = "0.1.0", path = "../shell" }
+terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
 
 [lints]
 workspace = true

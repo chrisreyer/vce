@@ -1,10 +1,18 @@
 [package]
-name = "engine"
-version = "0.1.0"
+name = "vce-engine"
+version.workspace = true
 description = "The generic state substrate of the Virtual Computing Engine (VCE)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/vce-engine"
+
+[lib]
+name = "engine"
 
 [dependencies]
 thiserror = "2"

@@ -232,13 +232,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -386,16 +379,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "os"
-version = "0.1.0"
-dependencies = [
- "engine",
- "sha2",
- "terminal",
- "thiserror",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,17 +522,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shell"
-version = "0.1.0"
-dependencies = [
- "brush-parser",
- "engine",
- "os",
- "pwsh-parser",
- "terminal",
-]
-
-[[package]]
 name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -618,13 +590,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "terminal"
-version = "0.1.0"
-dependencies = [
- "engine",
 ]
 
 [[package]]
@@ -710,10 +675,45 @@ name = "vce"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "engine",
- "os",
- "shell",
- "terminal",
+ "vce-engine",
+ "vce-os",
+ "vce-shell",
+ "vce-terminal",
+]
+
+[[package]]
+name = "vce-engine"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "vce-os"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror",
+ "vce-engine",
+ "vce-terminal",
+]
+
+[[package]]
+name = "vce-shell"
+version = "0.1.0"
+dependencies = [
+ "brush-parser",
+ "pwsh-parser",
+ "vce-engine",
+ "vce-os",
+ "vce-terminal",
+]
+
+[[package]]
+name = "vce-terminal"
+version = "0.1.0"
+dependencies = [
+ "vce-engine",
 ]
 
 [[package]]

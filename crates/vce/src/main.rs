@@ -37,7 +37,19 @@ struct Options {
 }
 
 fn main() {
-    let options = match parse_args(std::env::args().skip(1).collect()) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{}", usage());
+        return;
+    }
+    if arguments.iter().any(|argument| argument == "--version") {
+        println!("vce {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let options = match parse_args(arguments) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}");
@@ -152,9 +164,6 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                         .clone(),
                 );
             }
-            "--help" | "-h" => {
-                return Err(usage());
-            }
             other => {
                 return Err(format!("unknown argument '{other}'\n{}", usage()));
             }
@@ -180,5 +189,5 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
 
 /// The usage message.
 fn usage() -> String {
-    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell|cmd] [--user NAME] [--password WORD]".to_owned()
+    "usage: vce [--os linux|macos|windows] [--shell bash|zsh|powershell|cmd] [--user NAME] [--password WORD] [--help] [--version]".to_owned()
 }

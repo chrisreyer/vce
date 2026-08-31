@@ -1,18 +1,26 @@
 [package]
-name = "os"
-version = "0.1.0"
+name = "vce-os"
+version.workspace = true
 description = "The OS layer of the Virtual Computing Engine (VCE): gives Engine state operating-system meaning"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/vce-os"
+
+[lib]
+name = "os"
 
 [dependencies]
-engine = { path = "../engine" }
+engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
 sha2 = "0.10"
 thiserror = "2"
 
 [dev-dependencies]
-terminal = { path = "../terminal" }
+terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
 
 [lints]
 workspace = true

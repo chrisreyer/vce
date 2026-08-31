@@ -3,9 +3,18 @@ resolver = "3"
 members = ["crates/engine", "crates/os", "crates/shell", "crates/terminal", "crates/vce"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
+authors = ["Chris Reyer <chrisreyercollege@gmail.com>"]
+repository = "https://github.com/chrisreyer/vce"
+homepage = "https://github.com/chrisreyer/vce"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
