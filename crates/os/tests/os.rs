@@ -119,14 +119,25 @@ fn with_identity_wires_user_and_hostname_throughout() {
 fn reserved_identities_skip_the_standard_user() {
     let reserved = HostIdentity::new("root", "root-host");
     let linux = Linux::with_identity(&reserved, BOOT_TIME).expect("Linux boots");
-    assert_eq!(linux.unix().users().users().len(), 1, "only root exists");
+    assert!(
+        linux.unix().users().by_name("demo").is_none(),
+        "the standard user is skipped for a reserved identity"
+    );
+    assert!(linux.unix().users().by_name("root").is_some());
+    assert!(
+        linux.unix().users().by_name("daemon").is_some(),
+        "system accounts ship with the OS regardless of identity"
+    );
 
     let windows = Windows::with_identity(&reserved, BOOT_TIME).expect("Windows boots");
-    assert_eq!(
-        windows.users().users().len(),
-        1,
-        "only Administrator exists"
+    assert!(
+        windows.users().by_name("demo").is_none(),
+        "the standard user is skipped for a reserved identity"
     );
+    // Built-in service accounts ship with the OS on every install.
+    assert!(windows.users().by_name("Guest").is_some());
+    assert!(windows.users().by_name("DefaultAccount").is_some());
+    assert!(windows.users().by_name("WDAGUtilityAccount").is_some());
 }
 
 // ----------------------------------------------------------------------
@@ -1301,6 +1312,26 @@ fn apt_install_and_remove_are_stateful() {
             .unwrap()
             .contains("[installed] curl")
     );
+    let status_path: engine::VirtualPath = "/var/lib/dpkg/status".parse().unwrap();
+    let status_file = unix
+        .engine()
+        .lookup(Some(root.actor()), &status_path)
+        .expect("apt writes dpkg's status database");
+    let status_text = unix
+        .engine()
+        .read(Some(root.actor()), status_file)
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status_text)
+            .contains("Package: curl\nStatus: install ok installed")
+    );
+    unix.engine()
+        .lookup(
+            Some(root.actor()),
+            &"/var/lib/dpkg/info/curl.list".parse().unwrap(),
+        )
+        .expect("apt writes dpkg's package file manifest");
 
     // Non-root cannot install or remove.
     let mut demo_stdout = engine::BytesOutput::new();
@@ -1328,6 +1359,35 @@ fn apt_install_and_remove_are_stateful() {
         "non-root apt remove must not remove files"
     );
 
+    // Directly changing dpkg's database changes apt's view: there is no
+    // detached installed-package marker behind the file.
+    unix.engine()
+        .write(Some(root.actor()), status_file, Vec::new())
+        .unwrap();
+    let mut direct_stdout = engine::BytesOutput::new();
+    let mut direct_stderr = engine::BytesOutput::new();
+    let mut direct_stdin = engine::BytesInput::new(b"");
+    let direct_argv = ["apt".to_owned(), "list".to_owned()];
+    let mut direct_context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &direct_argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut direct_stdin,
+        stdout: &mut direct_stdout,
+        stderr: &mut direct_stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::apt::apt()
+        .execute(&mut direct_context)
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(direct_stdout.bytes()).contains("[available] curl"),
+        "the status file is the installed-state authority"
+    );
+
     // Root removal deletes the file and the package record.
     let mut rm_stdout = engine::BytesOutput::new();
     let mut rm_stderr = engine::BytesOutput::new();
@@ -1351,6 +1411,15 @@ fn apt_install_and_remove_are_stateful() {
     assert!(
         !unix.engine().exists(curl),
         "apt remove deletes package files"
+    );
+    assert!(
+        unix.engine()
+            .lookup(
+                Some(root.actor()),
+                &"/var/lib/dpkg/info/curl.list".parse().unwrap(),
+            )
+            .is_err(),
+        "apt remove deletes dpkg's package file manifest"
     );
 }
 
@@ -1427,6 +1496,9 @@ fn network_and_firewall_state_is_observable_and_modifiable() {
         b"",
     );
     assert!(out.contains("Status: inactive"));
+    assert!(read_as_root(&linux, "/etc/ufw/ufw.conf").contains("LOGLEVEL=low"));
+    assert!(read_as_root(&linux, "/etc/ufw/user.rules").contains("*filter\n"));
+    assert!(read_as_root(&linux, "/etc/ufw/user6.rules").contains(":ufw6-user-input"));
 
     let mut stdout = engine::BytesOutput::new();
     let mut stderr = engine::BytesOutput::new();
@@ -1445,10 +1517,43 @@ fn network_and_firewall_state_is_observable_and_modifiable() {
         launcher: None,
     };
     os::linux::commands::ufw::Ufw.execute(&mut context).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(stdout.bytes()),
+        "Rule added\nRule added (v6)\n"
+    );
     let rules = unix.firewall().unwrap().rules(Some(root.actor())).unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].port, 80);
-    assert_eq!(rules[0].action, "ALLOW");
+    assert_eq!(rules[0].action, "allow");
+    let ipv4 = read_as_root(&linux, "/etc/ufw/user.rules");
+    assert!(ipv4.contains("### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in"));
+    assert!(ipv4.contains("-A ufw-user-input -p tcp --dport 80 -j ACCEPT"));
+    let ipv6 = read_as_root(&linux, "/etc/ufw/user6.rules");
+    assert!(ipv6.contains("### tuple ### allow tcp 80 ::/0 any ::/0 in"));
+    assert!(ipv6.contains("-A ufw6-user-input -p tcp --dport 80 -j ACCEPT"));
+
+    let mut stdout = engine::BytesOutput::new();
+    let mut stderr = engine::BytesOutput::new();
+    let mut stdin = engine::BytesInput::new(b"");
+    let argv = ["ufw".to_owned(), "enable".to_owned()];
+    let mut context = CommandContext {
+        os: unix,
+        credentials: &root,
+        cwd: &"/home/demo".parse().unwrap(),
+        argv: &argv,
+        environment: &unix.environment_for(&root),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        terminal: None,
+        launcher: None,
+    };
+    os::linux::commands::ufw::Ufw.execute(&mut context).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(stdout.bytes()),
+        "Firewall is active and enabled on system startup\n"
+    );
+    assert!(read_as_root(&linux, "/etc/ufw/ufw.conf").contains("ENABLED=yes"));
 }
 
 #[test]
@@ -1577,13 +1682,8 @@ fn macos_application_bundle_is_filesystem_state() {
         .unwrap();
     let registry = os::macos::applications::ApplicationRegistry::new();
     let apps = registry.list(unix.engine(), Some(root.actor())).unwrap();
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "Firefox.app");
-    assert_eq!(apps[0].version, "17.2");
-    unix.engine()
-        .lookup(
-            Some(root.actor()),
-            &"/Applications/Firefox.app".parse().unwrap(),
-        )
-        .expect("the bundle exists in the filesystem");
+    assert!(
+        apps.is_empty(),
+        "a fresh macOS install has no third-party application bundles"
+    );
 }

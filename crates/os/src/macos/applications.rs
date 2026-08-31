@@ -10,20 +10,21 @@ use engine::{ActorId, CreateOptions, Engine, ObjectId, VirtualPath};
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
 
-/// The virtual behavior of a launched application: launching an
-/// application invokes its actual virtual behavior — here an honest launch
-/// banner — while the runtime records the process state.
+/// The behavior of a launched application.
+///
+/// `open` itself returns, but the application process remains in the
+/// OS-visible process namespace until `kill` terminates it. There is no GUI
+/// side effect: the running process object is the state a real administrator
+/// can observe and control.
 pub struct ApplicationCommand {
     /// The application's display name (for example `Firefox`).
     name: &'static str,
-    /// The installed version.
-    version: &'static str,
 }
 
 impl ApplicationCommand {
     /// Creates the launch behavior for an application.
-    pub const fn new(name: &'static str, version: &'static str) -> Self {
-        Self { name, version }
+    pub const fn new(name: &'static str) -> Self {
+        Self { name }
     }
 }
 
@@ -33,9 +34,10 @@ impl Command for ApplicationCommand {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let _ = context
-            .stdout
-            .write(format!("Launching {} (version {})...\n", self.name, self.version).as_bytes());
+        let Some(launcher) = context.launcher.as_mut() else {
+            return Err(OsError::CannotExecute(self.name.to_owned()));
+        };
+        launcher.retain_current_process();
         Ok(ExitStatus::SUCCESS)
     }
 }
@@ -75,6 +77,17 @@ impl ApplicationRegistry {
         name: &str,
         version: &str,
     ) -> Result<ObjectId, OsError> {
+        let owner = actor.ok_or_else(|| {
+            OsError::InvalidPathArgument("application install requires an actor".to_owned())
+        })?;
+        let directory_options = CreateOptions {
+            owner: actor,
+            authorization: crate::unix::attrs::UnixAttrs {
+                mode: crate::unix::mode::FileMode::DIR_755,
+                gid: crate::unix::group::GroupId::new(80),
+            }
+            .to_authorization(),
+        };
         let bundle_name = if name.ends_with(".app") {
             name.to_owned()
         } else {
@@ -89,14 +102,7 @@ impl ApplicationRegistry {
             parent,
             &bundle_name,
             version,
-            &CreateOptions {
-                owner: actor,
-                authorization: crate::unix::attrs::UnixAttrs {
-                    mode: crate::unix::mode::FileMode::DIR_755,
-                    gid: crate::unix::group::GroupId::ROOT,
-                }
-                .to_authorization(),
-            },
+            &directory_options,
         )?;
         // The bundle's main executable, so launching the application
         // invokes a real executable object.
@@ -113,21 +119,19 @@ impl ApplicationRegistry {
                 engine,
                 actor,
                 &main_parent_path,
-                &CreateOptions {
-                    owner: actor,
-                    authorization: crate::unix::attrs::UnixAttrs {
-                        mode: crate::unix::mode::FileMode::DIR_755,
-                        gid: crate::unix::group::GroupId::ROOT,
-                    }
-                    .to_authorization(),
-                },
+                &directory_options,
             );
             let main_parent = engine.lookup(actor, &main_parent_path)?;
-            let main_executable = crate::fs_util::create_executable(
-                engine,
-                actor.expect("application install runs as root"),
+            let main_executable = engine.create_file_with_options(
+                actor,
                 main_parent,
-                bundle_name.trim_end_matches(".app"),
+                engine::Name::new(bundle_name.trim_end_matches(".app"))?,
+                None,
+                crate::unix::attrs::UnixAttrs {
+                    mode: crate::unix::mode::FileMode::FILE_755,
+                    gid: crate::unix::group::GroupId::new(80),
+                }
+                .to_create_options(Some(owner)),
             )?;
             return Ok(main_executable);
         }

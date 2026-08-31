@@ -374,7 +374,7 @@ com.apple.access_remote_ae:*:400:\n\
 _oahd:*:441:_oahd\n";
 
 /// The executable search path.
-const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// The macOS operating system.
 pub struct MacOS {
@@ -462,27 +462,37 @@ impl MacOS {
         // Audit logging over the Engine event stream: every mutation lands
         // in the virtual log file, observable by commands.
         crate::audit::attach(unix.engine(), crate::audit::AUDIT_LOG_PATH, None);
-        // A real bundle in `/Applications` with realistic metadata:
-        // observable installation state without modeling the GUI.
-        let firefox_main = crate::macos::applications::ApplicationRegistry::new().install(
-            unix.engine(),
-            Some(crate::unix::user::UserId::ROOT.actor_id()),
-            "Firefox",
-            "17.2",
-        )?;
-        // The application's launch behavior.
-        unix.commands_handle()
-            .lock()
-            .expect("command map lock poisoned")
-            .insert(
-                firefox_main,
-                std::sync::Arc::new(crate::macos::applications::ApplicationCommand::new(
-                    "Firefox", "17.2",
-                )),
-            );
+        // Homebrew's searchable upstream catalog has no canonical on-machine
+        // home, so it is seeded once into detached state. Installations never
+        // write there; their authority is Cellar/Caskroom and their artifacts.
+        crate::macos::commands::brew::seed_catalog(&unix)?;
         unix.install_default_commands()?;
         let macos_bindings =
             crate::macos::commands::install(&unix, crate::unix::user::UserId::ROOT)?;
+        // Homebrew owns its executable and prefix as the installing user on
+        // Apple Silicon. The OS bootstraps the command, then leaves it in the
+        // same ownership state the Homebrew installer would.
+        if standard_user.is_some()
+            && let Some((brew_object, _)) = macos_bindings
+                .iter()
+                .find(|(_, command)| command.name() == "brew")
+        {
+            let root = Some(crate::unix::user::UserId::ROOT.actor_id());
+            unix.engine().set_owner(
+                root,
+                *brew_object,
+                Some(crate::unix::user::UserId::new(STANDARD_USER_UID).actor_id()),
+            )?;
+            unix.engine().set_permissions(
+                root,
+                *brew_object,
+                crate::unix::attrs::UnixAttrs {
+                    mode: FileMode::FILE_755,
+                    gid: crate::unix::group::GroupId::new(80),
+                }
+                .to_authorization(),
+            )?;
+        }
         unix.extend_commands(macos_bindings);
         Ok(Self { unix })
     }
@@ -594,9 +604,10 @@ fn system_file(path: &str, content: &'static str) -> Entry {
 /// Common entries use [`system_dir`] / [`system_file`]; every full-form
 /// entry is a deliberate deviation and should read as one.
 fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
+    let homebrew_owner = standard_user.unwrap_or("root");
     let mut entries = vec![
         system_dir("/"),
-        Entry::directory("/Applications", FileMode::DIR_755, "root", "admin"),
+        Entry::directory("/Applications", FileMode::new(0o775), "root", "admin"),
         system_dir("/System"),
         system_dir("/System/Library"),
         system_dir("/System/Library/CoreServices"),
@@ -658,6 +669,41 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
         system_dir("/usr/libexec/ApplicationFirewall"),
         system_dir("/usr/local"),
         system_dir("/usr/local/bin"),
+        system_dir("/opt"),
+        // The supported Apple Silicon Homebrew prefix. Homebrew owns its
+        // prefix as the installing user and never needs a detached record
+        // of what is installed: formulae live in Cellar, casks in Caskroom,
+        // and linked commands in bin.
+        Entry::directory(
+            "/opt/homebrew",
+            FileMode::new(0o775),
+            homebrew_owner,
+            "admin",
+        ),
+        Entry::directory(
+            "/opt/homebrew/bin",
+            FileMode::new(0o775),
+            homebrew_owner,
+            "admin",
+        ),
+        Entry::directory(
+            "/opt/homebrew/Cellar",
+            FileMode::new(0o775),
+            homebrew_owner,
+            "admin",
+        ),
+        Entry::directory(
+            "/opt/homebrew/Caskroom",
+            FileMode::new(0o775),
+            homebrew_owner,
+            "admin",
+        ),
+        Entry::directory(
+            "/opt/homebrew/opt",
+            FileMode::new(0o775),
+            homebrew_owner,
+            "admin",
+        ),
         // The real home of the top-level links: `/private/etc`,
         // `/private/tmp`, and `/private/var` hold what `/etc`, `/tmp`, and
         // `/var` point at — the layout a real macOS ships, where the
@@ -695,9 +741,9 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
             "# System-wide .bashrc file for interactive bash(1) shells (virtual).\n             PS1='\\h:\\W \\u\\$ '\n",
         ),
         // The top-level links, exactly as a real macOS has them.
-        Entry::symlink("/etc", "/private/etc"),
-        Entry::symlink("/tmp", "/private/tmp"),
-        Entry::symlink("/var", "/private/var"),
+        Entry::symlink("/etc", "/private/etc", "root", "wheel"),
+        Entry::symlink("/tmp", "/private/tmp", "root", "wheel"),
+        Entry::symlink("/var", "/private/var", "root", "wheel"),
         Entry::file("/dev/null", FileMode::new(0o666), "root", "wheel", ""),
         system_dir("/usr/share"),
         Entry::directory(

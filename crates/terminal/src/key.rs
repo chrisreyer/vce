@@ -114,7 +114,7 @@ impl KeyEventParser {
             .unwrap_or(1);
         // Standard modifier encoding: 1 none, 2 shift, 3 alt, 4 shift+alt,
         // 5 ctrl, 6 shift+ctrl, 7 alt+ctrl, 8 shift+alt+ctrl.
-        let shift = modifier % 2 == 0;
+        let shift = modifier.is_multiple_of(2);
         let alt = (modifier / 2) % 2 == 1;
         let ctrl = modifier >= 5;
         let param = params

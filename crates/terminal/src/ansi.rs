@@ -79,7 +79,7 @@ enum State {
 /// The parser is hardened against hostile streams: sequences with
 /// implausibly many parameters or bytes are abandoned rather than buffered
 /// without bound, and a stream that ends mid-sequence can never consume
-/// more than [`MAX_CSI_BYTES`] bytes of subsequent text.
+/// more than `MAX_CSI_BYTES` bytes of subsequent text.
 #[derive(Clone, Debug)]
 pub struct AnsiParser {
     state: State,

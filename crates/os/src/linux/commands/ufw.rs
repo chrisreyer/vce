@@ -27,15 +27,17 @@ impl Command for Ufw {
             }
             "status" => {
                 let verbose = args.get(1).is_some_and(|arg| arg == "verbose");
-                let status = if firewall.is_enabled(actor)? {
-                    "active"
-                } else {
-                    "inactive"
-                };
+                let enabled = firewall.is_enabled(actor)?;
+                let status = if enabled { "active" } else { "inactive" };
                 let _ = context
                     .stdout
                     .write(format!("Status: {status}\n").as_bytes());
-                if verbose {
+                if enabled {
+                    if verbose {
+                        let _ = context.stdout.write(
+                            b"Logging: on (low)\nDefault: deny (incoming), allow (outgoing), disabled (routed)\nNew profiles: skip\n\n",
+                        );
+                    }
                     let _ = context
                         .stdout
                         .write(b"To                         Action      From\n");
@@ -43,10 +45,18 @@ impl Command for Ufw {
                         .stdout
                         .write(b"--                         ------      ----\n");
                     for rule in firewall.rules(actor)? {
+                        let action = rule.action.to_ascii_uppercase();
                         let _ = context.stdout.write(
                             format!(
-                                "{}/{}                     {}          Anywhere\n",
-                                rule.port, rule.protocol, rule.action
+                                "{}/{}                     {} IN    Anywhere\n",
+                                rule.port, rule.protocol, action
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = context.stdout.write(
+                            format!(
+                                "{}/{} (v6)                {} IN    Anywhere (v6)\n",
+                                rule.port, rule.protocol, action
                             )
                             .as_bytes(),
                         );
@@ -60,9 +70,12 @@ impl Command for Ufw {
                     return Ok(ExitStatus::FAILURE);
                 }
                 firewall.set_enabled(actor, subcommand == "enable")?;
-                let _ = context
-                    .stdout
-                    .write(format!("Firewall is {subcommand} on system startup\n").as_bytes());
+                let message = if subcommand == "enable" {
+                    "Firewall is active and enabled on system startup\n"
+                } else {
+                    "Firewall stopped and disabled on system startup\n"
+                };
+                let _ = context.stdout.write(message.as_bytes());
                 Ok(ExitStatus::SUCCESS)
             }
             "allow" | "deny" => {
@@ -76,12 +89,7 @@ impl Command for Ufw {
                         .write(format!("ufw: missing port after '{subcommand}'\n").as_bytes());
                     return Ok(ExitStatus::FAILURE);
                 };
-                let action = if subcommand == "allow" {
-                    "ALLOW"
-                } else {
-                    "DENY"
-                };
-                let rule = parse_rule_spec(spec, action)?;
+                let rule = parse_rule_spec(spec, subcommand)?;
                 firewall.add_rule(actor, &rule)?;
                 let _ = context.stdout.write(b"Rule added\nRule added (v6)\n");
                 Ok(ExitStatus::SUCCESS)
@@ -95,7 +103,7 @@ impl Command for Ufw {
                     let _ = context.stderr.write(b"ufw: missing rule to delete\n");
                     return Ok(ExitStatus::FAILURE);
                 };
-                let rule = parse_rule_spec(spec, "ALLOW")?;
+                let rule = parse_rule_spec(spec, "allow")?;
                 if firewall.remove_rule(actor, rule.port, &rule.protocol)? {
                     let _ = context.stdout.write(b"Rule deleted\n");
                     Ok(ExitStatus::SUCCESS)

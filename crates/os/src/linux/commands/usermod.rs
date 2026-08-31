@@ -105,9 +105,6 @@ impl Command for UserMod {
                 }
             };
             context.os.groups().add_member(group.gid(), user.uid())?;
-            let _ = context
-                .stdout
-                .write(format!("usermod: added {username} to group {group_name}\n").as_bytes());
         }
 
         // Re-render /etc files to reflect the new membership.

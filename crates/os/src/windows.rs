@@ -49,6 +49,13 @@ const LSA_KEY: &str = "SYSTEM/CurrentControlSet/Control/Lsa";
 /// The RID of the first non-built-in (standard) user account.
 const FIRST_STANDARD_USER_RID: u32 = 1001;
 
+/// The well-known RIDs of the built-in service accounts a fresh install
+/// ships (all disabled): the guest account, the system-managed account
+/// used by Defender Application Guard, and the legacy helper.
+pub(crate) const GUEST_RID: u32 = 501;
+pub(crate) const DEFAULT_ACCOUNT_RID: u32 = 503;
+pub(crate) const WDAG_UTILITY_ACCOUNT_RID: u32 = 504;
+
 /// The environment variable holding the executable search path (see
 /// [`crate::environment::PATH_KEY`]).
 ///
@@ -539,6 +546,15 @@ impl Windows {
             .iter()
             .map(|user| user.name().to_owned())
             .collect();
+        // The built-in service accounts every install ships, disabled:
+        // Guest, the system-managed DefaultAccount, and the WDAG helper.
+        for (name, rid) in [
+            ("Guest", GUEST_RID),
+            ("DefaultAccount", DEFAULT_ACCOUNT_RID),
+            ("WDAGUtilityAccount", WDAG_UTILITY_ACCOUNT_RID),
+        ] {
+            let _ = users.add(WindowsUser::new(name, rid));
+        }
         let windows = Self {
             engine,
             users,

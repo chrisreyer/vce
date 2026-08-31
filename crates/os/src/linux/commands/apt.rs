@@ -27,7 +27,6 @@ const PACKAGES: &[Package] = &[
 pub fn apt() -> PackageManager {
     PackageManager::new(PackageManagerConfig {
         name: "apt",
-        namespace: "apt",
         packages: PACKAGES,
         not_found: |name| format!("apt: package '{name}' not found\n"),
         stub_banner: |name| format!("{name} (virtual package) 1.0\n"),

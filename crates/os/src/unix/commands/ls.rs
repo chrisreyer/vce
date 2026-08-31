@@ -502,6 +502,15 @@ fn long_line(
     } else {
         String::new()
     };
+    // A symbolic link shows the `l` type bit and its target (`ls -l`
+    // reads the link itself, not what it points at).
+    if engine.is_link(actor, object).unwrap_or(false)
+        && let Some(target) = engine.read_link(actor, object).unwrap_or(None)
+    {
+        return format!(
+            "{inode_prefix}lrwxrwxrwx 1 {owner_text} {group_text} {size_text} {mtime} {name} -> {target}\n"
+        );
+    }
     let mut parts = vec![mode.clone(), "1".to_owned()];
     if !flags.group_only {
         parts.push(owner_text);

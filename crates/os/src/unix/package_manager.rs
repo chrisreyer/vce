@@ -1,11 +1,11 @@
 //! The shared package manager command.
 //!
-//! Linux's `apt` and macOS's `brew` genuinely share package-manager
-//! semantics: a declarative catalog, installation that materializes files
-//! and binds their executable behavior, removal, listing, and installed
-//! state recorded in a detached namespace. One implementation serves both
-//! OS families; each family supplies only its catalog, its namespace, and
-//! its dialect (messages and stub banners).
+//! The common mechanics used by Linux package tools: a declarative external
+//! catalog, installation that materializes files and binds their executable
+//! behavior, removal, and listing. Installed state is the real dpkg database
+//! under `/var/lib/dpkg`; it is never mirrored into a detached marker
+//! namespace. Homebrew has its own implementation because Cellar/Caskroom
+//! state and cask artifacts are materially different.
 
 use std::sync::Arc;
 
@@ -25,13 +25,10 @@ pub struct Package {
     pub files: &'static [(&'static str, u16, Option<&'static str>)],
 }
 
-/// The configuration that makes the shared implementation an `apt` or a
-/// `brew`.
+/// The configuration for a package-manager command such as `apt`.
 pub struct PackageManagerConfig {
-    /// The command name (`"apt"`, `"brew"`).
+    /// The command name (`"apt"`).
     pub name: &'static str,
-    /// The detached namespace holding installed-package state.
-    pub namespace: &'static str,
     /// The package catalog.
     pub packages: &'static [Package],
     /// The "package not found" message for this dialect.
@@ -163,8 +160,8 @@ impl PackageManager {
                 }
             }
 
-            // Record in the detached package namespace.
-            record_install(context, self.config.namespace, &package_name)?;
+            // Record the installation in dpkg's canonical database.
+            record_install(context, package)?;
 
             let _ = context
                 .stdout
@@ -205,7 +202,7 @@ impl PackageManager {
                 }
             }
 
-            record_remove(context, self.config.namespace, &package_name)?;
+            record_remove(context, package)?;
             let _ = context
                 .stdout
                 .write(format!("{}: removed {package_name}\n", self.config.name).as_bytes());
@@ -215,9 +212,9 @@ impl PackageManager {
     }
 
     fn list(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        // Installed state is read from the detached namespace;
-        // the catalog only explains what could be installed.
-        let installed = installed_packages(context, self.config.namespace)?;
+        // The catalog explains what could be installed; dpkg's status file
+        // is the sole authority for what is installed.
+        let installed = installed_packages(context)?;
         let _ = context.stdout.write(b"Listing... Done\n");
         for package in self.config.packages {
             let state = if installed.iter().any(|name| name == package.name) {
@@ -258,19 +255,37 @@ impl crate::runtime::Command for PackageStub {
     }
 }
 
-/// The packages recorded as installed in the detached namespace.
-fn installed_packages(
-    context: &mut CommandContext<'_, '_, '_, '_>,
-    namespace: &str,
+/// The canonical dpkg status database.
+pub(crate) const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+/// The directory of dpkg per-package file lists.
+pub(crate) const DPKG_INFO: &str = "/var/lib/dpkg/info";
+
+/// Packages whose dpkg status paragraph says `install ok installed`.
+pub(crate) fn installed_packages(
+    context: &CommandContext<'_, '_, '_, '_>,
 ) -> Result<Vec<String>, OsError> {
     let engine = context.os.engine();
     let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
-    let namespace = context.os.namespace(namespace)?;
-    let mut installed = Vec::new();
-    for (name, _) in engine.list(actor, namespace)? {
-        installed.push(name.as_str().to_owned());
-    }
-    Ok(installed)
+    let path: VirtualPath = DPKG_STATUS.parse()?;
+    let text = match engine.lookup(actor, &path) {
+        Ok(object) => {
+            String::from_utf8_lossy(&engine.read(actor, object)?.unwrap_or_default()).into_owned()
+        }
+        Err(_) => String::new(),
+    };
+    Ok(text
+        .split("\n\n")
+        .filter(|paragraph| {
+            paragraph
+                .lines()
+                .any(|line| line == "Status: install ok installed")
+        })
+        .filter_map(|paragraph| {
+            paragraph
+                .lines()
+                .find_map(|line| line.strip_prefix("Package: ").map(ToOwned::to_owned))
+        })
+        .collect())
 }
 
 /// Ensures the parent directory chain exists, creating missing directories
@@ -295,53 +310,75 @@ fn ensure_parent(
     crate::fs_util::ensure_directory_chain(engine, Some(root_actor), parent_path, &options)
 }
 
-/// Records an installation in the detached namespace.
+/// Records an installation in dpkg's status database and file manifest.
 fn record_install(
     context: &mut CommandContext<'_, '_, '_, '_>,
-    namespace: &str,
-    package: &str,
+    package: &Package,
 ) -> Result<(), OsError> {
-    let engine = context.os.engine();
     let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
-    let namespace = context.os.namespace(namespace)?;
-    if engine
-        .children(actor, namespace)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|child| {
-            engine
-                .metadata(actor, child)
-                .is_ok_and(|metadata| metadata.name().as_str() == package)
-        })
-    {
-        return Ok(());
-    }
-    engine.create_file(
+    let mut paragraphs = status_paragraphs(context)?;
+    paragraphs.retain(|paragraph| !paragraph.starts_with(&format!("Package: {}\n", package.name)));
+    paragraphs.push(format!(
+        "Package: {}\nStatus: install ok installed\nPriority: optional\nSection: utils\nInstalled-Size: 1\nArchitecture: amd64\nVersion: 1.0\nDescription: virtual package",
+        package.name
+    ));
+    crate::fs_util::write_root_file(
+        context.os.engine(),
         actor,
-        namespace,
-        Name::new(package)?,
-        Some(package.as_bytes().to_vec()),
+        DPKG_STATUS,
+        format!("{}\n", paragraphs.join("\n\n")).as_bytes(),
+    )?;
+    let manifest = package
+        .files
+        .iter()
+        .map(|(path, _, _)| *path)
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::fs_util::write_root_file(
+        context.os.engine(),
+        actor,
+        &format!("{DPKG_INFO}/{}.list", package.name),
+        format!("{manifest}\n").as_bytes(),
     )?;
     Ok(())
 }
 
-/// Removes the package record from the detached namespace.
+/// Removes a package paragraph and its file manifest from dpkg's database.
 fn record_remove(
     context: &mut CommandContext<'_, '_, '_, '_>,
-    namespace: &str,
-    package: &str,
+    package: &Package,
 ) -> Result<(), OsError> {
     let engine = context.os.engine();
     let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
-    let namespace = context.os.namespace(namespace)?;
-    for child in engine.children(actor, namespace).unwrap_or_default() {
-        if engine
-            .metadata(actor, child)
-            .is_ok_and(|metadata| metadata.name().as_str() == package)
-        {
-            engine.delete(actor, child)?;
-            break;
-        }
+    let mut paragraphs = status_paragraphs(context)?;
+    paragraphs.retain(|paragraph| !paragraph.starts_with(&format!("Package: {}\n", package.name)));
+    let status = if paragraphs.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", paragraphs.join("\n\n"))
+    };
+    crate::fs_util::write_root_file(engine, actor, DPKG_STATUS, status.as_bytes())?;
+    let manifest: VirtualPath = format!("{DPKG_INFO}/{}.list", package.name).parse()?;
+    if let Ok(object) = engine.lookup(actor, &manifest) {
+        engine.delete(actor, object)?;
     }
     Ok(())
+}
+
+fn status_paragraphs(context: &CommandContext<'_, '_, '_, '_>) -> Result<Vec<String>, OsError> {
+    let engine = context.os.engine();
+    let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+    let path: VirtualPath = DPKG_STATUS.parse()?;
+    let text = match engine.lookup(actor, &path) {
+        Ok(object) => {
+            String::from_utf8_lossy(&engine.read(actor, object)?.unwrap_or_default()).into_owned()
+        }
+        Err(_) => String::new(),
+    };
+    Ok(text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
 }

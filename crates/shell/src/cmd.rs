@@ -267,17 +267,17 @@ impl<'os> Cmd<'os> {
         stderr: &mut dyn Output,
         name: &str,
     ) -> Result<(), ()> {
-        if let Some((path, append)) = stdout_redirect {
-            if let Err(error) = self.write_redirect(&path, captured.bytes(), append) {
-                let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
-                return Err(());
-            }
+        if let Some((path, append)) = stdout_redirect
+            && let Err(error) = self.write_redirect(&path, captured.bytes(), append)
+        {
+            let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
+            return Err(());
         }
-        if let Some((path, append)) = stderr_redirect {
-            if let Err(error) = self.write_redirect(&path, captured_stderr.bytes(), append) {
-                let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
-                return Err(());
-            }
+        if let Some((path, append)) = stderr_redirect
+            && let Err(error) = self.write_redirect(&path, captured_stderr.bytes(), append)
+        {
+            let _ = stderr.write(format!("{name}: {error}\n").as_bytes());
+            return Err(());
         }
         Ok(())
     }

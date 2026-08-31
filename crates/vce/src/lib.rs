@@ -2,18 +2,28 @@
 //!
 //! The playable virtual machine: boot an OS, authenticate, and run an
 //! interactive (or line-mode) session against it. Exposing the session
-//! machinery as a library lets applications built on VCE (for example the
-//! CyberRange game) boot and run the same machine the `vce` binary runs,
-//! with their own seeding and observation around it.
+//! machinery as a library lets separate applications built on VCE boot and
+//! run the same machine the `vce` binary runs, with their own seeding and
+//! observation around it.
 //!
-//! [`Session`] is the one way to run a machine: it constructs the shell
-//! for a booted OS and drives it interactively or in line mode. The `vce`
-//! binary and every application share this single path, so a session
-//! behaves identically everywhere.
+//! [`Machine`] is the supported embedding boundary. It boots and retains an
+//! OS, exposes privileged [`Configuration`], generic Engine observation and
+//! events, and creates authenticated [`Session`] values. A session can be
+//! driven interactively, from a script, or one captured command at a time.
+//! The `vce` binary and external applications therefore use the same OS and
+//! shell behavior without depending on the workspace's internal layer crates.
 
-pub mod host;
-pub mod login_screen;
-pub mod repl;
+mod host;
+mod login_screen;
+mod machine;
+mod repl;
+
+pub use crate::machine::{Configuration, Machine, MachineBuilder, MachineError, OsKind};
+pub use engine::{
+    ActorId, Engine, Error as EngineError, EventType, Metadata, MetadataValue, ObjectEvent,
+    ObjectId, SubscriptionId, Timestamp, VirtualPath,
+};
+pub use os::{FileMode, OsError};
 
 use os::Credentials;
 use os::unix::unix_os::UnixOs;
@@ -44,6 +54,53 @@ pub enum ShellChoice {
 /// [`Session::run_line`] (scripted standard input).
 pub struct Session<'os> {
     shell: Box<dyn Shell + 'os>,
+    exited: bool,
+}
+
+/// The captured result of one command submitted to a [`Session`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOutput {
+    status: u8,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    session_exited: bool,
+}
+
+impl CommandOutput {
+    /// The command's shell exit status.
+    pub const fn status(&self) -> u8 {
+        self.status
+    }
+
+    /// Whether the command succeeded (status zero).
+    pub const fn success(&self) -> bool {
+        self.status == 0
+    }
+
+    /// The bytes written to standard output.
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    /// Standard output decoded lossily as UTF-8.
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// The bytes written to standard error.
+    pub fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+
+    /// Standard error decoded lossily as UTF-8.
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// Whether this command asked the shell session to exit.
+    pub const fn session_exited(&self) -> bool {
+        self.session_exited
+    }
 }
 
 /// Why a session could not be built.
@@ -58,6 +115,8 @@ pub enum SessionError {
         /// The OS it was requested on.
         os: &'static str,
     },
+    /// A command was submitted after the shell session had exited.
+    Exited,
 }
 
 impl std::fmt::Display for SessionError {
@@ -67,6 +126,7 @@ impl std::fmt::Display for SessionError {
             SessionError::ShellNotAvailable { shell, os } => {
                 write!(f, "the {shell:?} shell is not available on {os}")
             }
+            SessionError::Exited => f.write_str("the shell session has exited"),
         }
     }
 }
@@ -99,7 +159,10 @@ impl<'os> Session<'os> {
                 });
             }
         };
-        Ok(Self { shell })
+        Ok(Self {
+            shell,
+            exited: false,
+        })
     }
 
     /// Builds a Windows session: a PowerShell or cmd over the authenticated
@@ -125,7 +188,10 @@ impl<'os> Session<'os> {
                 });
             }
         };
-        Ok(Self { shell })
+        Ok(Self {
+            shell,
+            exited: false,
+        })
     }
 
     /// The shell a Unix account's login shell declares (`/bin/zsh` on
@@ -142,6 +208,49 @@ impl<'os> Session<'os> {
     /// modern system (cmd remains launchable with `--shell cmd`).
     pub const fn default_windows_choice() -> ShellChoice {
         ShellChoice::PowerShell
+    }
+
+    /// The concrete shell running this session.
+    pub fn shell_name(&self) -> &'static str {
+        self.shell.name()
+    }
+
+    /// Executes one complete command and captures its output.
+    ///
+    /// The shell object is retained, so working directory, variables,
+    /// aliases, history-independent shell state, background jobs, and every
+    /// machine mutation remain visible to later calls. Use
+    /// [`Session::execute_with_input`] when the command reads standard input.
+    pub fn execute(&mut self, command: &str) -> Result<CommandOutput, SessionError> {
+        self.execute_with_input(command, [])
+    }
+
+    /// Executes one complete command with the supplied standard-input bytes.
+    pub fn execute_with_input(
+        &mut self,
+        command: &str,
+        input: impl AsRef<[u8]>,
+    ) -> Result<CommandOutput, SessionError> {
+        if self.exited {
+            return Err(SessionError::Exited);
+        }
+        let mut stdin = engine::BytesInput::new(input.as_ref().to_vec());
+        let mut stdout = engine::BytesOutput::new();
+        let mut stderr = engine::BytesOutput::new();
+        let mut status = self
+            .shell
+            .execute(command, &mut stdin, &mut stdout, &mut stderr)
+            .code();
+        if let Some(exit_status) = self.shell.take_exit_status() {
+            status = exit_status.code();
+            self.exited = true;
+        }
+        Ok(CommandOutput {
+            status,
+            stdout: stdout.into_bytes(),
+            stderr: stderr.into_bytes(),
+            session_exited: self.exited,
+        })
     }
 
     /// Runs the session interactively: the virtual terminal rendered onto
@@ -162,9 +271,20 @@ impl<'os> Session<'os> {
 /// name, the default account convention). The attempt lands in the login
 /// records either way, like every other path into the machine.
 pub fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, os::OsError> {
+    login_with_password(unix, user_name, user_name)
+}
+
+/// Authenticates a Unix account with an explicit password.
+///
+/// The attempt lands in the login records whether it succeeds or fails.
+pub fn login_with_password(
+    unix: &UnixOs,
+    user_name: &str,
+    password: &str,
+) -> Result<Credentials, os::OsError> {
     let result = unix
         .users()
-        .authenticate(user_name, user_name, unix.groups());
+        .authenticate(user_name, password, unix.groups());
     unix.record_login_attempt(user_name, result.is_ok());
     result
 }

@@ -29,7 +29,8 @@ pub fn install(
     actor: crate::unix::user::UserId,
 ) -> Result<BTreeMap<ObjectId, Arc<dyn Command>>, OsError> {
     let engine = os.engine();
-    let bin = ensure_path(engine, actor, "/usr/local/bin")?;
+    let homebrew_bin = ensure_path(engine, actor, "/opt/homebrew/bin")?;
+    let local_bin = ensure_path(engine, actor, "/usr/local/bin")?;
     // `/bin/zsh` is the standard login shell on macOS (the shared Unix
     // install provides `/bin/sh` and `/bin/bash`).
     let system_bin = ensure_path(engine, actor, "/bin")?;
@@ -37,12 +38,16 @@ pub fn install(
     let application_firewall = ensure_path(engine, actor, "/usr/libexec/ApplicationFirewall")?;
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
-        ("brew", bin, Arc::new(brew::brew())),
-        ("open", bin, Arc::new(open::Open)),
-        ("launchctl", bin, Arc::new(launchctl::Launchctl)),
-        ("networksetup", bin, Arc::new(networksetup::Networksetup)),
-        ("dscl", bin, Arc::new(Dscl)),
-        ("sysadminctl", bin, Arc::new(Sysadminctl)),
+        ("brew", homebrew_bin, Arc::new(brew::brew())),
+        ("open", local_bin, Arc::new(open::Open)),
+        ("launchctl", local_bin, Arc::new(launchctl::Launchctl)),
+        (
+            "networksetup",
+            local_bin,
+            Arc::new(networksetup::Networksetup),
+        ),
+        ("dscl", local_bin, Arc::new(Dscl)),
+        ("sysadminctl", local_bin, Arc::new(Sysadminctl)),
         ("defaults", usr_bin, Arc::new(defaults::Defaults)),
         ("sw_vers", usr_bin, Arc::new(sw_vers::SwVers)),
         ("fdesetup", usr_bin, Arc::new(fdesetup::Fdesetup)),

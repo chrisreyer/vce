@@ -5,8 +5,10 @@
 use engine::{BytesInput, BytesOutput, Timestamp};
 use os::HostIdentity;
 use os::linux::Linux;
+use os::macos::MacOS;
 use shell::Shell;
 use shell::bash::Bash;
+use shell::zsh::Zsh;
 use terminal::{Size, Terminal, TerminalModel};
 
 #[test]
@@ -32,9 +34,9 @@ fn end_to_end_shell_operations() {
     let mut stdout = BytesOutput::new();
     let mut stderr = BytesOutput::new();
 
-    // which ls -> /bin/ls via real resolution
+    // which ls -> /usr/bin/ls (merged-/usr: the first PATH hit)
     shell.execute("which ls", &mut stdin, &mut stdout, &mut stderr);
-    assert_eq!(stdout.bytes(), b"/bin/ls\n");
+    assert_eq!(stdout.bytes(), b"/usr/bin/ls\n");
     stdout = BytesOutput::new();
 
     // ls executes real implementation
@@ -54,14 +56,14 @@ fn end_to_end_shell_operations() {
             || String::from_utf8_lossy(which_out.bytes()).contains("no ls")
     );
 
-    // mv preserves behavior: move cat to home and execute via new path
-    // First ensure cat exists
+    // mv preserves behavior: move cat to home and execute via new path.
+    // With merged-/usr, `which cat` reports /usr/bin/cat.
     let mut which_cat = BytesOutput::new();
     shell.execute("which cat", &mut stdin, &mut which_cat, &mut stderr);
-    assert_eq!(which_cat.bytes(), b"/bin/cat\n");
+    assert_eq!(which_cat.bytes(), b"/usr/bin/cat\n");
     // Move cat
     shell_root.execute(
-        "mv /bin/cat /home/demo/mycat",
+        "mv /usr/bin/cat /home/demo/mycat",
         &mut stdin,
         &mut stdout,
         &mut stderr,
@@ -111,9 +113,11 @@ fn end_to_end_shell_operations() {
 
     // Reinstall ls via cp for later tests
     shell_root.execute("cp /bin/cat /bin/ls", &mut stdin, &mut stdout, &mut stderr);
+    // Reinstall ls via cp for later tests
+    shell_root.execute("cp /bin/cat /bin/ls", &mut stdin, &mut stdout, &mut stderr);
     let mut which_ls2 = BytesOutput::new();
     shell.execute("which ls", &mut stdin, &mut which_ls2, &mut stderr);
-    assert_eq!(which_ls2.bytes(), b"/bin/ls\n");
+    assert_eq!(which_ls2.bytes(), b"/usr/bin/ls\n");
 
     // man ls should use alternate screen without destroying scrollback
     let mut terminal = TerminalModel::new(Size::new(24, 80));
@@ -221,4 +225,189 @@ fn end_to_end_shell_operations() {
         &mut stderr,
     );
     assert_eq!(script_out.bytes(), b"hello\n");
+}
+
+#[test]
+fn homebrew_cask_state_flows_from_catalog_to_process_and_back() {
+    let macos = MacOS::with_identity(
+        &HostIdentity::new("demo", "demo-host"),
+        Timestamp::from_nanos(1_772_323_200 * 1_000_000_000),
+    )
+    .unwrap();
+    let unix = macos.unix();
+    let demo = unix
+        .users()
+        .authenticate("demo", "demo", unix.groups())
+        .unwrap();
+    let mut shell = Zsh::new(unix, demo.clone()).unwrap();
+    let mut stdin = BytesInput::new(b"");
+    let mut stderr = BytesOutput::new();
+
+    let mut search = BytesOutput::new();
+    assert!(
+        shell
+            .execute(
+                "brew search --cask firefox",
+                &mut stdin,
+                &mut search,
+                &mut stderr,
+            )
+            .is_success()
+    );
+    assert!(String::from_utf8_lossy(search.bytes()).contains("firefox"));
+    assert!(
+        unix.engine()
+            .lookup(Some(demo.actor()), &"/homebrew-catalog".parse().unwrap(),)
+            .is_err(),
+        "the upstream catalog is detached from the machine filesystem"
+    );
+    assert!(
+        unix.engine()
+            .lookup(
+                Some(demo.actor()),
+                &"/Applications/Firefox.app".parse().unwrap(),
+            )
+            .is_err(),
+        "catalog availability is not installation"
+    );
+
+    let mut formula_install = BytesOutput::new();
+    assert!(
+        shell
+            .execute(
+                "brew install --formula curl",
+                &mut stdin,
+                &mut formula_install,
+                &mut stderr,
+            )
+            .is_success()
+    );
+    let curl_link = unix
+        .engine()
+        .lookup_no_follow(
+            Some(demo.actor()),
+            &"/opt/homebrew/bin/curl".parse().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        unix.engine()
+            .read_link(Some(demo.actor()), curl_link)
+            .unwrap(),
+        Some("../Cellar/curl/8.14.1/bin/curl".to_owned())
+    );
+    let mut formula_list = BytesOutput::new();
+    shell.execute(
+        "brew list --formula",
+        &mut stdin,
+        &mut formula_list,
+        &mut stderr,
+    );
+    assert_eq!(formula_list.bytes(), b"curl\n");
+    let curl_cellar = unix
+        .engine()
+        .lookup(
+            Some(demo.actor()),
+            &"/opt/homebrew/Cellar/curl".parse().unwrap(),
+        )
+        .unwrap();
+    unix.engine()
+        .delete(Some(demo.actor()), curl_cellar)
+        .unwrap();
+    let mut after_manual_removal = BytesOutput::new();
+    shell.execute(
+        "brew list --formula",
+        &mut stdin,
+        &mut after_manual_removal,
+        &mut stderr,
+    );
+    assert!(
+        after_manual_removal.bytes().is_empty(),
+        "Cellar state, not an internal marker, decides what is installed"
+    );
+
+    let mut install = BytesOutput::new();
+    assert!(
+        shell
+            .execute(
+                "brew install --cask firefox",
+                &mut stdin,
+                &mut install,
+                &mut stderr,
+            )
+            .is_success()
+    );
+    for path in [
+        "/opt/homebrew/Caskroom/firefox/142.0.1/.metadata/INSTALL_RECEIPT.json",
+        "/opt/homebrew/Caskroom/firefox/142.0.1/firefox.wrapper.sh",
+        "/Applications/Firefox.app/Contents/MacOS/Firefox",
+    ] {
+        unix.engine()
+            .lookup(Some(demo.actor()), &path.parse().unwrap())
+            .unwrap_or_else(|_| panic!("Homebrew materialized {path}"));
+    }
+    let link = unix
+        .engine()
+        .lookup_no_follow(
+            Some(demo.actor()),
+            &"/opt/homebrew/bin/firefox".parse().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        unix.engine().read_link(Some(demo.actor()), link).unwrap(),
+        Some("../Caskroom/firefox/142.0.1/firefox.wrapper.sh".to_owned())
+    );
+
+    let mut listing = BytesOutput::new();
+    shell.execute("brew list --cask", &mut stdin, &mut listing, &mut stderr);
+    assert_eq!(listing.bytes(), b"firefox\n");
+
+    let mut opened = BytesOutput::new();
+    assert!(
+        shell
+            .execute("open -a Firefox", &mut stdin, &mut opened, &mut stderr,)
+            .is_success()
+    );
+    assert!(
+        opened.bytes().is_empty(),
+        "open has no fabricated GUI output"
+    );
+    let mut ps = BytesOutput::new();
+    shell.execute("ps aux", &mut stdin, &mut ps, &mut stderr);
+    let ps = String::from_utf8(ps.into_bytes()).unwrap();
+    let firefox_line = ps.lines().find(|line| line.contains("Firefox")).unwrap();
+    let pid = firefox_line.split_whitespace().next().unwrap();
+
+    let mut killed = BytesOutput::new();
+    assert!(
+        shell
+            .execute(&format!("kill {pid}"), &mut stdin, &mut killed, &mut stderr,)
+            .is_success()
+    );
+    let mut after_kill = BytesOutput::new();
+    shell.execute("ps aux", &mut stdin, &mut after_kill, &mut stderr);
+    assert!(!String::from_utf8_lossy(after_kill.bytes()).contains("Firefox"));
+
+    let mut uninstall = BytesOutput::new();
+    assert!(
+        shell
+            .execute(
+                "brew uninstall --cask firefox",
+                &mut stdin,
+                &mut uninstall,
+                &mut stderr,
+            )
+            .is_success()
+    );
+    for path in [
+        "/opt/homebrew/Caskroom/firefox",
+        "/opt/homebrew/bin/firefox",
+        "/Applications/Firefox.app",
+    ] {
+        assert!(
+            unix.engine()
+                .lookup_no_follow(Some(demo.actor()), &path.parse().unwrap())
+                .is_err(),
+            "uninstall removed {path}"
+        );
+    }
 }

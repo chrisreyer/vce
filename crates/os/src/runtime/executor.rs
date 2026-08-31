@@ -1,6 +1,6 @@
 //! The command runtime: launches, job table, and process state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,6 +94,15 @@ pub trait Launcher {
 
     /// Returns the behavior bound to an object, if any.
     fn binding(&self, object: ObjectId) -> Option<std::sync::Arc<dyn crate::runtime::Command>>;
+
+    /// Leaves the currently executing process alive after its command
+    /// returns.
+    ///
+    /// GUI launchers use this for applications whose user-visible launch
+    /// command returns while the application remains in the process table.
+    /// The process has no synthetic completion deadline; it stays running
+    /// until an OS operation such as `kill` terminates it.
+    fn retain_current_process(&mut self);
 }
 
 /// A recorded job: the runtime's table of launched invocations.
@@ -140,6 +149,8 @@ pub struct CommandRuntime<'os> {
     /// The pid of the invocation currently executing on this runtime, so
     /// nested launches (for example `sudo`, `env`) record the real parent.
     current_pid: Option<u32>,
+    /// Pids whose command behavior requested an open-ended lifetime.
+    retained_processes: BTreeSet<u32>,
 }
 
 impl<'os> CommandRuntime<'os> {
@@ -156,6 +167,7 @@ impl<'os> CommandRuntime<'os> {
             bindings,
             jobs: BTreeMap::new(),
             current_pid: None,
+            retained_processes: BTreeSet::new(),
         })
     }
 
@@ -581,11 +593,15 @@ impl<'os> CommandRuntime<'os> {
             Ok(status) => (ProcessState::Completed, Some(status)),
             Err(_) => (ProcessState::Completed, Some(ExitStatus::FAILURE)),
         };
-        if let Some(job) = self.jobs.get_mut(&pid) {
+        let retained = self.retained_processes.remove(&pid);
+        if !retained && let Some(job) = self.jobs.get_mut(&pid) {
             job.exit_status = exit_status;
             job.completion_at = finished_at;
         }
-        if background {
+        if retained {
+            // The launch action completed successfully, but the launched
+            // application itself remains live until explicitly terminated.
+        } else if background {
             if let Some(job) = self.jobs.get_mut(&pid) {
                 job.state = ProcessState::Running;
             }
@@ -601,7 +617,10 @@ impl<'os> CommandRuntime<'os> {
         } else if let Err(error) = self.finalize_process_object(process, state, exit_status) {
             return (Err(error), terminal);
         }
-        if !background && let Some(job) = self.jobs.get_mut(&pid) {
+        if !retained
+            && !background
+            && let Some(job) = self.jobs.get_mut(&pid)
+        {
             job.state = state;
         }
         (Ok(exit_status.unwrap_or(ExitStatus::FAILURE)), terminal)
@@ -708,6 +727,12 @@ impl<'os> Launcher for CommandRuntime<'os> {
             .expect("bindings lock poisoned")
             .get(&object)
             .cloned()
+    }
+
+    fn retain_current_process(&mut self) {
+        if let Some(pid) = self.current_pid {
+            self.retained_processes.insert(pid);
+        }
     }
 }
 

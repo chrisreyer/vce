@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The VCE application: a playable virtual machine with an interactive terminal"
+description = "A stateful virtual OS engine with an embeddable machine and shell API"
 
 [[bin]]
 name = "vce"

@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(status, ExitStatus::SUCCESS);
         assert_eq!(out, b"ll: aliased to ls -l\n");
         let (_, out, _) = run(&mut shell, "where echo");
-        assert_eq!(out, b"echo: shell built-in command\n/bin/echo\n");
+        assert_eq!(out, b"echo: shell built-in command\n/usr/bin/echo\n");
         let (status, _, err) = run(&mut shell, "where foobar");
         assert_eq!(status, ExitStatus::FAILURE);
         assert_eq!(err, b"foobar not found\n");
@@ -501,7 +501,7 @@ mod tests {
         let (_, out, _) = run(&mut shell, "which cd");
         assert_eq!(out, b"cd: shell built-in command\n");
         let (_, out, _) = run(&mut shell, "which ls");
-        assert_eq!(out, b"/bin/ls\n");
+        assert_eq!(out, b"/usr/bin/ls\n");
     }
 
     #[test]

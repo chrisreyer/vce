@@ -125,9 +125,6 @@ impl Command for UserAdd {
         // Re-render /etc files to reflect the new user.
         crate::unix::bootstrap::rerender_etc(context.os)?;
 
-        let _ = context
-            .stdout
-            .write(format!("useradd: added {username}\n").as_bytes());
         Ok(ExitStatus::SUCCESS)
     }
 }

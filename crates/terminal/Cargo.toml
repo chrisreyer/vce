@@ -1,9 +1,13 @@
 [package]
 name = "terminal"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
 description = "VCE Terminal layer: reference implementation of the engine's terminal interface (screen, ANSI parsing, key events)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 engine = { path = "../engine" }
+
+[lints]
+workspace = true

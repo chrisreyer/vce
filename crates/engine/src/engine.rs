@@ -539,13 +539,21 @@ impl Engine {
         name: Name,
         target: String,
     ) -> Result<ObjectId, Error> {
-        self.create(
-            actor,
-            parent,
-            name,
-            ObjectKind::Symlink { target },
-            CreateOptions::default(),
-        )
+        self.create_symlink_with_options(actor, parent, name, target, CreateOptions::default())
+    }
+
+    /// Creates a symbolic link with its owner and authorization data applied
+    /// atomically, like [`Self::create_file_with_options`] and
+    /// [`Self::create_directory_with_options`].
+    pub fn create_symlink_with_options(
+        &self,
+        actor: Option<ActorId>,
+        parent: ObjectId,
+        name: Name,
+        target: String,
+        options: CreateOptions,
+    ) -> Result<ObjectId, Error> {
+        self.create(actor, parent, name, ObjectKind::Symlink { target }, options)
     }
 
     /// Returns the target text of a symbolic link.

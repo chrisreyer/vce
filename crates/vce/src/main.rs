@@ -18,26 +18,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine::Timestamp;
 use os::HostIdentity;
-use os::linux::Linux;
-use os::macos::MacOS;
-use os::windows::Windows;
-use os::{OsError, UnixFlavor};
-use vce::Session;
-
-/// Which virtual OS to boot.
-enum OsChoice {
-    /// The Linux (Ubuntu-flavored) OS.
-    Linux,
-    /// The macOS OS.
-    MacOS,
-    /// The Windows foundation.
-    Windows,
-}
+use vce::{Machine, OsKind, Session};
 
 /// The supported command-line flags.
 struct Options {
     /// The OS to boot.
-    os: OsChoice,
+    os: OsKind,
     /// The shell to boot into; `None` follows the user's `$SHELL`.
     shell: Option<vce::ShellChoice>,
     /// The standard user name (on Unix the password is the same as the
@@ -67,130 +53,32 @@ fn main() {
         None => HostIdentity::from_host(),
     };
 
-    match options.os {
-        OsChoice::Linux => run_unix(
-            Linux::with_identity(&identity, options.boot_time),
-            &identity,
-            options.shell,
-        ),
-        OsChoice::MacOS => run_unix(
-            MacOS::with_identity(&identity, options.boot_time),
-            &identity,
-            options.shell,
-        ),
-        OsChoice::Windows => run_windows(
-            Windows::with_identity(&identity, options.boot_time),
-            &identity,
-            options.shell,
-            options.password,
-        ),
-    }
-}
-
-/// Boots Windows, authenticates, and runs the session (PowerShell by
-/// default, cmd with `--shell cmd`).
-fn run_windows(
-    booted: Result<Windows, OsError>,
-    identity: &HostIdentity,
-    requested_shell: Option<vce::ShellChoice>,
-    password: Option<String>,
-) -> ! {
-    let windows = match booted {
-        Ok(windows) => windows,
+    let machine = match Machine::builder(options.os)
+        .username(identity.username())
+        .hostname(identity.hostname())
+        .boot_time(options.boot_time)
+        .build()
+    {
+        Ok(machine) => machine,
         Err(error) => {
             eprintln!("boot failed: {error}");
             std::process::exit(1);
         }
     };
-    let user_name = identity.username().to_owned();
     let interactive = std::io::stdin().is_terminal();
-    let actor = if interactive && password.is_none() {
-        // Display-manager login for Windows too, like Unix: banner + box
-        // + hint. Empty-password accounts still show the screen and accept
-        // an empty submission, like a real fresh install's click-to-logon.
-        match vce::login_screen::run_windows(
-            &windows,
-            &os::OperatingSystem::display_name(&windows),
-            identity.hostname(),
-            &user_name,
-        ) {
-            Ok(actor) => actor,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-        }
+    let session = if interactive && options.password.is_none() {
+        machine.interactive_session(options.shell)
     } else {
-        match vce::login_windows(&windows, &user_name, password.as_deref(), interactive) {
-            Ok(actor) => actor,
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
+        let password = options
+            .password
+            .as_deref()
+            .unwrap_or_else(|| machine.default_user());
+        machine.login(machine.default_user(), password, options.shell)
     };
-    let session = match Session::windows(
-        &windows,
-        actor,
-        requested_shell.unwrap_or_else(Session::default_windows_choice),
-    ) {
+    let session = match session {
         Ok(session) => session,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(1);
-        }
-    };
-    run_session(session);
-}
-
-/// Boots a Unix-flavored OS, logs in, and runs the session.
-fn run_unix(
-    booted: Result<impl UnixFlavor, OsError>,
-    identity: &HostIdentity,
-    requested_shell: Option<vce::ShellChoice>,
-) -> ! {
-    let unix = match booted {
-        Ok(unix) => unix,
         Err(error) => {
-            eprintln!("boot failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let user_name = identity.username().to_owned();
-    let interactive = std::io::stdin().is_terminal();
-    let credentials = if interactive {
-        // The display-manager login: banner, account, password box, hint on
-        // failure. Attempts land in the wtmp/btmp records either way.
-        match vce::login_screen::run(
-            unix.unix(),
-            &os::OperatingSystem::display_name(&unix),
-            identity.hostname(),
-            &user_name,
-        ) {
-            Ok(credentials) => credentials,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        match vce::login(unix.unix(), &user_name) {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                eprintln!("login failed: {error}");
-                std::process::exit(1);
-            }
-        }
-    };
-
-    // The shell defaults to the user's login shell (the OS declares it per
-    // account: `/bin/zsh` on macOS, `/bin/bash` on Linux), overridable with
-    // `--shell`.
-    let choice = requested_shell.unwrap_or_else(|| Session::default_choice(&credentials));
-    let session = match Session::unix(unix.unix(), credentials, choice) {
-        Ok(session) => session,
-        Err(message) => {
-            eprintln!("{message}");
+            eprintln!("login failed: {error}");
             std::process::exit(1);
         }
     };
@@ -210,7 +98,7 @@ fn run_session<'os>(session: Session<'os>) -> ! {
 
 /// Parses command-line flags.
 fn parse_args(args: Vec<String>) -> Result<Options, String> {
-    let mut os_choice = OsChoice::Linux;
+    let mut os_choice = OsKind::Linux;
     let mut shell = None;
     let mut user = None;
     let mut password = None;
@@ -223,9 +111,9 @@ fn parse_args(args: Vec<String>) -> Result<Options, String> {
                     .get(index)
                     .ok_or_else(|| "missing value for --os".to_owned())?;
                 os_choice = match value.as_str() {
-                    "linux" => OsChoice::Linux,
-                    "macos" => OsChoice::MacOS,
-                    "windows" => OsChoice::Windows,
+                    "linux" => OsKind::Linux,
+                    "macos" => OsKind::MacOS,
+                    "windows" => OsKind::Windows,
                     other => {
                         return Err(format!("unknown OS '{other}' (linux, macos, windows)"));
                     }

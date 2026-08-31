@@ -1,9 +1,10 @@
 [package]
 name = "shell"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
 description = "VCE Shell layer: command language, builtins, execution coordination"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 brush-parser = "=0.2.20"

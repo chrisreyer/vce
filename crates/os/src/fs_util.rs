@@ -16,13 +16,13 @@ pub const DEV_NULL: &str = "/dev/null";
 /// The standard attributes of a system file: root-owned, world-readable.
 ///
 /// This is the statement of that policy for the boot layout; every
-/// OS-side writer that needs different attributes ([`Self::root_file_options_with_mode`])
-/// or writes through [`Self::write_root_file`] names the policy directly.
+/// OS-side writer that needs different attributes ([`root_file_options_with_mode`])
+/// or writes through [`write_root_file`] names the policy directly.
 pub fn root_file_options() -> CreateOptions {
     root_file_options_with_mode(FileMode::FILE_644)
 }
 
-/// [`Self::root_file_options`] with an explicit mode.
+/// [`root_file_options`] with an explicit mode.
 pub fn root_file_options_with_mode(mode: FileMode) -> CreateOptions {
     CreateOptions {
         owner: Some(crate::unix::user::UserId::ROOT.actor_id()),
@@ -50,7 +50,7 @@ pub fn write_root_file(
     write_root_file_with_mode(engine, actor, path, content, FileMode::FILE_644)
 }
 
-/// [`Self::write_root_file`] with an explicit mode, for the rare system
+/// [`write_root_file`] with an explicit mode, for the rare system
 /// file whose real counterpart is not world-readable (an executable
 /// planted script, a private key).
 pub fn write_root_file_with_mode(
@@ -124,6 +124,23 @@ pub(crate) fn ensure_directory_chain(
         match engine.lookup(actor, &current_path) {
             Ok(object) => current = object,
             Err(engine::Error::PathNotFound(_)) | Err(engine::Error::ObjectNotFound(_)) => {
+                if std::env::var_os("VCE_DEBUG_MKDIR").is_some() {
+                    let mut names = Vec::new();
+                    for child in engine.children(actor, current).unwrap_or_default() {
+                        if let Ok(m) = engine.metadata(actor, child) {
+                            names.push(m.name().as_str().to_owned());
+                        }
+                    }
+                    let link_probe = engine.lookup_no_follow(
+                        actor,
+                        &format!("{current_path}")
+                            .parse()
+                            .unwrap_or(VirtualPath::root()),
+                    );
+                    eprintln!(
+                        "DBG mkdir {segment} under {current:?} for {current_path}; siblings={names:?}; no_follow={link_probe:?}"
+                    );
+                }
                 current =
                     engine.create_directory_with_options(actor, current, name, options.clone())?;
             }

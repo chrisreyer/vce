@@ -1,8 +1,8 @@
 //! Firewall state, stored where the real tools keep it.
 //!
-//! On Linux, `ufw`'s entire world is two files: `/etc/ufw/ufw.conf`
-//! (carrying `ENABLED=yes|no`) and `/etc/ufw/user.rules` (one
-//! `### tuple ###` line per rule). There is no separate firewall object:
+//! On Linux, `ufw`'s user-visible policy lives in `/etc/ufw/ufw.conf` and
+//! the generated IPv4/IPv6 restore files (`user.rules`, `user6.rules`).
+//! There is no separate firewall object:
 //! [`UfwState`] reads and writes those files through the Engine, so the
 //! truth a player can inspect — `cat /etc/ufw/ufw.conf`, a hand-edited
 //! rule — is the same truth `ufw status` reports.
@@ -20,6 +20,9 @@ pub const UFW_CONF: &str = "/etc/ufw/ufw.conf";
 
 /// The ufw rules file.
 pub const UFW_USER_RULES: &str = "/etc/ufw/user.rules";
+
+/// The ufw IPv6 rules file.
+pub const UFW_USER6_RULES: &str = "/etc/ufw/user6.rules";
 
 /// A firewall rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,16 +42,50 @@ pub struct Rule {
 impl Rule {
     /// Renders the rule as one ufw tuple line, the form real `ufw` writes
     /// into `user.rules`.
-    fn tuple_line(&self) -> String {
+    fn tuple_line(&self, ipv6: bool) -> String {
         let direction = if self.direction.is_empty() {
             "in"
         } else {
             &self.direction
         };
+        let address = if ipv6 { "::/0" } else { "0.0.0.0/0" };
         format!(
-            "### tuple ### {} {} {} 0.0.0.0/0 any 0.0.0.0/0 {}\n",
-            self.action, self.protocol, self.port, direction
+            "### tuple ### {} {} {} {address} any {address} {direction}\n",
+            self.action.to_ascii_lowercase(),
+            self.protocol,
+            self.port,
         )
+    }
+
+    /// Renders the iptables-restore rule generated from this tuple.
+    fn restore_lines(&self, ipv6: bool) -> String {
+        let prefix = if ipv6 { "ufw6" } else { "ufw" };
+        let chain = match self.direction.as_str() {
+            "out" => "output",
+            "fwd" | "forward" => "forward",
+            _ => "input",
+        };
+        let target = match self.action.to_ascii_lowercase().as_str() {
+            "allow" => "ACCEPT",
+            "deny" => "DROP",
+            "reject" => "REJECT",
+            _ => "DROP",
+        };
+        let protocol = self.protocol.as_str();
+        let protocols: &[&str] = if protocol.eq_ignore_ascii_case("any") {
+            &["tcp", "udp"]
+        } else {
+            std::slice::from_ref(&protocol)
+        };
+        protocols
+            .iter()
+            .map(|protocol| {
+                format!(
+                    "-A {prefix}-user-{chain} -p {protocol} --dport {} -j {target}\n",
+                    self.port
+                )
+            })
+            .collect()
     }
 
     /// Parses one `### tuple ###` line:
@@ -61,7 +98,7 @@ impl Rule {
         }
         let port = fields[5].parse::<u16>().ok()?;
         Some(Rule {
-            action: fields[3].to_owned(),
+            action: fields[3].to_ascii_lowercase(),
             protocol: fields[4].to_owned(),
             port,
             name: String::new(),
@@ -147,15 +184,14 @@ impl<'a> UfwState<'a> {
             .collect())
     }
 
-    /// Appends a rule as a tuple line. `ufw` rules are unnamed; a name on
-    /// the incoming rule is preserved only in memory and never written.
+    /// Adds a rule and regenerates both restore files. `ufw` rules are
+    /// unnamed; a name on the incoming rule is not written.
     pub fn add_rule(&self, actor: Option<ActorId>, rule: &Rule) -> Result<(), OsError> {
-        let mut text = read_text(self.engine, actor, UFW_USER_RULES)?;
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&rule.tuple_line());
-        write_text(self.engine, actor, UFW_USER_RULES, &text)
+        let mut rules = self.rules(actor)?;
+        let mut rule = rule.clone();
+        rule.action.make_ascii_lowercase();
+        rules.push(rule);
+        write_rules(self.engine, actor, &rules)
     }
 
     /// Removes the rule matching a port and protocol, if any.
@@ -165,26 +201,66 @@ impl<'a> UfwState<'a> {
         port: u16,
         protocol: &str,
     ) -> Result<bool, OsError> {
-        let text = read_text(self.engine, actor, UFW_USER_RULES)?;
-        let mut removed = false;
-        let kept: Vec<&str> = text
-            .lines()
-            .filter(|line| match Rule::parse_tuple(line) {
-                Some(rule) => {
-                    let matches = rule.port == port && rule.protocol.eq_ignore_ascii_case(protocol);
-                    removed |= matches;
-                    !matches
-                }
-                None => true,
-            })
-            .collect();
+        let mut rules = self.rules(actor)?;
+        let original_len = rules.len();
+        rules.retain(|rule| !(rule.port == port && rule.protocol.eq_ignore_ascii_case(protocol)));
+        let removed = rules.len() != original_len;
         if removed {
-            let mut out = kept.join("\n");
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            write_text(self.engine, actor, UFW_USER_RULES, &out)?;
+            write_rules(self.engine, actor, &rules)?;
         }
         Ok(removed)
     }
+}
+
+/// Regenerates the IPv4 and IPv6 user-rule files from their tuple records.
+fn write_rules(engine: &Engine, actor: Option<ActorId>, rules: &[Rule]) -> Result<(), OsError> {
+    write_text(engine, actor, UFW_USER_RULES, &render_rules(rules, false))?;
+    write_text(engine, actor, UFW_USER6_RULES, &render_rules(rules, true))
+}
+
+/// Renders the iptables-restore file shape generated by UFW.
+fn render_rules(rules: &[Rule], ipv6: bool) -> String {
+    let prefix = if ipv6 { "ufw6" } else { "ufw" };
+    let mut output = format!(
+        "*filter\n\
+:{prefix}-user-input - [0:0]\n\
+:{prefix}-user-output - [0:0]\n\
+:{prefix}-user-forward - [0:0]\n\
+:{prefix}-before-logging-input - [0:0]\n\
+:{prefix}-before-logging-output - [0:0]\n\
+:{prefix}-before-logging-forward - [0:0]\n\
+:{prefix}-user-logging-input - [0:0]\n\
+:{prefix}-user-logging-output - [0:0]\n\
+:{prefix}-user-logging-forward - [0:0]\n\
+:{prefix}-after-logging-input - [0:0]\n\
+:{prefix}-after-logging-output - [0:0]\n\
+:{prefix}-after-logging-forward - [0:0]\n\
+:{prefix}-logging-deny - [0:0]\n\
+:{prefix}-logging-allow - [0:0]\n\
+:{prefix}-user-limit - [0:0]\n\
+:{prefix}-user-limit-accept - [0:0]\n\
+### RULES ###\n"
+    );
+    for rule in rules {
+        output.push('\n');
+        output.push_str(&rule.tuple_line(ipv6));
+        output.push_str(&rule.restore_lines(ipv6));
+    }
+    output.push_str(&format!(
+        "\n### END RULES ###\n\n\
+### LOGGING ###\n\
+-A {prefix}-after-logging-input -j LOG --log-prefix \"[UFW BLOCK] \" -m limit --limit 3/min --limit-burst 10\n\
+-A {prefix}-after-logging-forward -j LOG --log-prefix \"[UFW BLOCK] \" -m limit --limit 3/min --limit-burst 10\n\
+-A {prefix}-logging-deny -m conntrack --ctstate INVALID -j RETURN -m limit --limit 3/min --limit-burst 10\n\
+-A {prefix}-logging-deny -j LOG --log-prefix \"[UFW BLOCK] \" -m limit --limit 3/min --limit-burst 10\n\
+-A {prefix}-logging-allow -j LOG --log-prefix \"[UFW ALLOW] \" -m limit --limit 3/min --limit-burst 10\n\
+### END LOGGING ###\n\n\
+### RATE LIMITING ###\n\
+-A {prefix}-user-limit -m limit --limit 3/minute -j LOG --log-prefix \"[UFW LIMIT BLOCK] \"\n\
+-A {prefix}-user-limit -j REJECT\n\
+-A {prefix}-user-limit-accept -j ACCEPT\n\
+### END RATE LIMITING ###\n\
+COMMIT\n"
+    ));
+    output
 }

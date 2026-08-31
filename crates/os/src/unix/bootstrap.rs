@@ -127,13 +127,13 @@ impl Entry {
 
     /// Declares a symbolic link: a pointer to another path, created
     /// exactly as written (the target need not exist yet, like `ln -s`).
-    pub fn symlink(path: &str, target: &str) -> Self {
+    pub fn symlink(path: &str, target: &str, owner: &str, group: &str) -> Self {
         Self {
             path: path.to_owned(),
             kind: EntryKind::Symlink,
             mode: FileMode::new(0o777),
-            owner: "root".to_owned(),
-            group: "wheel".to_owned(),
+            owner: owner.to_owned(),
+            group: group.to_owned(),
             content: Some(Cow::Owned(target.to_owned())),
         }
     }

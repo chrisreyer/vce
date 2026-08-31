@@ -6,7 +6,7 @@
 //! protocol, action, and direction as values. `netsh advfirewall` and
 //! `reg query` read and mutate the same facts.
 //!
-//! The rule shape is the shared [`Rule`](crate::firewall::Rule) used by
+//! The rule shape is the shared [`Rule`] used by
 //! both OS families.
 
 use crate::OsError;

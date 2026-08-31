@@ -273,11 +273,11 @@ impl<'os> PowerShell<'os> {
         if let Some(status) =
             self.try_builtin(&resolved, &argv, effective_stdin, effective_stdout, stderr)
         {
-            if let Some((path, append)) = stdout_redirect {
-                if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
-                    let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
-                    return ExitStatus::FAILURE;
-                }
+            if let Some((path, append)) = stdout_redirect
+                && let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append)
+            {
+                let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
+                return ExitStatus::FAILURE;
             }
             return status;
         }
@@ -302,11 +302,11 @@ impl<'os> PowerShell<'os> {
                 ExitStatus::NOT_FOUND
             }
         };
-        if let Some((path, append)) = stdout_redirect {
-            if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
-                let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
-                return ExitStatus::FAILURE;
-            }
+        if let Some((path, append)) = stdout_redirect
+            && let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append)
+        {
+            let _ = stderr.write(format!("{command}: {error}\n").as_bytes());
+            return ExitStatus::FAILURE;
         }
         status
     }

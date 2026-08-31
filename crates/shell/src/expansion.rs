@@ -1,6 +1,6 @@
 //! Word expansion in the session.
 //!
-//! Expansion runs inside [`ShellCore`], because parameter operators and
+//! Expansion runs inside [`crate::core::ShellCore`], because parameter operators and
 //! command substitution need the session: `$(...)` and backticks execute
 //! the inner command through this shell and capture its output, and
 //! `${VAR:=word}` mutates the session environment. Quoting semantics
@@ -20,6 +20,18 @@ impl<'os> ShellCore<'os> {
     /// Expands a word with quoting semantics, discarding the glob marker.
     pub fn expand_word(&mut self, raw: &str) -> String {
         self.expand_word_with_glob(raw).0
+    }
+
+    /// Expands a word and splits it into fields on the default IFS
+    /// characters (space, tab, newline), as unquoted expansions are in
+    /// real shells: `v="a b"; ls $v` passes two arguments. Characters
+    /// from quoted sections never split.
+    ///
+    /// An empty expansion yields no fields; the caller decides whether an
+    /// empty argument is meaningful.
+    pub fn expand_word_fields(&mut self, raw: &str) -> Vec<String> {
+        let (text, splittable, _glob) = self.expand_word_masked(raw);
+        split_fields(&text, &splittable)
     }
 
     /// Expands a word with quoting semantics, reporting whether it contains
@@ -110,6 +122,122 @@ impl<'os> ShellCore<'os> {
             at_start = false;
         }
         (result, glob)
+    }
+
+    /// The masked expansion behind field splitting: returns the expanded
+    /// text, a per-character flag marking which characters came from
+    /// *unquoted* parameter or command substitutions (the only positions
+    /// where IFS field splitting may occur), and whether the word carries
+    /// unquoted glob characters.
+    #[allow(clippy::same_item_push)]
+    fn expand_word_masked(&mut self, raw: &str) -> (String, Vec<bool>, bool) {
+        let mut result = String::new();
+        let mut mask: Vec<bool> = Vec::new();
+        let mut glob = false;
+        let mut index = 0;
+        let mut at_start = true;
+        let chars: Vec<char> = raw.chars().collect();
+        while index < chars.len() {
+            match chars[index] {
+                '\'' => {
+                    index += 1;
+                    while index < chars.len() && chars[index] != '\'' {
+                        result.push(chars[index]);
+                        mask.push(false);
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                '"' => {
+                    index += 1;
+                    while index < chars.len() && chars[index] != '"' {
+                        if chars[index] == '\\'
+                            && index + 1 < chars.len()
+                            && matches!(chars[index + 1], '$' | '`' | '"' | '\\')
+                        {
+                            result.push(chars[index + 1]);
+                            mask.push(false);
+                            index += 2;
+                        } else if chars[index] == '$'
+                            && let Some((value, consumed)) = self.expand_parameter(&chars[index..])
+                        {
+                            result.push_str(&value);
+                            for _ in value.chars() {
+                                mask.push(false);
+                            }
+                            index += consumed;
+                        } else if chars[index] == '`'
+                            && let Some((value, consumed)) =
+                                self.backtick_substitution(&chars, index)
+                        {
+                            result.push_str(&value);
+                            for _ in value.chars() {
+                                mask.push(false);
+                            }
+                            index += consumed;
+                        } else {
+                            result.push(chars[index]);
+                            mask.push(false);
+                            index += 1;
+                        }
+                    }
+                    index += 1;
+                }
+                '\\' if index + 1 < chars.len() => {
+                    result.push(chars[index + 1]);
+                    mask.push(false);
+                    index += 2;
+                }
+                '~' if at_start && (index + 1 == chars.len() || chars[index + 1] == '/') => {
+                    let home = self.environment().get("HOME").unwrap_or("/").to_owned();
+                    result.push_str(&home);
+                    for _ in home.chars() {
+                        mask.push(false);
+                    }
+                    index += 1;
+                }
+                '$' => {
+                    let mut value_text = String::new();
+                    if let Some((value, consumed)) = self.expand_parameter(&chars[index..]) {
+                        for ch in value.chars() {
+                            value_text.push(ch);
+                            mask.push(true);
+                        }
+                        index += consumed;
+                    } else {
+                        value_text.push(chars[index]);
+                        mask.push(false);
+                        index += 1;
+                    }
+                    result.push_str(&value_text);
+                }
+                '`' => {
+                    if let Some((value, consumed)) = self.backtick_substitution(&chars, index) {
+                        for ch in value.chars() {
+                            result.push(ch);
+                            mask.push(true);
+                        }
+                        index += consumed;
+                    } else {
+                        result.push(chars[index]);
+                        mask.push(false);
+                        index += 1;
+                    }
+                }
+                '*' | '?' | '[' | ']' => {
+                    glob = true;
+                    result.push(chars[index]);
+                    index += 1;
+                }
+                ch => {
+                    result.push(ch);
+                    mask.push(false);
+                    index += 1;
+                }
+            }
+            at_start = false;
+        }
+        (result, mask, glob)
     }
 
     /// `$((...))` arithmetic expansion: finds the balanced closing `))`,
@@ -497,7 +625,7 @@ fn pow(base: i64, exponent: u32) -> Option<i64> {
     match base {
         0 => Some(if exponent == 0 { 1 } else { 0 }),
         1 => Some(1),
-        -1 => Some(if exponent % 2 == 0 { 1 } else { -1 }),
+        -1 => Some(if exponent.is_multiple_of(2) { 1 } else { -1 }),
         base => base.checked_pow(exponent),
     }
 }
@@ -640,8 +768,8 @@ impl CharacterClass {
     }
 }
 
-#[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
     use super::glob_match;
 
     #[test]
@@ -678,4 +806,30 @@ mod tests {
         // Classes compose with stars.
         assert!(glob_match("abc", "*[bc]"));
     }
+}
+
+/// Splits expanded text into fields at IFS whitespace boundaries
+/// (space, tab, newline), but only at positions the expansion marked as
+/// splittable — characters from quoted sections never separate fields.
+///
+/// Runs of splitting whitespace collapse into one boundary, and leading
+/// and trailing boundaries are dropped: `a  b` is two fields, ` a` one.
+fn split_fields(text: &str, mask: &[bool]) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        let splittable = mask.get(index).copied().unwrap_or(false);
+        if splittable && matches!(ch, ' ' | '\t' | '\n') {
+            if !current.is_empty() {
+                fields.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(*ch);
+        }
+    }
+    if !current.is_empty() {
+        fields.push(current);
+    }
+    fields
 }

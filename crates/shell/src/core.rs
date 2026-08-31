@@ -13,7 +13,7 @@
 //! the command runtime, word expansion, globbing, redirection, and
 //! resolution (alias → function → builtin → external). It is deliberately
 //! language-agnostic about *semantics*: the grammar is parsed by each shell,
-//! and builtins are dispatched through a per-shell [`ShellDialect`], so a
+//! and builtins are dispatched through a per-shell [`crate::core::ShellDialect`], so a
 //! builtin named `echo` may (and does) behave differently in Bash than in
 //! Zsh. Mechanisms the shells verified to share (for example `cd`) live
 //! here as core methods that a shell's table may delegate to; everything
@@ -1047,11 +1047,11 @@ impl<'os> ShellCore<'os> {
             }
         };
 
-        if let Some((path, append)) = stdout_redirect {
-            if let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append) {
-                let _ = stderr.write(format!("{}: {error}\n", self.dialect.name).as_bytes());
-                return (ExitStatus::FAILURE, terminal);
-            }
+        if let Some((path, append)) = stdout_redirect
+            && let Err(error) = self.write_redirect(&path, &captured.into_bytes(), append)
+        {
+            let _ = stderr.write(format!("{}: {error}\n", self.dialect.name).as_bytes());
+            return (ExitStatus::FAILURE, terminal);
         }
         (status, terminal)
     }
@@ -1285,45 +1285,45 @@ impl<'os> ShellCore<'os> {
                 }
             }
         }
-        if result.is_ok() {
-            if let Some(name) = &simple.word_or_name {
-                argv.push(name.value.clone());
-                globs.push(true);
-            }
+        if result.is_ok()
+            && let Some(name) = &simple.word_or_name
+        {
+            argv.push(name.value.clone());
+            globs.push(true);
         }
-        if result.is_ok() {
-            if let Some(suffix) = &simple.suffix {
-                for item in &suffix.0 {
-                    // Suffix assignments like `echo FOO=bar` are not
-                    // environment prefix assignments — they are regular
-                    // arguments (real shells print `FOO=bar`). Treat them
-                    // as words.
-                    if let ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, word) = item {
-                        argv.push(format!(
-                            "{}={}",
-                            assignment.name.name_string(),
-                            match &assignment.value {
-                                ast::AssignmentValue::Scalar(w) => w.value.clone(),
-                                ast::AssignmentValue::Array(_) => word.value.clone(),
-                            }
-                        ));
-                        globs.push(false);
-                        continue;
-                    }
-                    if let Err(error) = collect(
-                        item,
-                        &mut argv,
-                        &mut globs,
-                        &mut assignments,
-                        &mut stdin_redirect,
-                        &mut stdout_redirect,
-                        &mut stderr_redirect,
-                        &mut stderr_to_stdout,
-                        &mut stdout_to_stderr,
-                    ) {
-                        result = Err(error);
-                        break;
-                    }
+        if result.is_ok()
+            && let Some(suffix) = &simple.suffix
+        {
+            for item in &suffix.0 {
+                // Suffix assignments like `echo FOO=bar` are not
+                // environment prefix assignments — they are regular
+                // arguments (real shells print `FOO=bar`). Treat them
+                // as words.
+                if let ast::CommandPrefixOrSuffixItem::AssignmentWord(assignment, word) = item {
+                    argv.push(format!(
+                        "{}={}",
+                        assignment.name.name_string(),
+                        match &assignment.value {
+                            ast::AssignmentValue::Scalar(w) => w.value.clone(),
+                            ast::AssignmentValue::Array(_) => word.value.clone(),
+                        }
+                    ));
+                    globs.push(false);
+                    continue;
+                }
+                if let Err(error) = collect(
+                    item,
+                    &mut argv,
+                    &mut globs,
+                    &mut assignments,
+                    &mut stdin_redirect,
+                    &mut stdout_redirect,
+                    &mut stderr_redirect,
+                    &mut stderr_to_stdout,
+                    &mut stdout_to_stderr,
+                ) {
+                    result = Err(error);
+                    break;
                 }
             }
         }
@@ -1872,16 +1872,15 @@ impl<'os> ShellCore<'os> {
                 .engine()
                 .metadata(Some(self.credentials.actor()), object)
                 .is_ok()
+                && let Some(behavior) = self.runtime.binding(object)
             {
-                if let Some(behavior) = self.runtime.binding(object) {
-                    return Ok(CommandResolution::Found(ResolvedExecutable::Bound(
-                        Executable {
-                            object,
-                            name: name.to_owned(),
-                            behavior,
-                        },
-                    )));
-                }
+                return Ok(CommandResolution::Found(ResolvedExecutable::Bound(
+                    Executable {
+                        object,
+                        name: name.to_owned(),
+                        behavior,
+                    },
+                )));
             }
             self.hash.remove(name);
         }
@@ -1912,13 +1911,20 @@ impl<'os> ShellCore<'os> {
                 .map(|path| vec![path.to_string()])
                 .unwrap_or_default();
         }
+        // The usrmerge links make `/bin`, `/sbin`, and `/usr/bin` the same
+        // directory; one file is reported once, at its first PATH hit.
+        let mut seen: std::collections::BTreeSet<engine::ObjectId> =
+            std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for directory in self.environment.path_entries() {
-            let Ok(segment) = engine::Name::new(name) else {
-                continue;
-            };
-            let candidate = directory.join(&segment);
-            if let Some(path) = self.executable_path(&candidate) {
+            let candidate = directory.join(&engine::Name::new(name).expect("valid name"));
+            if let Some(path) = self.executable_path(&candidate)
+                && let Ok(object) = self
+                    .os
+                    .engine()
+                    .lookup(Some(self.credentials.actor()), &path)
+                && seen.insert(object)
+            {
                 found.push(path.to_string());
             }
         }
