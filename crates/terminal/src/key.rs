@@ -35,9 +35,22 @@ impl KeyEventParser {
                 break;
             }
             if self.pending[0] != 0x1b {
-                let byte = self.pending.remove(0);
-                if let Some(event) = Self::control_byte(byte) {
-                    events.push(event);
+                match decode_character(&self.pending) {
+                    CharacterDecode::Complete(character, width) => {
+                        self.pending.drain(..width);
+                        if width == 1 {
+                            if let Some(event) = Self::control_byte(character as u8) {
+                                events.push(event);
+                            }
+                        } else {
+                            events.push(KeyEvent::character(character));
+                        }
+                    }
+                    CharacterDecode::Incomplete => break,
+                    CharacterDecode::Invalid => {
+                        let byte = self.pending.remove(0);
+                        events.push(KeyEvent::character(byte as char));
+                    }
                 }
                 continue;
             }
@@ -89,15 +102,22 @@ impl KeyEventParser {
                 let function = raw[2].saturating_sub(b'P') + 1;
                 EscapeOutcome::Event(KeyEvent::special(Key::Function(function)))
             }
-            _ => {
-                let ch = self.pending.remove(0) as char;
-                let rest = self.pending.remove(0) as char;
-                let mut event = KeyEvent::character(rest);
-                if ch == '\u{1b}' {
+            _ => match decode_character(&self.pending[1..]) {
+                CharacterDecode::Complete(character, width) => {
+                    self.pending.drain(..=width);
+                    let mut event = KeyEvent::character(character);
                     event.alt = true;
+                    EscapeOutcome::Event(event)
                 }
-                EscapeOutcome::Event(event)
-            }
+                CharacterDecode::Incomplete => EscapeOutcome::Incomplete,
+                CharacterDecode::Invalid => {
+                    self.pending.remove(0);
+                    let character = self.pending.remove(0) as char;
+                    let mut event = KeyEvent::character(character);
+                    event.alt = true;
+                    EscapeOutcome::Event(event)
+                }
+            },
         }
     }
 
@@ -156,6 +176,35 @@ impl KeyEventParser {
     }
 }
 
+enum CharacterDecode {
+    Complete(char, usize),
+    Incomplete,
+    Invalid,
+}
+
+fn decode_character(bytes: &[u8]) -> CharacterDecode {
+    let Some(first) = bytes.first().copied() else {
+        return CharacterDecode::Incomplete;
+    };
+    let width = match first {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return CharacterDecode::Invalid,
+    };
+    if bytes.len() < width {
+        return CharacterDecode::Incomplete;
+    }
+    match std::str::from_utf8(&bytes[..width]) {
+        Ok(text) => CharacterDecode::Complete(
+            text.chars().next().expect("non-empty UTF-8 character"),
+            width,
+        ),
+        Err(_) => CharacterDecode::Invalid,
+    }
+}
+
 /// The outcome of consuming one pending escape sequence.
 enum EscapeOutcome {
     /// A complete event was produced.
@@ -205,6 +254,30 @@ mod tests {
             events,
             vec![KeyEvent::character('h'), KeyEvent::character('i'),]
         );
+    }
+
+    #[test]
+    fn utf8_characters_survive_whole_and_split_input() {
+        let mut parser = KeyEventParser::new();
+        assert_eq!(
+            parser.parse("é🔐".as_bytes()),
+            vec![KeyEvent::character('é'), KeyEvent::character('🔐')]
+        );
+
+        let bytes = "界".as_bytes();
+        assert!(parser.parse(&bytes[..1]).is_empty());
+        assert_eq!(parser.parse(&bytes[1..]), vec![KeyEvent::character('界')]);
+    }
+
+    #[test]
+    fn alt_utf8_character_is_one_event() {
+        let mut parser = KeyEventParser::new();
+        let mut bytes = vec![0x1b];
+        bytes.extend_from_slice("é".as_bytes());
+        let events = parser.parse(&bytes);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].character, Some('é'));
+        assert!(events[0].alt);
     }
 
     #[test]

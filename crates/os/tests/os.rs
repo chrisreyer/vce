@@ -1554,6 +1554,14 @@ fn network_and_firewall_state_is_observable_and_modifiable() {
         "Firewall is active and enabled on system startup\n"
     );
     assert!(read_as_root(&linux, "/etc/ufw/ufw.conf").contains("ENABLED=yes"));
+    let (status, _) = demo_launch(
+        &linux,
+        |context| os::linux::commands::ufw::Ufw.execute(context),
+        vec!["status".to_owned()],
+        b"",
+    );
+    assert!(status.contains("80/tcp"));
+    assert!(status.contains("ALLOW IN"));
 }
 
 #[test]

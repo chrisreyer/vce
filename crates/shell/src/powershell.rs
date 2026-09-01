@@ -416,7 +416,7 @@ impl<'os> PowerShell<'os> {
                 positional_value = true;
             } else if argument.eq_ignore_ascii_case("-Append") {
                 append = true;
-            } else if argument.starts_with('-') {
+            } else if argument.starts_with('-') && !positional_value {
                 continue;
             } else if path.is_none() && !positional_value {
                 path = Some(argument.clone());
@@ -1830,7 +1830,19 @@ fn is_redirect(token: &Token, source: &str) -> bool {
 
 /// Strips the surrounding quotes of a literal string.
 fn unquote(text: &str) -> String {
-    text.trim_matches(|c| c == '\'' || c == '"').to_owned()
+    if let Some(inner) = text
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        inner.replace("''", "'")
+    } else if let Some(inner) = text
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    {
+        inner.to_owned()
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Expands `$name` inside a double-quoted string.
@@ -2060,6 +2072,38 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(alias_out.bytes()),
             "Alias           cat -> Get-Content\n"
+        );
+    }
+
+    #[test]
+    fn set_content_preserves_dash_prefixed_values() {
+        let (mut shell, _windows) = session();
+        let mut stdout = BytesOutput::new();
+        let mut stderr = BytesOutput::new();
+        let status = shell.execute(
+            "Set-Content -Path Desktop\\work-order.txt -Value '- first item' '--------' 'company''s policy'",
+            &mut BytesInput::new(b""),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(
+            status,
+            ExitStatus::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(stderr.bytes())
+        );
+
+        let mut contents = BytesOutput::new();
+        let status = shell.execute(
+            "Get-Content Desktop\\work-order.txt",
+            &mut BytesInput::new(b""),
+            &mut contents,
+            &mut stderr,
+        );
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(
+            contents.bytes(),
+            b"- first item\n--------\ncompany's policy\n"
         );
     }
 

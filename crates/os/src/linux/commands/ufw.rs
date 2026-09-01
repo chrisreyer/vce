@@ -27,7 +27,8 @@ impl Command for Ufw {
             }
             "status" => {
                 let verbose = args.get(1).is_some_and(|arg| arg == "verbose");
-                let enabled = firewall.is_enabled(actor)?;
+                let state_actor = Some(crate::unix::user::UserId::ROOT.actor_id());
+                let enabled = firewall.is_enabled(state_actor)?;
                 let status = if enabled { "active" } else { "inactive" };
                 let _ = context
                     .stdout
@@ -44,7 +45,7 @@ impl Command for Ufw {
                     let _ = context
                         .stdout
                         .write(b"--                         ------      ----\n");
-                    for rule in firewall.rules(actor)? {
+                    for rule in firewall.rules(state_actor)? {
                         let action = format!("{} IN", rule.action.to_ascii_uppercase());
                         let _ = context.stdout.write(
                             format!(

@@ -19,7 +19,6 @@ use std::time::Duration;
 use crate::SessionControl;
 use crossterm::event::{Event, KeyCode, KeyEvent as CrosstermKeyEvent, KeyModifiers};
 use engine::io::{InputMode, Key, KeyEvent, Size, Terminal};
-use terminal::key::KeyEventParser;
 use terminal::{Color, Style, TerminalModel};
 
 /// A [`Terminal`] implementation backed by a shared virtual terminal model.
@@ -407,12 +406,6 @@ enum KeyDestination {
 ///
 /// The thread reads host events and routes them either into the virtual
 /// model's key queue (while a command is running) or into a channel for the
-/// prompt editor. Resize events resize the model. Returns the prompt channel
-/// receiver and the routing flag.
-/// Spawns the host key reader thread.
-///
-/// The thread reads host events and routes them either into the virtual
-/// model's key queue (while a command is running) or into a channel for the
 /// prompt editor. Resize events resize the model. Returns the prompt
 /// channel's sender and receiver, and the routing flag.
 pub fn spawn_key_reader(
@@ -423,7 +416,6 @@ pub fn spawn_key_reader(
     let in_command = Arc::new(AtomicBool::new(false));
     let in_command_flag = Arc::clone(&in_command);
     thread::spawn(move || {
-        let mut parser = KeyEventParser::new();
         loop {
             let Ok(event) = crossterm::event::read() else {
                 continue;
@@ -435,7 +427,7 @@ pub fn spawn_key_reader(
                     } else {
                         KeyDestination::Prompt
                     };
-                    forward_key(crossterm_key, &mut parser, destination, &model, &key_sender);
+                    forward_key(crossterm_key, destination, &model, &key_sender);
                 }
                 Event::Mouse(mouse) => {
                     // Scroll wheel/trackpad gestures while a pager like `man`
@@ -475,21 +467,11 @@ pub fn spawn_key_reader(
 /// Routes one host key event to its destination.
 fn forward_key(
     key: CrosstermKeyEvent,
-    parser: &mut KeyEventParser,
     destination: KeyDestination,
     model: &Arc<Mutex<TerminalModel>>,
     sender: &Sender<KeyEvent>,
 ) {
-    let bytes = crossterm_key_bytes(&key);
-    let parsed = parser.parse(&bytes);
-    if parsed.is_empty() {
-        // Fall back to a direct translation (for example a lone Escape).
-        if let Some(event) = translate_key(&key) {
-            route_event(event, destination, model, sender);
-        }
-        return;
-    }
-    for event in parsed {
+    if let Some(event) = translate_key(&key) {
         route_event(event, destination, model, sender);
     }
 }
@@ -514,122 +496,124 @@ fn route_event(
     }
 }
 
-/// Encodes a host key event as the byte sequence a real terminal would
-/// deliver, so the virtual [`KeyEventParser`] sees the canonical stream.
-fn crossterm_key_bytes(key: &CrosstermKeyEvent) -> Vec<u8> {
-    let code = key.code;
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    match code {
-        KeyCode::Char(ch) => {
-            if ctrl {
-                // Control characters: Ctrl+A..Ctrl+Z map to 0x01..0x1a.
-                let upper = ch.to_ascii_uppercase();
-                if upper.is_ascii_uppercase() {
-                    vec![upper as u8 - b'A' + 1]
-                } else {
-                    vec![ch as u8]
-                }
-            } else if alt {
-                // Alt+character is ESC followed by the character, encoded
-                // as UTF-8 (a real terminal sends the full bytes).
-                let mut sequence = vec![0x1b];
-                let mut encoded = [0u8; 4];
-                sequence.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
-                sequence
-            } else {
-                let mut encoded = [0u8; 4];
-                let bytes = ch.encode_utf8(&mut encoded).as_bytes();
-                vec![bytes[0], bytes[1], bytes[2], bytes[3]][..bytes.len()].to_vec()
-            }
-        }
-        KeyCode::Enter => vec![b'\n'],
-        KeyCode::Backspace => vec![0x7f],
-        KeyCode::Tab => vec![b'\t'],
-        KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => special_key(b'A', 0, shift),
-        KeyCode::Down => special_key(b'B', 0, shift),
-        KeyCode::Right => special_key(b'C', 0, shift),
-        KeyCode::Left => special_key(b'D', 0, shift),
-        KeyCode::Home => special_key(b'H', 0, shift),
-        KeyCode::End => special_key(b'F', 0, shift),
-        KeyCode::PageUp => special_key(b'~', 5, shift),
-        KeyCode::PageDown => special_key(b'~', 6, shift),
-        KeyCode::Delete => special_key(b'~', 3, shift),
-        KeyCode::Insert => special_key(b'~', 2, shift),
-        KeyCode::F(n) => vec![0x1b, b'[', b'1', b'0', b'0' + (n % 10), b'~'],
-        _ => vec![0x1b, b'[', b'A'],
-    }
-}
-
-/// Encodes a special key as its CSI sequence, with the Shift modifier
-/// (modifier parameter 2) when the host reports it.
-fn special_key(final_byte: u8, parameter: u8, shift: bool) -> Vec<u8> {
-    if parameter == 0 {
-        if shift {
-            vec![0x1b, b'[', b'1', b';', b'2', final_byte]
-        } else {
-            vec![0x1b, b'[', final_byte]
-        }
-    } else if shift {
-        vec![
-            0x1b,
-            b'[',
-            b'1',
-            b';',
-            b'2',
-            b'0' + (parameter % 10),
-            final_byte,
-        ]
-    } else {
-        vec![0x1b, b'[', b'0' + (parameter % 10), final_byte]
-    }
-}
-
 /// Translates a host key event directly into a virtual event.
-///
-/// This is the fallback for keys that the byte-level parser cannot see (for
-/// example a plain Escape key, which has no sequence).
 fn translate_key(key: &CrosstermKeyEvent) -> Option<KeyEvent> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    match key.code {
+    let mut event = match key.code {
+        KeyCode::Char('\n' | '\r' | 'j' | 'm')
+            if ctrl || matches!(key.code, KeyCode::Char('\n' | '\r')) =>
+        {
+            KeyEvent::special(Key::Enter)
+        }
+        KeyCode::Char('\t' | 'i') if ctrl || key.code == KeyCode::Char('\t') => {
+            KeyEvent::special(Key::Tab)
+        }
+        KeyCode::Char('\u{8}' | '\u{7f}' | 'h')
+            if ctrl || matches!(key.code, KeyCode::Char('\u{8}' | '\u{7f}')) =>
+        {
+            KeyEvent::special(Key::Backspace)
+        }
         KeyCode::Char(ch) => {
             if ctrl && (ch == 'c' || ch == 'd' || ch == 'o' || ch == 'x' || ch == 'z') {
-                Some(KeyEvent {
+                KeyEvent {
                     key: Key::Character,
                     character: Some(ch.to_ascii_lowercase()),
                     ctrl: true,
                     alt,
                     shift,
-                })
+                }
             } else {
-                Some(KeyEvent {
+                KeyEvent {
                     key: Key::Character,
                     character: Some(ch),
                     ctrl,
                     alt,
                     shift,
-                })
+                }
             }
         }
-        KeyCode::Esc => Some(KeyEvent::special(Key::Escape)),
-        KeyCode::Enter => Some(KeyEvent::special(Key::Enter)),
-        KeyCode::Backspace => Some(KeyEvent::special(Key::Backspace)),
-        KeyCode::Tab => Some(KeyEvent::special(Key::Tab)),
-        KeyCode::Up => Some(KeyEvent::special(Key::ArrowUp)),
-        KeyCode::Down => Some(KeyEvent::special(Key::ArrowDown)),
-        KeyCode::Left => Some(KeyEvent::special(Key::ArrowLeft)),
-        KeyCode::Right => Some(KeyEvent::special(Key::ArrowRight)),
-        KeyCode::Home => Some(KeyEvent::special(Key::Home)),
-        KeyCode::End => Some(KeyEvent::special(Key::End)),
-        KeyCode::PageUp => Some(KeyEvent::special(Key::PageUp)),
-        KeyCode::PageDown => Some(KeyEvent::special(Key::PageDown)),
-        KeyCode::Delete => Some(KeyEvent::special(Key::Delete)),
-        KeyCode::Insert => Some(KeyEvent::special(Key::Insert)),
-        KeyCode::F(n) => Some(KeyEvent::special(Key::Function(n))),
-        _ => None,
+        KeyCode::Esc => KeyEvent::special(Key::Escape),
+        KeyCode::Enter => KeyEvent::special(Key::Enter),
+        KeyCode::Backspace => KeyEvent::special(Key::Backspace),
+        KeyCode::Tab | KeyCode::BackTab => KeyEvent::special(Key::Tab),
+        KeyCode::Up => KeyEvent::special(Key::ArrowUp),
+        KeyCode::Down => KeyEvent::special(Key::ArrowDown),
+        KeyCode::Left => KeyEvent::special(Key::ArrowLeft),
+        KeyCode::Right => KeyEvent::special(Key::ArrowRight),
+        KeyCode::Home => KeyEvent::special(Key::Home),
+        KeyCode::End => KeyEvent::special(Key::End),
+        KeyCode::PageUp => KeyEvent::special(Key::PageUp),
+        KeyCode::PageDown => KeyEvent::special(Key::PageDown),
+        KeyCode::Delete => KeyEvent::special(Key::Delete),
+        KeyCode::Insert => KeyEvent::special(Key::Insert),
+        KeyCode::F(n) => KeyEvent::special(Key::Function(n)),
+        _ => return None,
+    };
+    event.ctrl = ctrl;
+    event.alt = alt;
+    event.shift = shift || key.code == KeyCode::BackTab;
+    Some(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventKind;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> CrosstermKeyEvent {
+        CrosstermKeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
+    }
+
+    #[test]
+    fn host_characters_preserve_unicode() {
+        assert_eq!(
+            translate_key(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Some(KeyEvent::character('a'))
+        );
+        assert_eq!(
+            translate_key(&key(KeyCode::Char('é'), KeyModifiers::NONE)),
+            Some(KeyEvent::character('é'))
+        );
+        assert_eq!(
+            translate_key(&key(KeyCode::Char('🔐'), KeyModifiers::NONE)),
+            Some(KeyEvent::character('🔐'))
+        );
+    }
+
+    #[test]
+    fn host_key_modifiers_are_not_lost() {
+        let control = translate_key(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)).unwrap();
+        assert_eq!(control, KeyEvent::ctrl('c'));
+
+        let shifted = translate_key(&key(KeyCode::Left, KeyModifiers::SHIFT)).unwrap();
+        assert_eq!(shifted.key, Key::ArrowLeft);
+        assert!(shifted.shift);
+
+        let back_tab = translate_key(&key(KeyCode::BackTab, KeyModifiers::SHIFT)).unwrap();
+        assert_eq!(back_tab.key, Key::Tab);
+        assert!(back_tab.shift);
+    }
+
+    #[test]
+    fn pasted_control_characters_keep_key_semantics() {
+        for character in ['\n', '\r'] {
+            assert_eq!(
+                translate_key(&key(KeyCode::Char(character), KeyModifiers::NONE)),
+                Some(KeyEvent::special(Key::Enter))
+            );
+        }
+        assert_eq!(
+            translate_key(&key(KeyCode::Char('\t'), KeyModifiers::NONE)),
+            Some(KeyEvent::special(Key::Tab))
+        );
+        assert_eq!(
+            translate_key(&key(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            Some(KeyEvent {
+                ctrl: true,
+                ..KeyEvent::special(Key::Enter)
+            })
+        );
     }
 }
