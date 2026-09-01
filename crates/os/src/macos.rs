@@ -23,6 +23,7 @@ use super::{Environment, OperatingSystem, OsError, UnixFlavor};
 pub mod applications;
 pub mod commands;
 pub mod plist;
+pub mod preferences;
 
 /// The login shell of all default accounts.
 const SHELL: &str = "/bin/zsh";

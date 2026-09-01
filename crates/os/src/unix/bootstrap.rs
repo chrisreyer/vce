@@ -342,7 +342,8 @@ pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
     for (path_str, content, mode) in [
         (PASSWD_FILE, passwd, FileMode::FILE_644),
         (GROUP_FILE, group_file, FileMode::FILE_644),
-        (SHADOW_FILE, shadow, FileMode::FILE_600),
+        // Ubuntu owns shadow through the `shadow` group and ships it 0640.
+        (SHADOW_FILE, shadow, FileMode::new(0o640)),
     ] {
         let path: engine::VirtualPath = path_str.parse().expect("valid path");
         match engine.lookup(actor, &path) {

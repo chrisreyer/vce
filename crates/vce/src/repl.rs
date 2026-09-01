@@ -18,6 +18,7 @@ use os::runtime::resolve_path_name;
 use shell::Shell;
 
 use crate::host::{HostTerminal, TerminalOutput, render, spawn_key_reader};
+use crate::{SessionControl, SessionOutcome};
 
 /// How long the session waits for the host terminal to report a settled
 /// size after launch (a Ghostty split reports the final size only once the
@@ -53,11 +54,13 @@ pub struct InteractiveSession<'os> {
     continuing: bool,
     /// The last terminal size the session synced, in `(rows, cols)`.
     last_size: Option<(u16, u16)>,
+    /// Cooperative cancellation and deadline state.
+    control: SessionControl,
 }
 
 impl<'os> InteractiveSession<'os> {
     /// Creates a session over a shell and a fresh virtual terminal.
-    pub fn new(shell: Box<dyn Shell + 'os>) -> Self {
+    pub fn new(shell: Box<dyn Shell + 'os>, control: SessionControl) -> Self {
         // A host terminal may briefly report no size (fresh ptys do); clamp
         // to a sane minimum so the model is always well-defined. Note that
         // crossterm reports `(columns, rows)`.
@@ -69,7 +72,7 @@ impl<'os> InteractiveSession<'os> {
                 )
             })
             .unwrap_or((terminal::DEFAULT_ROWS, terminal::DEFAULT_COLUMNS));
-        let terminal = HostTerminal::new(Size::new(rows, cols));
+        let terminal = HostTerminal::new(Size::new(rows, cols), control.clone());
         let output = TerminalOutput::new(&terminal);
         let (keys_out, keys, in_command) = spawn_key_reader(Arc::clone(terminal.model()));
         Self {
@@ -84,11 +87,12 @@ impl<'os> InteractiveSession<'os> {
             render_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             continuing: false,
             last_size: None,
+            control,
         }
     }
 
     /// Runs the interactive loop until `exit`.
-    pub fn run(&mut self) -> i32 {
+    pub fn run(&mut self) -> SessionOutcome {
         enable_raw_mode().expect("raw mode");
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
         let _guard = RestoreTerminal;
@@ -112,6 +116,9 @@ impl<'os> InteractiveSession<'os> {
         // two consecutive reads agree, then sync.
         let mut previous_size: Option<(u16, u16)> = None;
         for _ in 0..30 {
+            if self.control.interruption().is_some() {
+                break;
+            }
             self.sync_terminal_size();
             let current = crossterm::terminal::size().ok();
             if previous_size == current && current.is_some_and(|(cols, rows)| rows > 0 && cols > 0)
@@ -132,6 +139,9 @@ impl<'os> InteractiveSession<'os> {
         self.render();
 
         loop {
+            if self.control.interruption().is_some() {
+                break;
+            }
             let mut pending = String::new();
             self.continuing = false;
 
@@ -199,7 +209,9 @@ impl<'os> InteractiveSession<'os> {
         // Stop the render watcher so the session's threads do not outlive
         // the session (library embedders may run many sessions).
         self.render_stop.store(true, Ordering::Relaxed);
-        i32::from(last_status)
+        self.control
+            .interruption()
+            .map_or(SessionOutcome::Exited(i32::from(last_status)), Into::into)
     }
 
     /// Reads one line with the prompt editor; returns `None` on exit.
@@ -217,6 +229,9 @@ impl<'os> InteractiveSession<'os> {
             let key = match self.keys.recv_timeout(KEY_WAIT) {
                 Ok(key) => key,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.control.interruption().is_some() {
+                        return None;
+                    }
                     self.sync_terminal_size();
                     continue;
                 }
@@ -651,21 +666,24 @@ impl Drop for RestoreTerminal {
     }
 }
 
-/// Runs the scripted line mode: one line per host input line.
-///
-/// Output is plain bytes to the host streams; commands that need a terminal
-/// fall back to their non-interactive behavior. Incomplete constructs (here
-/// documents, multi-line `if`/`while`) buffer until they parse, so piped
-/// scripts behave like scripts. Returns the exit status of the last command.
-pub fn run_line_mode<R: Read + Send + Sync>(shell: &mut dyn Shell, input: &mut R) -> i32 {
+/// Runs scripted line mode with cooperative control checks between commands.
+pub fn run_line_mode_controlled<R: Read + Send + Sync>(
+    shell: &mut dyn Shell,
+    input: &mut R,
+    control: &SessionControl,
+) -> SessionOutcome {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    run_lines(
+    let status = run_lines(
         shell,
         input,
         &mut StdoutWriter(&mut stdout),
         &mut StdoutWriter(&mut stderr),
-    )
+        Some(control),
+    );
+    control
+        .interruption()
+        .map_or(SessionOutcome::Exited(status), Into::into)
 }
 
 /// The line-mode core, over generic streams (testable).
@@ -674,12 +692,16 @@ fn run_lines<R: Read + Send + Sync>(
     input: &mut R,
     stdout: &mut dyn engine::Output,
     stderr: &mut dyn engine::Output,
+    control: Option<&SessionControl>,
 ) -> i32 {
     let mut reader = std::io::BufReader::new(input);
     let mut last_status = 0u8;
     let mut pending = String::new();
     let mut line = String::new();
     loop {
+        if control.is_some_and(|control| control.interruption().is_some()) {
+            break;
+        }
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -781,6 +803,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         assert_eq!(status, 0);
         let output = String::from_utf8(stdout.into_bytes()).unwrap();
@@ -801,6 +824,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         assert_eq!(status, 0);
         let output = String::from_utf8(stdout.into_bytes()).unwrap();
@@ -818,6 +842,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         assert_eq!(status, 1);
     }
@@ -844,6 +869,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         let out = String::from_utf8_lossy(stdout.bytes()).to_string();
         let err = String::from_utf8_lossy(stderr.bytes()).to_string();
@@ -881,6 +907,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         let out = String::from_utf8_lossy(stdout.bytes()).to_string();
         let err = String::from_utf8_lossy(stderr.bytes()).to_string();
@@ -926,6 +953,7 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut stdout,
             &mut stderr,
+            None,
         );
         let out = String::from_utf8_lossy(stdout.bytes()).to_string();
         // Should have two pwds: first C:\Windows, second C:\ (root)

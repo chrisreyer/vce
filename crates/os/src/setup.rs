@@ -1,8 +1,8 @@
 //! Machine setup: the public surface for configuring a machine before a
 //! session runs.
 //!
-//! Scenarios, training machines, and tests seed a fresh OS: write system
-//! files, adjust permissions, render the account databases. Everything
+//! Embedding applications and tests configure a fresh OS: write system files,
+//! adjust permissions, render the account databases. Everything
 //! that work needs lives here, so setup tools never reach into the
 //! renderers and file helpers that implement it.
 
@@ -47,7 +47,80 @@ pub fn write_system_file(
     content: &[u8],
     mode: FileMode,
 ) -> Result<ObjectId, OsError> {
-    crate::fs_util::write_root_file_with_mode(engine, actor, path, content, mode)
+    let path_value: engine::VirtualPath = path.parse()?;
+    if let Ok(object) = engine.lookup(actor, &path_value) {
+        engine.replace_file_with_options(
+            actor,
+            object,
+            content.to_vec(),
+            engine::CreateOptions {
+                owner: Some(crate::unix::user::UserId::ROOT.actor_id()),
+                authorization: crate::unix::attrs::UnixAttrs {
+                    mode,
+                    gid: crate::unix::group::GroupId::ROOT,
+                }
+                .to_authorization(),
+            },
+        )?;
+        Ok(object)
+    } else {
+        crate::fs_util::write_root_file_with_mode(engine, actor, path, content, mode)
+    }
+}
+
+/// Creates or replaces a Unix file with its content and complete ownership
+/// metadata in one Engine transaction.
+pub fn write_file_with_metadata(
+    os: &UnixOs,
+    actor: Option<ActorId>,
+    path: &str,
+    content: &[u8],
+    owner: &str,
+    group: &str,
+    mode: FileMode,
+) -> Result<ObjectId, OsError> {
+    let owner = os
+        .users()
+        .by_name(owner)
+        .ok_or_else(|| OsError::UnknownUser(owner.to_owned()))?;
+    let group = os
+        .groups()
+        .by_name(group)
+        .ok_or_else(|| OsError::UnknownGroup(group.to_owned()))?;
+    let path: engine::VirtualPath = path.parse()?;
+    let options = engine::CreateOptions {
+        owner: Some(owner.actor_id()),
+        authorization: crate::unix::attrs::UnixAttrs {
+            mode,
+            gid: group.gid(),
+        }
+        .to_authorization(),
+    };
+    match os.engine().lookup(actor, &path) {
+        Ok(object) => {
+            os.engine()
+                .replace_file_with_options(actor, object, content.to_vec(), options)?;
+            Ok(object)
+        }
+        Err(engine::Error::PathNotFound(_)) | Err(engine::Error::ObjectNotFound(_)) => {
+            let parent_path = path.parent().expect("absolute path has a parent").clone();
+            let parent = crate::fs_util::ensure_directory_chain(
+                os.engine(),
+                actor,
+                &parent_path,
+                &crate::fs_util::root_file_options_with_mode(FileMode::DIR_755),
+            )?;
+            let name = engine::Name::new(path.name().expect("absolute path has a name"))?;
+            Ok(os.engine().create_file_with_options(
+                actor,
+                parent,
+                name,
+                Some(content.to_vec()),
+                options,
+            )?)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Appends to a root-owned system file, creating it (and its parents) with
@@ -80,14 +153,9 @@ pub fn set_file_mode(
 ) -> Result<(), OsError> {
     let path: engine::VirtualPath = path.parse().map_err(OsError::from)?;
     let object = os.engine().lookup(actor, &path)?;
-    os.engine().set_permissions(
-        actor,
-        object,
-        crate::unix::attrs::UnixAttrs {
-            mode,
-            gid: crate::unix::group::GroupId::ROOT,
-        }
-        .to_authorization(),
-    )?;
+    let mut attrs = os.attrs(object)?;
+    attrs.mode = mode;
+    os.engine()
+        .set_permissions(actor, object, attrs.to_authorization())?;
     Ok(())
 }

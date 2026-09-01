@@ -10,7 +10,7 @@ use crate::unix::user::{UnixUser, UserId};
 ///
 /// Supports the common real forms: `useradd name`, `useradd -m name`
 /// (create the home directory), `useradd -g group [-m] name` (primary
-/// group), and `useradd -s shell name`.
+/// group), `useradd -u uid name`, and `useradd -s shell name`.
 pub struct UserAdd;
 
 impl Command for UserAdd {
@@ -30,6 +30,7 @@ impl Command for UserAdd {
         let mut create_home = false;
         let mut primary_group: Option<&str> = None;
         let mut shell: Option<&str> = None;
+        let mut requested_uid: Option<&str> = None;
         let mut operands: Vec<&str> = Vec::new();
         let mut arguments = context.argv.iter().skip(1).peekable();
         while let Some(argument) = arguments.next() {
@@ -38,6 +39,10 @@ impl Command for UserAdd {
                 "-M" => create_home = false,
                 "-g" | "--gid" => primary_group = arguments.next().map(String::as_str),
                 "-s" | "--shell" => shell = arguments.next().map(String::as_str),
+                "-u" | "--uid" => requested_uid = arguments.next().map(String::as_str),
+                other if other.starts_with("--uid=") => {
+                    requested_uid = other.split_once('=').map(|(_, value)| value);
+                }
                 other if other.starts_with('-') && other.len() > 1 => {
                     let _ = context
                         .stderr
@@ -69,7 +74,26 @@ impl Command for UserAdd {
             .max()
             .unwrap_or(crate::unix::user::FIRST_SYSTEM_UID)
             + 1;
-        let uid = UserId::new(next_id);
+        let uid = match requested_uid {
+            Some(value) => match value.parse::<u32>() {
+                Ok(value) if context.os.users().get(UserId::new(value)).is_none() => {
+                    UserId::new(value)
+                }
+                Ok(value) => {
+                    let _ = context
+                        .stderr
+                        .write(format!("useradd: UID {value} is not unique\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                Err(_) => {
+                    let _ = context
+                        .stderr
+                        .write(format!("useradd: invalid user ID '{value}'\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+            },
+            None => UserId::new(next_id),
+        };
 
         // The primary group: an explicit `-g` must name an existing group;
         // otherwise a per-user group is created, as on Ubuntu.
@@ -83,7 +107,15 @@ impl Command for UserAdd {
                     return Ok(ExitStatus::FAILURE);
                 }
             },
-            None => (GroupId::new(next_id), true),
+            None => {
+                let preferred = GroupId::new(uid.get());
+                let gid = if context.os.groups().get(preferred).is_some() {
+                    GroupId::new(context.os.groups().next_gid())
+                } else {
+                    preferred
+                };
+                (gid, true)
+            }
         };
 
         let home = format!("/home/{username}");
@@ -96,12 +128,11 @@ impl Command for UserAdd {
             shell.unwrap_or("/bin/bash"),
             PasswordState::hashed(username),
         );
-        context.os.users().add(user)?;
-
         if per_user_group {
             let group = crate::unix::group::UnixGroup::new(username, gid, []);
-            let _ = context.os.groups().add(group);
+            context.os.groups().add(group)?;
         }
+        context.os.users().add(user)?;
 
         // Create the home directory only when asked, like the real
         // useradd without CREATE_HOME.

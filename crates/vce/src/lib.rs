@@ -18,7 +18,11 @@ mod login_screen;
 mod machine;
 mod repl;
 
-pub use crate::machine::{Configuration, Machine, MachineBuilder, MachineError, OsKind};
+pub use crate::machine::{
+    Account, AuditCategory, Capability, Configuration, FileMetadata, FirewallRule, Group, Machine,
+    MachineBuilder, MachineError, OsKind, PasswordPolicy, PreferenceValue, Process, RegistryValue,
+    Service,
+};
 pub use engine::{
     ActorId, Engine, Error as EngineError, EventType, Metadata, MetadataValue, ObjectEvent,
     ObjectId, SubscriptionId, Timestamp, VirtualPath,
@@ -33,6 +37,86 @@ use shell::bash::Bash;
 use shell::cmd::Cmd;
 use shell::powershell::PowerShell;
 use shell::zsh::Zsh;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The distinct reason cooperative session execution stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionInterruption {
+    /// Another owner requested cancellation.
+    Cancelled,
+    /// The configured wall-clock deadline elapsed.
+    DeadlineExceeded,
+}
+
+#[derive(Debug, Default)]
+struct SessionControlState {
+    cancelled: AtomicBool,
+    deadline: Mutex<Option<Instant>>,
+}
+
+/// A thread-safe cooperative control handle for a running session.
+#[derive(Clone, Debug, Default)]
+pub struct SessionControl {
+    state: Arc<SessionControlState>,
+}
+
+impl SessionControl {
+    /// Requests cancellation. The request is idempotent.
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Clears a prior cancellation request.
+    pub fn reset_cancellation(&self) {
+        self.state.cancelled.store(false, Ordering::Release);
+    }
+
+    /// Sets a deadline relative to the host monotonic clock.
+    pub fn set_timeout(&self, timeout: Duration) {
+        *self.state.deadline.lock().expect("deadline lock poisoned") =
+            Instant::now().checked_add(timeout);
+    }
+
+    /// Removes the current deadline.
+    pub fn clear_deadline(&self) {
+        *self.state.deadline.lock().expect("deadline lock poisoned") = None;
+    }
+
+    /// Returns the current interruption, if any.
+    pub fn interruption(&self) -> Option<SessionInterruption> {
+        if self.state.cancelled.load(Ordering::Acquire) {
+            return Some(SessionInterruption::Cancelled);
+        }
+        self.state
+            .deadline
+            .lock()
+            .expect("deadline lock poisoned")
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            .then_some(SessionInterruption::DeadlineExceeded)
+    }
+}
+
+/// The outcome of a cooperatively controlled interactive or line session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// The shell ended normally with this status.
+    Exited(i32),
+    /// The session was cancelled through its control handle.
+    Cancelled,
+    /// The session deadline elapsed.
+    DeadlineExceeded,
+}
+
+impl From<SessionInterruption> for SessionOutcome {
+    fn from(value: SessionInterruption) -> Self {
+        match value {
+            SessionInterruption::Cancelled => Self::Cancelled,
+            SessionInterruption::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
+}
 
 /// Which shell a session runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +139,7 @@ pub enum ShellChoice {
 pub struct Session<'os> {
     shell: Box<dyn Shell + 'os>,
     exited: bool,
+    control: SessionControl,
 }
 
 /// The captured result of one command submitted to a [`Session`].
@@ -117,6 +202,10 @@ pub enum SessionError {
     },
     /// A command was submitted after the shell session had exited.
     Exited,
+    /// Cooperative cancellation was requested.
+    Cancelled,
+    /// The configured session deadline elapsed.
+    DeadlineExceeded,
 }
 
 impl std::fmt::Display for SessionError {
@@ -127,6 +216,8 @@ impl std::fmt::Display for SessionError {
                 write!(f, "the {shell:?} shell is not available on {os}")
             }
             SessionError::Exited => f.write_str("the shell session has exited"),
+            SessionError::Cancelled => f.write_str("the shell session was cancelled"),
+            SessionError::DeadlineExceeded => f.write_str("the shell session deadline elapsed"),
         }
     }
 }
@@ -162,6 +253,7 @@ impl<'os> Session<'os> {
         Ok(Self {
             shell,
             exited: false,
+            control: SessionControl::default(),
         })
     }
 
@@ -191,6 +283,7 @@ impl<'os> Session<'os> {
         Ok(Self {
             shell,
             exited: false,
+            control: SessionControl::default(),
         })
     }
 
@@ -215,6 +308,19 @@ impl<'os> Session<'os> {
         self.shell.name()
     }
 
+    /// Returns a cloneable handle that can cancel this session or set its deadline.
+    pub fn control(&self) -> SessionControl {
+        self.control.clone()
+    }
+
+    fn check_control(&self) -> Result<(), SessionError> {
+        match self.control.interruption() {
+            Some(SessionInterruption::Cancelled) => Err(SessionError::Cancelled),
+            Some(SessionInterruption::DeadlineExceeded) => Err(SessionError::DeadlineExceeded),
+            None => Ok(()),
+        }
+    }
+
     /// Executes one complete command and captures its output.
     ///
     /// The shell object is retained, so working directory, variables,
@@ -234,6 +340,7 @@ impl<'os> Session<'os> {
         if self.exited {
             return Err(SessionError::Exited);
         }
+        self.check_control()?;
         let mut stdin = engine::BytesInput::new(input.as_ref().to_vec());
         let mut stdout = engine::BytesOutput::new();
         let mut stderr = engine::BytesOutput::new();
@@ -245,6 +352,7 @@ impl<'os> Session<'os> {
             status = exit_status.code();
             self.exited = true;
         }
+        self.check_control()?;
         Ok(CommandOutput {
             status,
             stdout: stdout.into_bytes(),
@@ -256,14 +364,35 @@ impl<'os> Session<'os> {
     /// Runs the session interactively: the virtual terminal rendered onto
     /// the host console. Returns the session exit status.
     pub fn run_interactive(self) -> i32 {
-        let mut session = repl::InteractiveSession::new(self.shell);
+        match self.run_interactive_controlled() {
+            SessionOutcome::Exited(status) => status,
+            SessionOutcome::Cancelled => 130,
+            SessionOutcome::DeadlineExceeded => 124,
+        }
+    }
+
+    /// Runs interactively and preserves cancellation/deadline as distinct outcomes.
+    pub fn run_interactive_controlled(self) -> SessionOutcome {
+        let mut session = repl::InteractiveSession::new(self.shell, self.control);
         session.run()
     }
 
     /// Runs the session in line mode: commands read from `input`, output
     /// to the host's stdout/stderr. Returns the session exit status.
     pub fn run_line<R: std::io::Read + Send + Sync>(mut self, input: &mut R) -> i32 {
-        repl::run_line_mode(&mut *self.shell, input)
+        match repl::run_line_mode_controlled(&mut *self.shell, input, &self.control) {
+            SessionOutcome::Exited(status) => status,
+            SessionOutcome::Cancelled => 130,
+            SessionOutcome::DeadlineExceeded => 124,
+        }
+    }
+
+    /// Runs line mode and preserves cancellation/deadline as distinct outcomes.
+    pub fn run_line_controlled<R: std::io::Read + Send + Sync>(
+        mut self,
+        input: &mut R,
+    ) -> SessionOutcome {
+        repl::run_line_mode_controlled(&mut *self.shell, input, &self.control)
     }
 }
 

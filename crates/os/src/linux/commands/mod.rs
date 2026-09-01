@@ -54,6 +54,8 @@ pub fn install(
         ("route", usr_bin, Arc::new(route::Route)),
         ("netstat", usr_bin, Arc::new(netstat::Netstat)),
         ("dpkg", usr_bin, Arc::new(dpkg::Dpkg)),
+        ("getent", usr_bin, Arc::new(crate::unix::commands::Getent)),
+        ("stat", usr_bin, Arc::new(crate::unix::commands::Stat)),
     ];
 
     let mut bindings = BTreeMap::new();

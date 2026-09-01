@@ -261,7 +261,7 @@ impl Engine {
 
     /// Sets the virtual clock to an absolute point in time.
     ///
-    /// Used to seed a scenario at a realistic boot date. This is the only
+    /// Used to initialize a machine at a deterministic boot date. This is the only
     /// sanctioned use: after seeding, the shared timeline only ever moves
     /// forward ([`VirtualClock::set`] asserts this in debug builds). Clocks
     /// that do not support manual setting ignore this call.
@@ -849,6 +849,52 @@ impl Engine {
             ObjectEvent::new(EventType::ObjectWritten, file, actor, now)
         };
         self.dispatch(event);
+        Ok(())
+    }
+
+    /// Replaces a file's content, owner, and authorization atomically.
+    ///
+    /// This is the filesystem equivalent of creating a fully described file:
+    /// observers can never see the new bytes with stale ownership or access
+    /// metadata. The normal write, owner, and metadata authorizations are all
+    /// checked before any field changes.
+    pub fn replace_file_with_options(
+        &self,
+        actor: Option<ActorId>,
+        file: ObjectId,
+        content: Vec<u8>,
+        options: CreateOptions,
+    ) -> Result<(), Error> {
+        let now = self.now();
+        let file = self.resolve_links(file)?;
+        let mut chain = EventChain::new(actor, now);
+        {
+            let mut store = self.store.lock().expect("store lock poisoned");
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::Write, file)?;
+            Self::authorize_in_store(&store, &*self.policy, actor, Operation::ChangeOwner, file)?;
+            Self::authorize_in_store(
+                &store,
+                &*self.policy,
+                actor,
+                Operation::ChangeMetadata,
+                file,
+            )?;
+            let data = store.get_mut(file).ok_or(Error::ObjectNotFound(file))?;
+            match &mut data.kind {
+                ObjectKind::File { content: target } => *target = Some(content),
+                ObjectKind::Directory => return Err(Error::NotAFile(file)),
+                ObjectKind::Symlink { .. } => unreachable!("links resolve above"),
+            }
+            data.metadata.set_owner(options.owner);
+            data.metadata.set_authorization(options.authorization);
+            data.metadata.set_modified(now);
+            chain.events.extend([
+                ObjectEvent::new(EventType::ObjectWritten, file, actor, now),
+                ObjectEvent::new(EventType::OwnerChanged, file, actor, now),
+                ObjectEvent::new(EventType::AuthorizationChanged, file, actor, now),
+            ]);
+        }
+        self.dispatch_chain(chain);
         Ok(())
     }
 

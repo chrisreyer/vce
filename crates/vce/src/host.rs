@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::SessionControl;
 use crossterm::event::{Event, KeyCode, KeyEvent as CrosstermKeyEvent, KeyModifiers};
 use engine::io::{InputMode, Key, KeyEvent, Size, Terminal};
 use terminal::key::KeyEventParser;
@@ -29,13 +30,15 @@ use terminal::{Color, Style, TerminalModel};
 /// model's queue while a command polls [`Terminal::next_key`].
 pub struct HostTerminal {
     model: Arc<Mutex<TerminalModel>>,
+    control: SessionControl,
 }
 
 impl HostTerminal {
     /// Creates a host terminal over a fresh model at the given size.
-    pub fn new(size: Size) -> Self {
+    pub fn new(size: Size, control: SessionControl) -> Self {
         Self {
             model: Arc::new(Mutex::new(TerminalModel::new(size))),
+            control,
         }
     }
 
@@ -52,6 +55,9 @@ impl Terminal for HostTerminal {
 
     fn next_key(&mut self) -> Option<KeyEvent> {
         loop {
+            if self.control.interruption().is_some() {
+                return Some(KeyEvent::ctrl('c'));
+            }
             if let Some(key) = self.model.lock().expect("model lock poisoned").next_key() {
                 return Some(key);
             }
@@ -136,6 +142,7 @@ pub struct TerminalInput {
     /// Encoded bytes not yet delivered because the caller's buffer was
     /// smaller than the key sequence that produced them.
     pending: Vec<u8>,
+    control: SessionControl,
 }
 
 impl TerminalInput {
@@ -144,6 +151,7 @@ impl TerminalInput {
         Self {
             model: Arc::clone(terminal.model()),
             pending: Vec::new(),
+            control: terminal.control.clone(),
         }
     }
 }
@@ -151,6 +159,9 @@ impl TerminalInput {
 impl engine::Input for TerminalInput {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, engine::InputError> {
         if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.control.interruption().is_some() {
             return Ok(0);
         }
         // Deliver any carried-over bytes before reading fresh keys, so no

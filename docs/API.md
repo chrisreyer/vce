@@ -10,9 +10,9 @@ vce = "0.1"
 ```
 
 VCE owns machine mechanics. The embedding application owns its product rules.
-For example, a cyber-range may generate a scenario and decide that a firewall
-starts disabled; VCE boots the machine, changes the real UFW files, executes
-the shell, emits state events, and lets the range inspect the resulting state.
+For example, an embedding application may decide that a firewall starts
+disabled; VCE boots the machine, changes the real UFW files, executes the
+shell, emits state events, and lets the application inspect the result.
 
 ## Boot a machine
 
@@ -20,12 +20,12 @@ the shell, emits state events, and lets the range inspect the resulting state.
 use vce::{Machine, OsKind, Timestamp};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux)
-    .username("admin")
-    .hostname("training-host")
-    .boot_time(Timestamp::from_nanos(1_700_000_000_000_000_000))
-    .build()?;
-Ok(())
+    let machine = Machine::builder(OsKind::Linux)
+        .username("admin")
+        .hostname("example-host")
+        .boot_time(Timestamp::from_nanos(1_700_000_000_000_000_000))
+        .build()?;
+    Ok(())
 }
 ```
 
@@ -42,22 +42,22 @@ the same commands and authoritative paths that ordinary sessions use.
 use vce::{FileMode, Machine, OsKind};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux).build()?;
-let configuration = machine.configuration();
+    let machine = Machine::builder(OsKind::Linux).build()?;
+    let configuration = machine.configuration();
 
-configuration.write_file(
-    "/etc/example.conf",
-    b"enabled=yes\n",
-    FileMode::FILE_644,
-)?;
+    configuration.write_file(
+        "/etc/example.conf",
+        b"enabled=yes\n",
+        FileMode::FILE_644,
+    )?;
 
-let result = configuration.run("ufw enable")?;
-assert!(result.success());
+    let result = configuration.run("ufw enable")?;
+    assert!(result.success());
 
-let mut root = configuration.session()?;
-root.execute("groupadd operators")?;
-root.execute("useradd -m -g operators analyst")?;
-Ok(())
+    let mut root = configuration.session()?;
+    root.execute("groupadd operators")?;
+    root.execute("useradd -m -g operators analyst")?;
+    Ok(())
 }
 ```
 
@@ -70,21 +70,38 @@ their OS-specific semantics.
 The application may randomize or load its own scenario before calling these
 operations. VCE does not own scenario generation.
 
+Use `write_file_with_metadata` when content, owner, group, and mode must become
+visible together. Existing files are replaced in one Engine transaction and
+new files are born with their final metadata:
+
+```rust
+configuration.write_file_with_metadata(
+    "/opt/example/data.txt",
+    b"evidence\n",
+    "analyst",
+    "staff",
+    FileMode::FILE_600,
+)?;
+```
+
+Use `run_checked` for construction steps that must succeed. A nonzero command
+becomes `MachineError::CommandFailed`, retaining the complete `CommandOutput`.
+
 ## Open a user session
 
 ```rust
 use vce::{Machine, OsKind, ShellChoice};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux).build()?;
-let mut session = machine.session(Some(ShellChoice::Bash))?;
+    let machine = Machine::builder(OsKind::Linux).build()?;
+    let mut session = machine.session(Some(ShellChoice::Bash))?;
 
-let first = session.execute("cd /etc")?;
-assert!(first.success());
+    let first = session.execute("cd /etc")?;
+    assert!(first.success());
 
-let second = session.execute("pwd")?;
-assert_eq!(second.stdout_text(), "/etc\n");
-Ok(())
+    let second = session.execute("pwd")?;
+    assert_eq!(second.stdout_text(), "/etc\n");
+    Ok(())
 }
 ```
 
@@ -98,6 +115,46 @@ Use `Machine::login` when the username, password, or shell is selected by the
 application. Authentication is real VCE OS authentication and records the
 login attempt.
 
+## Control a session
+
+`Session::control` returns a cloneable, thread-safe handle. Another thread may
+call `cancel`, set a wall-clock timeout, or clear it. `execute` reports
+`SessionError::Cancelled` or `SessionError::DeadlineExceeded` distinctly.
+`run_interactive_controlled` and `run_line_controlled` return `SessionOutcome`
+and the interactive path restores the host terminal while unwinding.
+
+```rust
+use std::time::Duration;
+
+let mut session = machine.session(None)?;
+let control = session.control();
+control.set_timeout(Duration::from_secs(30));
+let output = session.execute("apt update")?;
+```
+
+Cancellation is cooperative. Interactive terminal reads and line-mode command
+boundaries observe it; ordinary captured commands observe it before and after
+execution.
+
+## Structured OS state and capabilities
+
+`Machine::capabilities`, `supports`, and `require` use semantic capabilities,
+not command names. Unsupported structured operations return
+`MachineError::UnsupportedCapability` rather than guessing.
+
+Linux currently exposes structured accounts, groups, systemd services, UFW
+rules, processes, and Unix file metadata. macOS exposes accounts, groups,
+processes, preferences, and Unix file metadata. Windows exposes processes,
+registry values, password/lockout policy, and audit policy. The capability
+enum also names planned OS-owned surfaces so an
+embedder can ask honestly whether a profile implements them.
+
+These public models are facades over OS state, never new authorities. Process
+state remains owned by each OS process namespace; Linux services remain unit,
+wants, and runtime files; UFW remains `/etc/ufw`; Windows policy remains in the
+registry; macOS preferences remain plist files. Engine knows only generic
+objects, authorization data, events, time, and I/O.
+
 ## Inspect state
 
 For common file checks, use the machine facade:
@@ -106,11 +163,11 @@ For common file checks, use the machine facade:
 use vce::{Machine, OsKind};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux).build()?;
-let config = machine.read_file("/etc/ufw/ufw.conf")?;
-assert!(config.is_some());
-assert!(machine.path_exists("/var/lib/dpkg/status"));
-Ok(())
+    let machine = Machine::builder(OsKind::Linux).build()?;
+    let config = machine.read_file("/etc/ufw/ufw.conf")?;
+    assert!(config.is_some());
+    assert!(machine.path_exists("/var/lib/dpkg/status"));
+    Ok(())
 }
 ```
 
@@ -130,18 +187,18 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use vce::{EventType, Machine, OsKind};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux).build()?;
-let writes = Arc::new(AtomicUsize::new(0));
-let observed = Arc::clone(&writes);
+    let machine = Machine::builder(OsKind::Linux).build()?;
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&writes);
 
-let subscription = machine.subscribe(EventType::ObjectWritten, move |_event| {
-    observed.fetch_add(1, Ordering::Relaxed);
-});
+    let subscription = machine.subscribe(EventType::ObjectWritten, move |_event| {
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
 
-machine.configuration().run("ufw enable")?;
-assert!(writes.load(Ordering::Relaxed) > 0);
-machine.unsubscribe(subscription);
-Ok(())
+    machine.configuration().run("ufw enable")?;
+    assert!(writes.load(Ordering::Relaxed) > 0);
+    machine.unsubscribe(subscription);
+    Ok(())
 }
 ```
 

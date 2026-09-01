@@ -96,10 +96,10 @@ Three OS profiles, four shells, and a surface that grows command by command.
 ### Linux
 
 Ubuntu 24.04 on x86_64, with `apt`, `dpkg`, `systemctl`, `ufw`, `useradd`,
-`ip`, `ifconfig`, and more. dpkg state lives in `/var/lib/dpkg`; systemd has
-unit files, runtime state, and wants symlinks; UFW has configuration and rule
-files; the machine includes account files, APT sources, login records, and an
-audit log.
+`getent`, GNU `stat`, `ip`, `ifconfig`, and more. dpkg state lives in
+`/var/lib/dpkg`; systemd has unit files, runtime state, and wants symlinks; UFW
+has configuration and rule files; the machine includes account files, APT
+sources, login records, and an audit log.
 
 ### macOS
 

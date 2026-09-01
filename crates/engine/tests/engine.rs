@@ -642,6 +642,32 @@ fn create_with_options_sets_owner_and_authorization_atomically() {
 }
 
 #[test]
+fn replace_file_with_options_commits_content_and_metadata_together() {
+    let engine = new_engine();
+    let file = engine
+        .create_file(None, engine.root(), name("f"), Some(b"old".to_vec()))
+        .unwrap();
+    let mut authorization = AuthorizationData::new();
+    authorization.insert("mode", "600");
+    engine
+        .replace_file_with_options(
+            None,
+            file,
+            b"new".to_vec(),
+            CreateOptions {
+                owner: Some(engine::ActorId::new(501)),
+                authorization,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(engine.read(None, file).unwrap().unwrap(), b"new");
+    let metadata = engine.metadata(None, file).unwrap();
+    assert_eq!(metadata.owner(), Some(engine::ActorId::new(501)));
+    assert_eq!(metadata.authorization().get("mode"), Some("600"));
+}
+
+#[test]
 fn create_with_options_is_authorization_checked_like_create() {
     let engine = Arc::new(Engine::with_virtual_clock(Box::new(DenyAll)));
     let result = engine.create_directory_with_options(

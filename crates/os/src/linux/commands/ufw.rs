@@ -45,18 +45,20 @@ impl Command for Ufw {
                         .stdout
                         .write(b"--                         ------      ----\n");
                     for rule in firewall.rules(actor)? {
-                        let action = rule.action.to_ascii_uppercase();
+                        let action = format!("{} IN", rule.action.to_ascii_uppercase());
                         let _ = context.stdout.write(
                             format!(
-                                "{}/{}                     {} IN    Anywhere\n",
-                                rule.port, rule.protocol, action
+                                "{:<27}{:<12}Anywhere\n",
+                                format!("{}/{}", rule.port, rule.protocol),
+                                action,
                             )
                             .as_bytes(),
                         );
                         let _ = context.stdout.write(
                             format!(
-                                "{}/{} (v6)                {} IN    Anywhere (v6)\n",
-                                rule.port, rule.protocol, action
+                                "{:<27}{:<12}Anywhere (v6)\n",
+                                format!("{}/{} (v6)", rule.port, rule.protocol),
+                                action,
                             )
                             .as_bytes(),
                         );
