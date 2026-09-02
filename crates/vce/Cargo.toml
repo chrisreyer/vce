@@ -23,10 +23,10 @@ path = "src/lib.rs"
 
 [dependencies]
 crossterm = "0.29"
-engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
-os = { package = "vce-os", version = "0.1.0", path = "../os" }
-shell = { package = "vce-shell", version = "0.1.0", path = "../shell" }
-terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
+engine = { package = "vce-engine", version = "0.1.1", path = "../engine" }
+os = { package = "vce-os", version = "0.1.1", path = "../os" }
+shell = { package = "vce-shell", version = "0.1.1", path = "../shell" }
+terminal = { package = "vce-terminal", version = "0.1.1", path = "../terminal" }
 
 [lints]
 workspace = true

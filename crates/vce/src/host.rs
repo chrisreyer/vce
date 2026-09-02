@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::SessionControl;
-use crossterm::event::{Event, KeyCode, KeyEvent as CrosstermKeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent as CrosstermKeyEvent, KeyEventKind, KeyModifiers};
 use engine::io::{InputMode, Key, KeyEvent, Size, Terminal};
 use terminal::{Color, Style, TerminalModel};
 
@@ -497,7 +497,10 @@ fn route_event(
 }
 
 /// Translates a host key event directly into a virtual event.
-fn translate_key(key: &CrosstermKeyEvent) -> Option<KeyEvent> {
+pub(crate) fn translate_key(key: &CrosstermKeyEvent) -> Option<KeyEvent> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -560,8 +563,6 @@ fn translate_key(key: &CrosstermKeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEventKind;
-
     fn key(code: KeyCode, modifiers: KeyModifiers) -> CrosstermKeyEvent {
         CrosstermKeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
     }
@@ -615,5 +616,15 @@ mod tests {
                 ..KeyEvent::special(Key::Enter)
             })
         );
+    }
+
+    #[test]
+    fn key_release_events_do_not_duplicate_input() {
+        let released = CrosstermKeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert_eq!(translate_key(&released), None);
     }
 }

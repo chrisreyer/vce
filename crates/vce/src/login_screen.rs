@@ -13,7 +13,7 @@
 
 use std::io::Write as _;
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -222,21 +222,32 @@ pub fn run(
     // resize simply re-renders at the new size).
     loop {
         match event::read() {
-            Ok(Event::Key(key)) => match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    break;
-                }
-                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    break;
-                }
-                KeyCode::Char(ch) => {
+            Ok(Event::Key(key)) => match crate::host::translate_key(&key) {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Character,
+                    character: Some('c' | 'd'),
+                    ctrl: true,
+                    ..
+                }) => break,
+                Some(engine::KeyEvent {
+                    key: engine::Key::Character,
+                    character: Some(ch),
+                    ctrl: false,
+                    ..
+                }) => {
                     state.input.push(ch);
                     state.failure = None;
                 }
-                KeyCode::Backspace => {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Backspace,
+                    ..
+                }) => {
                     state.input.pop();
                 }
-                KeyCode::Enter => {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Enter,
+                    ..
+                }) => {
                     let attempt = std::mem::take(&mut state.input);
                     match unix.users().authenticate(user, &attempt, unix.groups()) {
                         Ok(credentials) => {
@@ -300,17 +311,32 @@ pub fn run_windows(
 
     loop {
         match event::read() {
-            Ok(Event::Key(key)) => match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char(ch) => {
+            Ok(Event::Key(key)) => match crate::host::translate_key(&key) {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Character,
+                    character: Some('c' | 'd'),
+                    ctrl: true,
+                    ..
+                }) => break,
+                Some(engine::KeyEvent {
+                    key: engine::Key::Character,
+                    character: Some(ch),
+                    ctrl: false,
+                    ..
+                }) => {
                     state.input.push(ch);
                     state.failure = None;
                 }
-                KeyCode::Backspace => {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Backspace,
+                    ..
+                }) => {
                     state.input.pop();
                 }
-                KeyCode::Enter => {
+                Some(engine::KeyEvent {
+                    key: engine::Key::Enter,
+                    ..
+                }) => {
                     let attempt = std::mem::take(&mut state.input);
                     // Windows: empty password means no prompt (fresh install), but
                     // the screen always prompts — treat empty as attempt.

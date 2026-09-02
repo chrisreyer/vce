@@ -144,21 +144,21 @@ vce = "0.1"
 use vce::{FileMode, Machine, OsKind, ShellChoice};
 
 fn main() -> Result<(), vce::MachineError> {
-let machine = Machine::builder(OsKind::Linux)
-    .username("demo")
-    .hostname("lab-host")
-    .build()?;
+    let machine = Machine::builder(OsKind::Linux)
+        .username("demo")
+        .hostname("lab-host")
+        .build()?;
 
-machine.configuration().write_file(
-    "/etc/lab.conf",
-    b"ready=yes\n",
-    FileMode::FILE_644,
-)?;
+    machine.configuration().write_file(
+        "/etc/lab.conf",
+        b"ready=yes\n",
+        FileMode::FILE_644,
+    )?;
 
-let mut session = machine.session(Some(ShellChoice::Bash))?;
-let result = session.execute("cat /etc/lab.conf")?;
-assert_eq!(result.stdout_text(), "ready=yes\n");
-Ok(())
+    let mut session = machine.session(Some(ShellChoice::Bash))?;
+    let result = session.execute("cat /etc/lab.conf")?;
+    assert_eq!(result.stdout_text(), "ready=yes\n");
+    Ok(())
 }
 ```
 

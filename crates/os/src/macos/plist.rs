@@ -44,11 +44,11 @@ pub fn parse(text: &str) -> Option<PlistDict> {
             "dict" | "/dict" | "plist" | "/plist" | "?xml" | "!DOCTYPE" | "/string" => {}
             "key" => {
                 let value = read_content(&mut chars, "/key")?;
-                keys.push(value);
+                keys.push(unescape_text(&value));
             }
             "string" => {
                 let value = read_content(&mut chars, "/string")?;
-                dict.insert(keys.pop()?, PlistValue::String(value));
+                dict.insert(keys.pop()?, PlistValue::String(unescape_text(&value)));
             }
             "integer" => {
                 let value = read_content(&mut chars, "/integer")?;
@@ -73,9 +73,11 @@ pub fn render(dict: &PlistDict) -> String {
     out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
     out.push_str("<plist version=\"1.0\">\n<dict>\n");
     for (key, value) in dict {
-        out.push_str(&format!("\t<key>{key}</key>\n"));
+        out.push_str(&format!("\t<key>{}</key>\n", escape_text(key)));
         match value {
-            PlistValue::String(text) => out.push_str(&format!("\t<string>{text}</string>\n")),
+            PlistValue::String(text) => {
+                out.push_str(&format!("\t<string>{}</string>\n", escape_text(text)));
+            }
             PlistValue::Integer(number) => {
                 out.push_str(&format!("\t<integer>{number}</integer>\n"))
             }
@@ -88,6 +90,22 @@ pub fn render(dict: &PlistDict) -> String {
     }
     out.push_str("</dict>\n</plist>\n");
     out
+}
+
+fn escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn unescape_text(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Reads the raw text of the current `<tag ...>`.
@@ -127,4 +145,24 @@ fn read_content(
         content.push(ch);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_metacharacters_round_trip_in_keys_and_strings() {
+        let expected = PlistDict::from([(
+            "A&B <key>".to_owned(),
+            PlistValue::String("VCE & API <smoke> \"quoted\" 'value'".to_owned()),
+        )]);
+
+        let rendered = render(&expected);
+        assert!(rendered.contains("<key>A&amp;B &lt;key&gt;</key>"));
+        assert!(
+            rendered.contains("VCE &amp; API &lt;smoke&gt; &quot;quoted&quot; &apos;value&apos;")
+        );
+        assert_eq!(parse(&rendered), Some(expected));
+    }
 }

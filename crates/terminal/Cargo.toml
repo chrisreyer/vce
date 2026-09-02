@@ -15,7 +15,7 @@ documentation = "https://docs.rs/vce-terminal"
 name = "terminal"
 
 [dependencies]
-engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
+engine = { package = "vce-engine", version = "0.1.1", path = "../engine" }
 
 [lints]
 workspace = true

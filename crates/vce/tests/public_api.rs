@@ -54,6 +54,44 @@ fn external_application_can_configure_observe_and_drive_a_machine() {
 }
 
 #[test]
+fn builder_identity_matches_the_account_that_sessions_authenticate() {
+    let machine = Machine::builder(OsKind::Linux)
+        .username("API User")
+        .hostname("API Host")
+        .build()
+        .unwrap();
+
+    assert_eq!(machine.default_user(), "apiuser");
+    assert_eq!(machine.hostname(), "apihost");
+    assert_eq!(
+        machine
+            .session(None)
+            .unwrap()
+            .execute("whoami")
+            .unwrap()
+            .stdout_text(),
+        "apiuser\n"
+    );
+
+    assert!(matches!(
+        Machine::builder(OsKind::Linux).username("root").build(),
+        Err(MachineError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        Machine::builder(OsKind::Linux).username("operator").build(),
+        Err(MachineError::InvalidConfiguration(_))
+    ));
+}
+
+#[test]
+fn optional_file_read_distinguishes_absence_from_invalid_paths() {
+    let machine = Machine::builder(OsKind::Linux).build().unwrap();
+
+    assert_eq!(machine.read_file("/missing").unwrap(), None);
+    assert!(machine.read_file("relative/path").is_err());
+}
+
+#[test]
 fn command_output_preserves_bytes_status_stderr_and_exit() {
     let machine = Machine::builder(OsKind::Linux).build().unwrap();
     let mut session = machine.session(None).unwrap();

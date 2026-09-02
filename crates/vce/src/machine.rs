@@ -226,6 +226,8 @@ impl MachineBuilder {
     }
 
     /// Sets the initial standard account name.
+    ///
+    /// VCE normalizes this to the target OS's portable account-name form.
     pub fn username(mut self, username: impl Into<String>) -> Self {
         self.username = username.into();
         self
@@ -246,18 +248,46 @@ impl MachineBuilder {
     /// Boots the configured machine.
     pub fn build(self) -> Result<Machine, MachineError> {
         let identity = HostIdentity::new(self.username.clone(), self.hostname);
+        if identity.is_reserved_username() {
+            return Err(MachineError::InvalidConfiguration(format!(
+                "'{}' is a reserved system account name",
+                identity.username()
+            )));
+        }
+        let default_user = identity.username().to_owned();
         let inner = match self.kind {
-            OsKind::Linux => MachineInner::Linux(Linux::with_identity(&identity, self.boot_time)?),
-            OsKind::MacOS => MachineInner::MacOS(MacOS::with_identity(&identity, self.boot_time)?),
-            OsKind::Windows => {
-                MachineInner::Windows(Windows::with_identity(&identity, self.boot_time)?)
-            }
+            OsKind::Linux => MachineInner::Linux(
+                Linux::with_identity(&identity, self.boot_time)
+                    .map_err(|error| identity_boot_error(&identity, error))?,
+            ),
+            OsKind::MacOS => MachineInner::MacOS(
+                MacOS::with_identity(&identity, self.boot_time)
+                    .map_err(|error| identity_boot_error(&identity, error))?,
+            ),
+            OsKind::Windows => MachineInner::Windows(
+                Windows::with_identity(&identity, self.boot_time)
+                    .map_err(|error| identity_boot_error(&identity, error))?,
+            ),
         };
         Ok(Machine {
             inner,
-            default_user: self.username,
+            default_user,
             hostname: identity.hostname().to_owned(),
         })
+    }
+}
+
+fn identity_boot_error(identity: &HostIdentity, error: OsError) -> MachineError {
+    match &error {
+        OsError::UserAlreadyExists(value) | OsError::GroupAlreadyExists(value)
+            if value == identity.username() =>
+        {
+            MachineError::InvalidConfiguration(format!(
+                "'{}' conflicts with a built-in account or group",
+                identity.username()
+            ))
+        }
+        _ => error.into(),
     }
 }
 
@@ -664,9 +694,16 @@ impl Machine {
     }
 
     /// Reads a file as the machine administrator.
+    ///
+    /// Returns `None` when `path` does not exist or identifies an object that
+    /// has no file content, such as a directory.
     pub fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>, MachineError> {
         let path: VirtualPath = path.parse()?;
-        let object = self.engine().lookup(Some(self.admin_actor()?), &path)?;
+        let object = match self.engine().lookup(Some(self.admin_actor()?), &path) {
+            Ok(object) => object,
+            Err(engine::Error::PathNotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         Ok(self.engine().read(Some(self.admin_actor()?), object)?)
     }
 
@@ -1419,7 +1456,10 @@ fn preference_to_os(value: PreferenceValue) -> os::macos::plist::PlistValue {
 
 /// An error from the supported VCE embedding API.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MachineError {
+    /// Machine builder input cannot produce a usable standard account.
+    InvalidConfiguration(String),
     /// OS construction or mutation failed.
     Os(OsError),
     /// A generic Engine operation failed.
@@ -1444,6 +1484,9 @@ pub enum MachineError {
 impl std::fmt::Display for MachineError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidConfiguration(message) => {
+                write!(formatter, "invalid machine configuration: {message}")
+            }
             Self::Os(error) => error.fmt(formatter),
             Self::Engine(error) => error.fmt(formatter),
             Self::Session(error) => error.fmt(formatter),
@@ -1462,7 +1505,20 @@ impl std::fmt::Display for MachineError {
     }
 }
 
-impl std::error::Error for MachineError {}
+impl std::error::Error for MachineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Os(error) => Some(error),
+            Self::Engine(error) => Some(error),
+            Self::Session(error) => Some(error),
+            Self::InvalidConfiguration(_)
+            | Self::Login(_)
+            | Self::Unsupported(_)
+            | Self::UnsupportedCapability { .. }
+            | Self::CommandFailed(_) => None,
+        }
+    }
+}
 
 impl From<OsError> for MachineError {
     fn from(error: OsError) -> Self {

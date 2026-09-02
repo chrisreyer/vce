@@ -16,12 +16,12 @@ name = "shell"
 
 [dependencies]
 brush-parser = "=0.2.20"
-engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
-os = { package = "vce-os", version = "0.1.0", path = "../os" }
+engine = { package = "vce-engine", version = "0.1.1", path = "../engine" }
+os = { package = "vce-os", version = "0.1.1", path = "../os" }
 pwsh-parser = "0.2"
 
 [dev-dependencies]
-terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
+terminal = { package = "vce-terminal", version = "0.1.1", path = "../terminal" }
 
 [lints]
 workspace = true

@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "vce"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "vce-engine",
@@ -682,15 +682,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vce-api-smoke"
+version = "0.0.0"
+dependencies = [
+ "vce",
+]
+
+[[package]]
 name = "vce-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "vce-os"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sha2",
  "thiserror",
@@ -700,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "vce-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "brush-parser",
  "pwsh-parser",
@@ -711,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "vce-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "vce-engine",
 ]

@@ -1,9 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/os", "crates/shell", "crates/terminal", "crates/vce"]
+members = [
+    "crates/engine",
+    "crates/os",
+    "crates/shell",
+    "crates/terminal",
+    "crates/vce",
+    "test-apps/api-smoke",
+]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"

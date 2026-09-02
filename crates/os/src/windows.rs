@@ -1444,6 +1444,10 @@ impl OperatingSystem for Windows {
         "Windows"
     }
 
+    fn display_name(&self) -> String {
+        "Windows 10 Pro".to_owned()
+    }
+
     fn engine(&self) -> &Engine {
         &self.engine
     }

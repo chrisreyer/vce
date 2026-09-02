@@ -15,12 +15,12 @@ documentation = "https://docs.rs/vce-os"
 name = "os"
 
 [dependencies]
-engine = { package = "vce-engine", version = "0.1.0", path = "../engine" }
+engine = { package = "vce-engine", version = "0.1.1", path = "../engine" }
 sha2 = "0.10"
 thiserror = "2"
 
 [dev-dependencies]
-terminal = { package = "vce-terminal", version = "0.1.0", path = "../terminal" }
+terminal = { package = "vce-terminal", version = "0.1.1", path = "../terminal" }
 
 [lints]
 workspace = true

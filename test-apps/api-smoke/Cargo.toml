@@ -1,0 +1,12 @@
+[package]
+name = "vce-api-smoke"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+vce = { path = "../../crates/vce" }
+
+[lints]
+workspace = true

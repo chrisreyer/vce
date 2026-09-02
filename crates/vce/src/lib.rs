@@ -12,6 +12,28 @@
 //! driven interactively, from a script, or one captured command at a time.
 //! The `vce` binary and external applications therefore use the same OS and
 //! shell behavior without depending on the workspace's internal layer crates.
+//!
+//! # Example
+//!
+//! ```
+//! use vce::{FileMode, Machine, OsKind};
+//!
+//! let machine = Machine::builder(OsKind::Linux)
+//!     .username("apiuser")
+//!     .hostname("example-host")
+//!     .build()?;
+//! machine.configuration().write_file(
+//!     "/etc/example.conf",
+//!     b"enabled=yes\n",
+//!     FileMode::FILE_644,
+//! )?;
+//!
+//! let mut session = machine.session(None)?;
+//! let output = session.execute("cat /etc/example.conf")?;
+//! assert!(output.success());
+//! assert_eq!(output.stdout_text(), "enabled=yes\n");
+//! # Ok::<(), vce::MachineError>(())
+//! ```
 
 mod host;
 mod login_screen;
@@ -24,10 +46,11 @@ pub use crate::machine::{
     Service,
 };
 pub use engine::{
-    ActorId, Engine, Error as EngineError, EventType, Metadata, MetadataValue, ObjectEvent,
-    ObjectId, SubscriptionId, Timestamp, VirtualPath,
+    ActorId, AuthorizationData, CreateOptions, DetachedNamespace, Engine, Error as EngineError,
+    EventData, EventType, Id, Metadata, MetadataPatch, MetadataValue, Name, ObjectEvent, ObjectId,
+    ObjectKind, Operation, SubscriptionId, Timestamp, VirtualPath,
 };
-pub use os::{FileMode, OsError};
+pub use os::{AccessClass, FileMode, OsError, Permission};
 
 use os::Credentials;
 use os::unix::unix_os::UnixOs;
@@ -229,6 +252,7 @@ impl<'os> Session<'os> {
     ///
     /// The shell choice is the caller's (typically
     /// [`Session::default_choice`], the account's login shell).
+    #[doc(hidden)]
     pub fn unix(
         unix: &'os UnixOs,
         credentials: Credentials,
@@ -259,6 +283,7 @@ impl<'os> Session<'os> {
 
     /// Builds a Windows session: a PowerShell or cmd over the authenticated
     /// account.
+    #[doc(hidden)]
     pub fn windows(
         windows: &'os Windows,
         actor: engine::ActorId,
@@ -289,6 +314,7 @@ impl<'os> Session<'os> {
 
     /// The shell a Unix account's login shell declares (`/bin/zsh` on
     /// macOS, `/bin/bash` on Linux by default).
+    #[doc(hidden)]
     pub fn default_choice(credentials: &Credentials) -> ShellChoice {
         if credentials.user().shell().ends_with("/zsh") {
             ShellChoice::Zsh
@@ -299,6 +325,7 @@ impl<'os> Session<'os> {
 
     /// The default shell of a Windows session: PowerShell, as on a real
     /// modern system (cmd remains launchable with `--shell cmd`).
+    #[doc(hidden)]
     pub const fn default_windows_choice() -> ShellChoice {
         ShellChoice::PowerShell
     }
@@ -399,6 +426,7 @@ impl<'os> Session<'os> {
 /// Authenticates the standard user on a Unix OS (password equals the user
 /// name, the default account convention). The attempt lands in the login
 /// records either way, like every other path into the machine.
+#[doc(hidden)]
 pub fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, os::OsError> {
     login_with_password(unix, user_name, user_name)
 }
@@ -406,6 +434,7 @@ pub fn login(unix: &UnixOs, user_name: &str) -> Result<Credentials, os::OsError>
 /// Authenticates a Unix account with an explicit password.
 ///
 /// The attempt lands in the login records whether it succeeds or fails.
+#[doc(hidden)]
 pub fn login_with_password(
     unix: &UnixOs,
     user_name: &str,
@@ -423,6 +452,7 @@ pub fn login_with_password(
 /// An account without a password (a fresh install) opens without prompting;
 /// an account with one takes `password`, an interactive no-echo prompt, or —
 /// when stdin is not a terminal — the first line of standard input.
+#[doc(hidden)]
 pub fn login_windows(
     windows: &Windows,
     user_name: &str,
@@ -454,8 +484,9 @@ pub fn login_windows(
 }
 
 /// Prompts for a password with echo disabled, reading keys directly.
+#[doc(hidden)]
 pub fn prompt_password(prompt: &str) -> String {
-    use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use crossterm::event::{self, Event};
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::Write as _;
     let _ = enable_raw_mode();
@@ -470,18 +501,23 @@ pub fn prompt_password(prompt: &str) -> String {
             Ok(_) => continue,
             Err(_) => break,
         };
-        match key.code {
-            KeyCode::Enter => break,
-            KeyCode::Backspace => {
+        let Some(key) = crate::host::translate_key(&key) else {
+            continue;
+        };
+        match key.key {
+            engine::Key::Enter => break,
+            engine::Key::Backspace => {
                 password.pop();
             }
-            KeyCode::Char(ch) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && ch == 'c' {
+            engine::Key::Character => {
+                if key.ctrl && key.character == Some('c') {
                     password.clear();
                     break;
                 }
-                if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                    password.push(ch);
+                if !key.ctrl
+                    && let Some(character) = key.character
+                {
+                    password.push(character);
                 }
             }
             _ => {}

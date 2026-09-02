@@ -77,7 +77,7 @@ impl Defaults {
             };
             let _ = context
                 .stdout
-                .write(format!("{}\n", display(value)).as_bytes());
+                .write(format!("{}\n", display_single(value)).as_bytes());
         } else {
             // The `read` output shape: one line per key.
             for (key, value) in &dict {
@@ -236,5 +236,14 @@ fn display(value: &PlistValue) -> String {
                 "0".to_owned()
             }
         }
+    }
+}
+
+/// The value-only form printed by `defaults read <domain> <key>`.
+fn display_single(value: &PlistValue) -> String {
+    match value {
+        PlistValue::String(text) => text.clone(),
+        PlistValue::Integer(number) => number.to_string(),
+        PlistValue::Boolean(value) => u8::from(*value).to_string(),
     }
 }
