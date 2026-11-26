@@ -434,3 +434,65 @@ fn sudo_follows_the_sudoers_policy() {
     assert!(stderr.contains("syntax error"), "{stderr}");
     assert_eq!(configuration.run("visudo -c").unwrap().status(), 1);
 }
+
+#[test]
+fn machine_state_reads_the_same_way_on_every_os() {
+    let windows = Machine::builder(OsKind::Windows)
+        .username("jordan")
+        .build()
+        .unwrap();
+    let configuration = windows.configuration();
+    configuration
+        .run_checked("net user bob Welcome-2024! /add")
+        .unwrap();
+    assert!(windows.user_exists("BOB"));
+    assert!(windows.user_in_group("bob", "users"));
+    assert!(
+        windows
+            .accounts()
+            .unwrap()
+            .iter()
+            .any(|account| account.name == "Guest" && account.password_locked)
+    );
+    let spooler = windows
+        .services()
+        .unwrap()
+        .into_iter()
+        .find(|service| service.name == "Spooler")
+        .unwrap();
+    assert_eq!(
+        (spooler.state.as_str(), spooler.start_type.as_str()),
+        ("running", "auto")
+    );
+    configuration.run_checked("sc.exe stop Spooler").unwrap();
+    assert!(
+        windows
+            .services()
+            .unwrap()
+            .iter()
+            .any(|service| service.name == "Spooler" && service.state == "stopped")
+    );
+    windows.set_firewall_enabled(false).unwrap();
+    assert!(!windows.firewall_enabled().unwrap());
+    configuration
+        .run_checked("netsh advfirewall set allprofiles state on")
+        .unwrap();
+    assert!(windows.firewall_enabled().unwrap());
+    assert!(
+        windows
+            .shares()
+            .unwrap()
+            .iter()
+            .any(|(name, _, _)| name == "C$")
+    );
+
+    let mac = Machine::builder(OsKind::MacOS)
+        .username("jordan")
+        .build()
+        .unwrap();
+    assert!(!mac.firewall_enabled().unwrap());
+    mac.configuration()
+        .run_checked("/usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on")
+        .unwrap();
+    assert!(mac.firewall_enabled().unwrap());
+}

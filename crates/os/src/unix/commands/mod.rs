@@ -136,6 +136,7 @@ pub fn install(
         ("/bin", "true", Arc::new(True)),
         ("/bin", "false", Arc::new(False)),
         ("/usr/bin", "nano", Arc::new(Nano)),
+        ("/usr/bin", "pico", Arc::new(Nano)),
         ("/usr/bin", "wc", Arc::new(Wc)),
         ("/usr/bin", "head", Arc::new(Head)),
         ("/usr/bin", "tail", Arc::new(Tail)),

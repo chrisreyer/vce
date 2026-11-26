@@ -153,8 +153,10 @@ fn end_to_end_shell_operations() {
         terminal::KeyEvent::character('h'),
         terminal::KeyEvent::character('i'),
         terminal::KeyEvent::ctrl('x'),
-        // A modified buffer asks before exiting: answer Y to write.
+        // A modified buffer asks before exiting: Y, then Enter accepts
+        // the file name.
         terminal::KeyEvent::character('y'),
+        terminal::KeyEvent::special(terminal::Key::Enter),
     ]);
     let mut nano_stdin = BytesInput::new(b"");
     let mut nano_stdout = BytesOutput::new();
@@ -176,7 +178,7 @@ fn end_to_end_shell_operations() {
         &mut cat_stderr,
     );
 
-    // nano 2.x always ends the written file with a newline.
+    // nano ends the written file with a newline.
     assert_eq!(cat_nano.bytes(), b"hi\n");
 
     // File mutation generates synchronous events

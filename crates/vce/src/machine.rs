@@ -48,6 +48,9 @@ pub enum Capability {
     Preferences,
 }
 
+/// The macOS application firewall's preference domain.
+const MACOS_FIREWALL: &str = "/Library/Preferences/com.apple.alf.plist";
+
 /// Public account state, independent of VCE's internal OS representation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -343,20 +346,22 @@ impl Machine {
                 Capability::Processes,
                 Capability::Preferences,
             ]),
-            OsKind::Windows => capabilities.retain(|capability| {
-                matches!(
-                    capability,
-                    Capability::CheckedCommandExecution | Capability::SessionCancellation
-                )
-            }),
-        }
-        if self.os_kind() == OsKind::Windows {
-            capabilities.extend([
-                Capability::Processes,
-                Capability::AuthenticationPolicy,
-                Capability::Audit,
-                Capability::Registry,
-            ]);
+            OsKind::Windows => {
+                capabilities.retain(|capability| {
+                    matches!(
+                        capability,
+                        Capability::CheckedCommandExecution | Capability::SessionCancellation
+                    )
+                });
+                capabilities.extend([
+                    Capability::Identity,
+                    Capability::Services,
+                    Capability::Processes,
+                    Capability::AuthenticationPolicy,
+                    Capability::Audit,
+                    Capability::Registry,
+                ]);
+            }
         }
         capabilities.sort_unstable();
         capabilities
@@ -379,16 +384,29 @@ impl Machine {
         }
     }
 
-    /// All Unix accounts, sorted by numeric id.
+    /// All accounts: Unix accounts in `/etc/passwd` order, or the Windows
+    /// SAM's local accounts (id is the RID, `password_locked` is
+    /// "disabled").
     pub fn accounts(&self) -> Result<Vec<Account>, MachineError> {
         let unix = match &self.inner {
             MachineInner::Linux(os) => os.unix(),
             MachineInner::MacOS(os) => os.unix(),
-            MachineInner::Windows(_) => {
-                return Err(MachineError::UnsupportedCapability {
-                    capability: Capability::Identity,
-                    os: self.os_kind(),
-                });
+            MachineInner::Windows(os) => {
+                return Ok(os
+                    .users()
+                    .users()
+                    .into_iter()
+                    .map(|user| Account {
+                        name: user.name().to_owned(),
+                        id: user.rid(),
+                        // Local accounts' primary group is "None" (513).
+                        primary_group_id: 513,
+                        full_name: String::new(),
+                        home: format!("C:\\Users\\{}", user.name()),
+                        shell: String::new(),
+                        password_locked: !user.enabled(),
+                    })
+                    .collect());
             }
         };
         Ok(unix
@@ -407,16 +425,31 @@ impl Machine {
             .collect())
     }
 
-    /// All Unix groups, sorted by numeric id.
+    /// All groups: Unix groups in `/etc/group` order, or the Windows local
+    /// groups (id is the well-known alias RID where there is one).
     pub fn groups(&self) -> Result<Vec<Group>, MachineError> {
         let unix = match &self.inner {
             MachineInner::Linux(os) => os.unix(),
             MachineInner::MacOS(os) => os.unix(),
-            MachineInner::Windows(_) => {
-                return Err(MachineError::UnsupportedCapability {
-                    capability: Capability::Identity,
-                    os: self.os_kind(),
-                });
+            MachineInner::Windows(os) => {
+                return Ok(os
+                    .groups()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, group)| Group {
+                        id: match group.name.to_ascii_lowercase().as_str() {
+                            "administrators" => 544,
+                            "users" => 545,
+                            "guests" => 546,
+                            "power users" => 547,
+                            "backup operators" => 551,
+                            "remote desktop users" => 555,
+                            _ => 1000 + u32::try_from(index).unwrap_or(0),
+                        },
+                        name: group.name,
+                        members: group.members,
+                    })
+                    .collect());
             }
         };
         Ok(unix
@@ -431,13 +464,31 @@ impl Machine {
             .collect())
     }
 
-    /// All installed Linux services, read from unit, wants, and runtime files.
+    /// All services: Linux units (from unit, wants, and runtime files) or
+    /// the Windows service database (`running`/`stopped`;
+    /// `auto`/`demand`/`disabled`).
     pub fn services(&self) -> Result<Vec<Service>, MachineError> {
-        let MachineInner::Linux(os) = &self.inner else {
-            return Err(MachineError::UnsupportedCapability {
-                capability: Capability::Services,
-                os: self.os_kind(),
-            });
+        let os = match &self.inner {
+            MachineInner::Linux(os) => os,
+            MachineInner::Windows(os) => {
+                let services = os.service_state()?;
+                return Ok(services
+                    .entries()?
+                    .into_iter()
+                    .map(|(name, object)| Service {
+                        description: services.display_name(object),
+                        state: services.state(object),
+                        start_type: services.start_type(object),
+                        name,
+                    })
+                    .collect());
+            }
+            MachineInner::MacOS(_) => {
+                return Err(MachineError::UnsupportedCapability {
+                    capability: Capability::Services,
+                    os: self.os_kind(),
+                });
+            }
         };
         let actor = Some(self.admin_actor()?);
         let state = os.unix().service_state()?;
@@ -453,6 +504,14 @@ impl Machine {
                 })
             })
             .collect()
+    }
+
+    /// The Windows SMB shares, `(name, path, remark)`.
+    pub fn shares(&self) -> Result<Vec<(String, String, String)>, MachineError> {
+        let MachineInner::Windows(os) = &self.inner else {
+            return Err(MachineError::Unsupported("shares are Windows state"));
+        };
+        Ok(os.shares()?.entries()?)
     }
 
     /// The Linux UFW rules, read from `/etc/ufw/user.rules`.
@@ -920,12 +979,16 @@ impl Machine {
         }
     }
 
-    /// Checks whether a Unix user exists.
+    /// Whether an account exists (Windows names are case-insensitive).
     pub fn user_exists(&self, username: &str) -> bool {
         match &self.inner {
             MachineInner::Linux(os) => os.unix().users().by_name(username).is_some(),
             MachineInner::MacOS(os) => os.unix().users().by_name(username).is_some(),
-            MachineInner::Windows(_) => false,
+            MachineInner::Windows(os) => os
+                .users()
+                .users()
+                .iter()
+                .any(|user| user.name().eq_ignore_ascii_case(username)),
         }
     }
 
@@ -999,34 +1062,33 @@ impl Machine {
         }
     }
 
-    /// Checks whether a user is a member of a group.
+    /// Whether a user is a member of a group (primary or supplementary on
+    /// Unix; a local group member on Windows).
     pub fn user_in_group(&self, username: &str, group_name: &str) -> bool {
-        match &self.inner {
-            MachineInner::Linux(os) => {
-                let unix = os.unix();
-                let Some(user) = unix.users().by_name(username) else {
-                    return false;
-                };
-                let Some(group) = unix.groups().by_name(group_name) else {
-                    return false;
-                };
-                user.primary_group() == group.gid() || group.has_member(user.name())
+        let unix = match &self.inner {
+            MachineInner::Linux(os) => os.unix(),
+            MachineInner::MacOS(os) => os.unix(),
+            MachineInner::Windows(os) => {
+                return os.groups().iter().any(|group| {
+                    group.name.eq_ignore_ascii_case(group_name)
+                        && group
+                            .members
+                            .iter()
+                            .any(|member| member.eq_ignore_ascii_case(username))
+                });
             }
-            MachineInner::MacOS(os) => {
-                let unix = os.unix();
-                let Some(user) = unix.users().by_name(username) else {
-                    return false;
-                };
-                let Some(group) = unix.groups().by_name(group_name) else {
-                    return false;
-                };
-                user.primary_group() == group.gid() || group.has_member(user.name())
-            }
-            MachineInner::Windows(_) => false,
-        }
+        };
+        let Some(user) = unix.users().by_name(username) else {
+            return false;
+        };
+        let Some(group) = unix.groups().by_name(group_name) else {
+            return false;
+        };
+        user.primary_group() == group.gid() || group.has_member(user.name())
     }
 
-    /// Enables or disables UFW on Linux.
+    /// Turns the host firewall on or off: UFW, the macOS application
+    /// firewall's `globalstate`, or Windows Defender Firewall.
     pub fn set_firewall_enabled(&self, enabled: bool) -> Result<(), MachineError> {
         match &self.inner {
             MachineInner::Linux(os) => {
@@ -1035,31 +1097,27 @@ impl Machine {
                     .set_enabled(Some(self.admin_actor()?), enabled)?;
                 Ok(())
             }
-            MachineInner::MacOS(_) => Err(MachineError::Unsupported(
-                "use the macOS application-firewall API or socketfilterfw",
-            )),
-            MachineInner::Windows(_) => Err(MachineError::Unsupported(
-                "set_firewall_enabled is not available on Windows",
-            )),
+            MachineInner::MacOS(_) => self.configuration().set_preference(
+                MACOS_FIREWALL,
+                "globalstate",
+                PreferenceValue::Integer(i64::from(enabled)),
+            ),
+            MachineInner::Windows(os) => Ok(os.firewall()?.set_enabled(enabled)?),
         }
     }
 
-    /// Checks whether the firewall is enabled.
+    /// Whether the host firewall is on.
     pub fn firewall_enabled(&self) -> Result<bool, MachineError> {
         match &self.inner {
-            MachineInner::Linux(os) => {
-                let enabled = os
-                    .unix()
-                    .firewall()?
-                    .is_enabled(Some(self.admin_actor()?))?;
-                Ok(enabled)
-            }
-            MachineInner::MacOS(_) => Err(MachineError::Unsupported(
-                "use the macOS application-firewall API or socketfilterfw",
+            MachineInner::Linux(os) => Ok(os
+                .unix()
+                .firewall()?
+                .is_enabled(Some(self.admin_actor()?))?),
+            MachineInner::MacOS(_) => Ok(matches!(
+                self.preferences(MACOS_FIREWALL)?.get("globalstate"),
+                Some(PreferenceValue::Integer(state)) if *state > 0
             )),
-            MachineInner::Windows(_) => Err(MachineError::Unsupported(
-                "firewall_enabled is not available on Windows",
-            )),
+            MachineInner::Windows(os) => Ok(os.firewall()?.is_enabled()?),
         }
     }
 

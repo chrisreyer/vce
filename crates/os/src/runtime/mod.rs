@@ -18,7 +18,7 @@ mod command;
 mod executable;
 mod executor;
 mod exit_status;
-mod resolution;
+pub(crate) mod resolution;
 
 pub use command::{Command, CommandContext};
 pub use executable::{Executable, ResolvedExecutable, Shebang};
