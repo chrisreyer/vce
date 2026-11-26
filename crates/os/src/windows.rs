@@ -78,6 +78,11 @@ const LAYOUT: &[&str] = &[
     "/Program Files",
     "/Program Files (x86)",
     "/ProgramData",
+    "/ProgramData/Microsoft",
+    "/ProgramData/Microsoft/Windows",
+    "/ProgramData/Microsoft/Windows/Start Menu",
+    "/ProgramData/Microsoft/Windows/Start Menu/Programs",
+    "/ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp",
     "/Users",
     "/Users/Administrator",
     "/Users/Public",
@@ -533,6 +538,8 @@ impl Windows {
         let policy = WindowsAuthorizationPolicy::new(Arc::clone(&users));
         let engine = Engine::new(Box::new(policy), Box::new(VirtualClock::new()));
         engine.set_time(boot_time);
+        // NTFS: names are case-insensitive, case-preserving.
+        engine.set_case_insensitive_names(true);
 
         let mut environment = Environment::new();
         environment.set(crate::environment::PATH_KEY, PATH);
@@ -553,7 +560,7 @@ impl Windows {
             ("DefaultAccount", DEFAULT_ACCOUNT_RID),
             ("WDAGUtilityAccount", WDAG_UTILITY_ACCOUNT_RID),
         ] {
-            let _ = users.add(WindowsUser::new(name, rid));
+            let _ = users.add(WindowsUser::new(name, rid).with_enabled(false));
         }
         let windows = Self {
             engine,
@@ -982,7 +989,7 @@ impl Windows {
             ),
             (
                 "Spooler",
-                "stopped",
+                "running",
                 "auto",
                 "Print Spooler",
                 "C:\\Windows\\System32\\spoolsv.exe",
@@ -998,7 +1005,7 @@ impl Windows {
             ),
             (
                 "TermService",
-                "running",
+                "stopped",
                 "demand",
                 "Remote Desktop Services",
                 "C:\\Windows\\System32\\svchost.exe -k NetworkService",
@@ -1006,12 +1013,7 @@ impl Windows {
             ),
         ] {
             let path = format!("{}/{}", crate::windows::service_state::SERVICES_KEY, name);
-            let start = match start_type {
-                "disabled" => "0",
-                "system" => "1",
-                "auto" => "2",
-                _ => "3",
-            };
+            let start = crate::windows::service_state::start_dword(start_type).unwrap_or("3");
             registry.set_value(actor, "HKLM", &path, "Start", "REG_DWORD", start)?;
             registry.set_value(actor, "HKLM", &path, "State", "REG_SZ", state)?;
             registry.set_value(actor, "HKLM", &path, "DisplayName", "REG_SZ", display)?;

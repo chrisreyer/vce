@@ -352,23 +352,20 @@ impl<'os> crate::Shell for Zsh<'os> {
         ))
     }
 
+    /// macOS's default `PROMPT`, `%n@%m %1~ %# `: the last component
+    /// of the directory, `~` for home.
     fn prompt(&self, hostname: &str) -> String {
-        // Zsh abbreviates the home directory to `~` in the prompt.
-        let home = self.core.credentials().user().home();
-        let cwd = self.core.cwd();
-        let display = if cwd.to_string() == home {
-            "~".to_owned()
-        } else if let Some(rest) = cwd.to_string().strip_prefix(&format!("{home}/")) {
-            format!("~/{rest}")
-        } else {
-            cwd.to_string()
+        let credentials = self.core.credentials();
+        let directory = crate::core::tilde(self.core.cwd(), credentials.user().home());
+        let last = match directory.rsplit_once('/') {
+            Some((_, "")) | None => directory.as_str(),
+            Some((_, last)) => last,
         };
         format!(
-            "{}@{}:{}{} ",
-            self.core.credentials().username(),
-            hostname,
-            display,
-            '%'
+            "{}@{} {last} {} ",
+            credentials.username(),
+            crate::core::short_hostname(hostname),
+            if credentials.is_root() { '#' } else { '%' }
         )
     }
 
@@ -450,9 +447,11 @@ mod tests {
     #[test]
     fn zsh_prompt_abbreviates_home() {
         let mut shell = test_shell();
-        assert_eq!(shell.prompt("demo-host"), "demo@demo-host:~% ");
+        assert_eq!(shell.prompt("demo-host.local"), "demo@demo-host ~ % ");
         run(&mut shell, "cd /etc");
-        assert_eq!(shell.prompt("demo-host"), "demo@demo-host:/etc% ");
+        assert_eq!(shell.prompt("demo-host"), "demo@demo-host etc % ");
+        run(&mut shell, "cd /");
+        assert_eq!(shell.prompt("demo-host"), "demo@demo-host / % ");
     }
 
     #[test]

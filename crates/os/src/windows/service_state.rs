@@ -79,27 +79,23 @@ impl<'a> ServiceState<'a> {
         self.set_value(object, STATE_VALUE, "REG_SZ", state)
     }
 
-    /// A service's start type (`disabled`/`system`/`auto`/`demand`), from
-    /// its `Start` REG_DWORD.
+    /// A service's start type (`boot`/`system`/`auto`/`demand`/`disabled`),
+    /// from its `Start` REG_DWORD.
     pub fn start_type(&self, object: ObjectId) -> String {
         match self.value(object, START_VALUE).trim().parse::<u32>() {
-            Ok(0) => "disabled".to_owned(),
-            Ok(1) => "system".to_owned(),
-            Ok(2) => "auto".to_owned(),
-            Ok(3) => "demand".to_owned(),
-            _ => "auto".to_owned(),
+            Ok(0) => "boot",
+            Ok(1) => "system",
+            Ok(3) => "demand",
+            Ok(4) => "disabled",
+            _ => "auto",
         }
+        .to_owned()
     }
 
     /// Sets a service's start type, as its `Start` REG_DWORD.
     pub fn set_start_type(&self, object: ObjectId, start_type: &str) -> Result<(), OsError> {
-        let dword = match start_type {
-            "disabled" => "0",
-            "system" => "1",
-            "auto" => "2",
-            "demand" => "3",
-            _ => return Err(OsError::InvalidPathArgument(start_type.to_owned())),
-        };
+        let dword = start_dword(start_type)
+            .ok_or_else(|| OsError::InvalidPathArgument(start_type.to_owned()))?;
         self.set_value(object, START_VALUE, "REG_DWORD", dword)
     }
 
@@ -139,4 +135,17 @@ impl<'a> ServiceState<'a> {
         self.registry
             .set_value_at(Some(Windows::admin_actor()), object, name, value_type, data)
     }
+}
+
+/// The `Start` REG_DWORD of a start type, as the Service Control Manager
+/// stores it.
+pub(crate) fn start_dword(start_type: &str) -> Option<&'static str> {
+    Some(match start_type {
+        "boot" => "0",
+        "system" => "1",
+        "auto" => "2",
+        "demand" => "3",
+        "disabled" => "4",
+        _ => return None,
+    })
 }

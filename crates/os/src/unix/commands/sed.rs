@@ -1,16 +1,18 @@
-//! The `sed` command: stream editing of text files.
+//! The `sed` command: GNU stream editing.
 //!
-//! The common forms real administrators use for configuration hardening:
-//! `sed -i 's/old/new/' FILE`, `sed -i 's/old/new/g' FILE`,
-//! `sed -i '/pattern/d' FILE` (line deletion), and inspection forms like
-//! `sed -n '1p' FILE` or `sed -n '/^Key/p' FILE`. Commands compose with
-//! `;` (`sed -i '/^#/d;/^$/d' FILE`), and each command may carry an
-//! address: a line number, `$` for the last line, or `/pattern/`.
-//! Reading without `-i` writes the transformed stream; `-n` suppresses
-//! the default echo so only `p` prints.
+//! Supports what administrators actually type: `-n`, `-i[SUFFIX]`, `-E`/`-r`,
+//! `-e`, reading files or standard input; addresses (`N`, `$`, `/re/`,
+//! `/re/I`, ranges `a,b` and `a,+N`, negation `!`); and the commands
+//! `s///` (flags `g`, `p`, `I`, `N`), `d`, `p`, `q`, `Q`, `a`, `i`, `c`,
+//! `=`, and `y`. Patterns are POSIX regular expressions
+//! ([`crate::unix::pattern`]). Grouping with `{}` is not implemented and is
+//! reported as an unknown command rather than misinterpreted.
+
+use regex::Regex;
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
+use crate::unix::pattern::{self, Dialect};
 
 /// The `sed` command.
 pub struct Sed;
@@ -21,449 +23,860 @@ impl Command for Sed {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let args: Vec<String> = context.argv.iter().skip(1).cloned().collect();
-        let mut in_place = false;
         let mut quiet = false;
-        let mut expressions: Vec<String> = Vec::new();
-        let mut targets: Vec<String> = Vec::new();
+        let mut in_place: Option<String> = None;
+        let mut dialect = Dialect::Basic;
+        let mut scripts: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        let args: Vec<String> = context.argv.iter().skip(1).cloned().collect();
         let mut index = 0;
+        let mut options_done = false;
         while index < args.len() {
-            match args[index].as_str() {
-                "-i" | "--in-place" => in_place = true,
-                "-n" | "--quiet" | "--silent" => quiet = true,
-                "-E" | "-r" => {}
-                "-e" => {
-                    index += 1;
-                    if let Some(expression) = args.get(index) {
-                        expressions.push(expression.clone());
-                    }
-                }
-                other if other.starts_with('-') => {
-                    let _ = context
-                        .stderr
-                        .write(format!("sed: invalid option -- '{other}'\n").as_bytes());
-                    return Ok(ExitStatus::FAILURE);
-                }
-                other if expressions.is_empty() => expressions.push(other.to_owned()),
-                other => targets.push(other.to_owned()),
-            }
+            let arg = &args[index];
             index += 1;
+            if options_done || arg == "-" || !arg.starts_with('-') {
+                files.push(arg.clone());
+                continue;
+            }
+            if arg == "--" {
+                options_done = true;
+                continue;
+            }
+            if let Some(long) = arg.strip_prefix("--") {
+                match long.split_once('=') {
+                    Some(("in-place", suffix)) => in_place = Some(suffix.to_owned()),
+                    Some(("expression", script)) => scripts.push(script.to_owned()),
+                    None if long == "in-place" => in_place = Some(String::new()),
+                    None if long == "quiet" || long == "silent" => quiet = true,
+                    None if long == "regexp-extended" => dialect = Dialect::Extended,
+                    None if long == "expression" => match args.get(index) {
+                        Some(script) => {
+                            scripts.push(script.clone());
+                            index += 1;
+                        }
+                        None => {
+                            return usage(context, "option '--expression' requires an argument");
+                        }
+                    },
+                    _ => return usage(context, &format!("unrecognized option '{arg}'")),
+                }
+                continue;
+            }
+            let flags: Vec<char> = arg[1..].chars().collect();
+            let mut position = 0;
+            while position < flags.len() {
+                match flags[position] {
+                    'n' => quiet = true,
+                    'E' | 'r' => dialect = Dialect::Extended,
+                    's' => {}
+                    'i' => {
+                        // GNU attaches the optional suffix (`-i.bak`); BSD
+                        // (macOS) takes it as the next argument, so the
+                        // no-backup form there is `-i ''`.
+                        let attached: String = flags[position + 1..].iter().collect();
+                        in_place = Some(if attached.is_empty() && context.os.name() == "macOS" {
+                            let suffix = args.get(index).cloned().unwrap_or_default();
+                            index += 1;
+                            suffix
+                        } else {
+                            attached
+                        });
+                        break;
+                    }
+                    'e' => {
+                        let rest: String = flags[position + 1..].iter().collect();
+                        if !rest.is_empty() {
+                            scripts.push(rest);
+                        } else if let Some(script) = args.get(index) {
+                            scripts.push(script.clone());
+                            index += 1;
+                        } else {
+                            return usage(context, "option requires an argument -- 'e'");
+                        }
+                        break;
+                    }
+                    other => return usage(context, &format!("invalid option -- '{other}'")),
+                }
+                position += 1;
+            }
         }
-        if expressions.is_empty() || targets.is_empty() {
-            let _ = context
-                .stderr
-                .write(b"sed: usage: sed [-n] [-i] [-e 'script'...] 'script' [FILE...]\n");
-            return Ok(ExitStatus::FAILURE);
+        if scripts.is_empty() {
+            if files.is_empty() {
+                return usage(context, "no script specified");
+            }
+            scripts.push(files.remove(0));
         }
-        // One script, possibly several `-e` chunks or `;`-joined commands.
-        let script = match parse_script(&expressions.join(";")) {
-            Some(script) => script,
-            None => {
+        let mut program = match parse_program(&scripts.join("\n"), dialect) {
+            Ok(program) => program,
+            Err(message) => {
                 let _ = context
                     .stderr
-                    .write(b"sed: -e expression #1: unknown command\n");
+                    .write(format!("sed: -e expression #1, char 0: {message}\n").as_bytes());
                 return Ok(ExitStatus::FAILURE);
             }
         };
-        for target in &targets {
-            self.run_on_file(context, &script, quiet, in_place, target)?;
+
+        let mut status = ExitStatus::SUCCESS;
+        if let Some(suffix) = in_place {
+            if files.is_empty() {
+                let _ = context.stderr.write(b"sed: no input files\n");
+                return Ok(ExitStatus::FAILURE);
+            }
+            for file in &files {
+                let Some(text) = read_input(context, file, &mut status) else {
+                    continue;
+                };
+                program.reset();
+                let output = program.run(&[text.as_str()], quiet);
+                if let Err(error) = write_in_place(context, file, &suffix, &text, &output.text) {
+                    let _ = context
+                        .stderr
+                        .write(format!("sed: couldn't edit {file}: {error}\n").as_bytes());
+                    status = ExitStatus::new(4);
+                }
+                if let Some(code) = output.exit {
+                    return Ok(ExitStatus::new(code));
+                }
+            }
+            return Ok(status);
         }
-        Ok(ExitStatus::SUCCESS)
+
+        if files.is_empty() {
+            files.push("-".to_owned());
+        }
+        let mut inputs = Vec::new();
+        for file in &files {
+            if let Some(text) = read_input(context, file, &mut status) {
+                inputs.push(text);
+            }
+        }
+        let borrowed: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        let output = program.run(&borrowed, quiet);
+        let _ = context.stdout.write(output.text.as_bytes());
+        Ok(output.exit.map_or(status, ExitStatus::new))
     }
 }
 
-impl Sed {
-    /// Applies the script to one file's text.
-    fn run_on_file(
-        &self,
-        context: &mut CommandContext<'_, '_, '_, '_>,
-        script: &[ScriptItem],
-        quiet: bool,
-        in_place: bool,
-        target: &str,
-    ) -> Result<(), OsError> {
-        let path = context.resolve_path(target)?;
-        let object = context
-            .os
-            .engine()
-            .lookup(Some(context.credentials.actor()), &path)?;
-        let Some(content) = context
-            .os
-            .engine()
-            .read(Some(context.credentials.actor()), object)?
-        else {
-            return Ok(());
+fn usage(
+    context: &mut CommandContext<'_, '_, '_, '_>,
+    message: &str,
+) -> Result<ExitStatus, OsError> {
+    let _ = context.stderr.write(
+        format!(
+            "sed: {message}\nUsage: sed [OPTION]... {{script-only-if-no-other-script}} [input-file]...\n"
+        )
+        .as_bytes(),
+    );
+    Ok(ExitStatus::FAILURE)
+}
+
+fn read_input(
+    context: &mut CommandContext<'_, '_, '_, '_>,
+    file: &str,
+    status: &mut ExitStatus,
+) -> Option<String> {
+    if file == "-" {
+        let mut bytes = Vec::new();
+        let _ = context.stdin.read_to_end(&mut bytes);
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let actor = Some(context.credentials.actor());
+    let result = context.resolve_path(file).and_then(|path| {
+        let object = context.os.engine().lookup(actor, &path)?;
+        Ok(context.os.engine().read(actor, object)?)
+    });
+    match result {
+        Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(None) => {
+            let _ = context
+                .stderr
+                .write(format!("sed: couldn't edit {file}: not a regular file\n").as_bytes());
+            *status = ExitStatus::new(4);
+            None
+        }
+        Err(error) => {
+            let _ = context
+                .stderr
+                .write(format!("sed: can't read {file}: {error}\n").as_bytes());
+            *status = ExitStatus::USAGE;
+            None
+        }
+    }
+}
+
+fn write_in_place(
+    context: &mut CommandContext<'_, '_, '_, '_>,
+    file: &str,
+    suffix: &str,
+    original: &str,
+    text: &str,
+) -> Result<(), OsError> {
+    let actor = Some(context.credentials.actor());
+    let path = context.resolve_path(file)?;
+    let object = context.os.engine().lookup(actor, &path)?;
+    if !suffix.is_empty() {
+        let backup = if suffix.contains('*') {
+            suffix.replace('*', path.name().unwrap_or(file))
+        } else {
+            format!("{file}{suffix}")
         };
-        let text = String::from_utf8_lossy(&content);
-        let ended_with_newline = text.ends_with('\n');
-        let total = text.lines().count();
-        // Each input line becomes zero or more output lines: `d` drops it,
-        // `p` adds copies, and unless `-n` the transformed line follows.
-        let mut output: Vec<String> = Vec::new();
-        for (offset, line) in text.lines().enumerate() {
-            let line_number = offset + 1;
-            let mut work = line.to_owned();
-            let mut deleted = false;
-            for item in script {
-                if !item.address.matches(line_number, total, &work) {
+        let backup_path = context.resolve_path(&backup)?;
+        match context.os.engine().lookup(actor, &backup_path) {
+            Ok(existing) => {
+                context
+                    .os
+                    .engine()
+                    .write(actor, existing, original.as_bytes().to_vec())?;
+            }
+            Err(_) => {
+                let parent_path = backup_path.parent().unwrap_or_else(|| path.clone());
+                let parent = context.os.engine().lookup(actor, &parent_path)?;
+                let name = engine::Name::new(backup_path.name().unwrap_or(&backup))?;
+                context.os.create_file(
+                    context.credentials,
+                    parent,
+                    name,
+                    Some(original.as_bytes().to_vec()),
+                    crate::unix::mode::FileMode::FILE_644,
+                )?;
+            }
+        }
+    }
+    context
+        .os
+        .engine()
+        .write(actor, object, text.as_bytes().to_vec())?;
+    Ok(())
+}
+
+/// A line selector.
+enum Address {
+    Line(usize),
+    Last,
+    Pattern(Regex),
+}
+
+/// The end of a range.
+enum RangeEnd {
+    Address(Address),
+    Relative(usize),
+}
+
+enum Replacement {
+    Literal(String),
+    Whole,
+    Group(usize),
+}
+
+enum Action {
+    Substitute {
+        regex: Regex,
+        replacement: Vec<Replacement>,
+        global: bool,
+        occurrence: usize,
+        print: bool,
+    },
+    Translate(Vec<(char, char)>),
+    Delete,
+    Print,
+    LineNumber,
+    Quit {
+        code: u8,
+        print: bool,
+    },
+    Append(String),
+    Insert(String),
+    Change(String),
+}
+
+struct Item {
+    start: Option<Address>,
+    end: Option<RangeEnd>,
+    negate: bool,
+    action: Action,
+    /// `Some` while a range is open; the inner value is the closing line
+    /// of a relative (`,+N`) range.
+    active_until: Option<Option<usize>>,
+}
+
+struct Program {
+    items: Vec<Item>,
+}
+
+struct Output {
+    text: String,
+    exit: Option<u8>,
+}
+
+fn emit(out: &mut String, text: &str) {
+    out.push_str(text);
+    out.push('\n');
+}
+
+impl Program {
+    fn reset(&mut self) {
+        for item in &mut self.items {
+            item.active_until = None;
+        }
+    }
+
+    /// Runs the program over the concatenated inputs.
+    fn run(&mut self, inputs: &[&str], quiet: bool) -> Output {
+        let lines: Vec<&str> = inputs.iter().flat_map(|text| text.lines()).collect();
+        let ends_with_newline = inputs
+            .iter()
+            .rev()
+            .find(|text| !text.is_empty())
+            .is_none_or(|text| text.ends_with('\n'));
+        let total = lines.len();
+        let mut out = String::new();
+        for (offset, line) in lines.iter().enumerate() {
+            let number = offset + 1;
+            let mut space = (*line).to_owned();
+            let mut appended: Vec<String> = Vec::new();
+            let mut autoprint = !quiet;
+            let mut quit: Option<(u8, bool)> = None;
+            for item in &mut self.items {
+                if !item.selects(number, total, &space) {
                     continue;
                 }
-                match &item.command {
-                    SedCommand::Delete => {
-                        deleted = true;
-                        break;
-                    }
-                    SedCommand::Print => output.push(work.clone()),
-                    SedCommand::Substitute {
-                        pattern,
+                match &item.action {
+                    Action::Substitute {
+                        regex,
                         replacement,
                         global,
+                        occurrence,
+                        print,
                     } => {
-                        work = substitute_in_line(&work, pattern, replacement, *global);
+                        if let Some(result) =
+                            substitute(&space, regex, replacement, *global, *occurrence)
+                        {
+                            space = result;
+                            if *print {
+                                emit(&mut out, &space);
+                            }
+                        }
+                    }
+                    Action::Translate(pairs) => {
+                        space = space
+                            .chars()
+                            .map(|ch| {
+                                pairs
+                                    .iter()
+                                    .find(|(from, _)| *from == ch)
+                                    .map_or(ch, |pair| pair.1)
+                            })
+                            .collect();
+                    }
+                    Action::Delete => {
+                        autoprint = false;
+                        break;
+                    }
+                    Action::Print => emit(&mut out, &space),
+                    Action::LineNumber => emit(&mut out, &number.to_string()),
+                    Action::Append(text) => appended.push(text.clone()),
+                    Action::Insert(text) => emit(&mut out, text),
+                    Action::Change(text) => {
+                        emit(&mut out, text);
+                        autoprint = false;
+                        break;
+                    }
+                    Action::Quit { code, print } => {
+                        quit = Some((*code, *print));
+                        break;
                     }
                 }
             }
-            if !deleted && !quiet {
-                output.push(work);
+            if autoprint && quit.is_none_or(|(_, print)| print) {
+                emit(&mut out, &space);
+            }
+            for text in appended {
+                emit(&mut out, &text);
+            }
+            if let Some((code, _)) = quit {
+                return Output {
+                    text: out,
+                    exit: (code != 0).then_some(code),
+                };
             }
         }
-        let joined = output.join("\n");
-        let result = if ended_with_newline && !joined.is_empty() {
-            format!("{joined}\n")
-        } else {
-            joined
-        };
-        if in_place {
-            context.os.engine().write(
-                Some(context.credentials.actor()),
-                object,
-                result.into_bytes(),
-            )?;
-        } else {
-            let _ = context.stdout.write(result.as_bytes());
-            if !result.is_empty() && !result.ends_with('\n') {
-                let _ = context.stdout.write(b"\n");
-            }
+        if !ends_with_newline && out.ends_with('\n') {
+            out.pop();
         }
-        Ok(())
+        Output {
+            text: out,
+            exit: None,
+        }
     }
-}
-
-/// One script entry: an optional address plus the command it gates.
-struct ScriptItem {
-    address: Address,
-    command: SedCommand,
-}
-
-/// A command's address: which lines it applies to.
-enum Address {
-    /// Applies to every line.
-    Every,
-    /// A specific 1-based line number.
-    Line(usize),
-    /// The last line.
-    Last,
-    /// Lines matching a basic pattern.
-    Pattern(String),
 }
 
 impl Address {
-    fn matches(&self, line_number: usize, total: usize, line: &str) -> bool {
+    fn matches(&self, number: usize, total: usize, line: &str) -> bool {
         match self {
-            Address::Every => true,
-            Address::Line(number) => *number == line_number,
-            Address::Last => line_number == total,
-            Address::Pattern(pattern) => find_match(line, pattern).is_some(),
+            Address::Line(target) => *target == number,
+            Address::Last => number == total,
+            Address::Pattern(regex) => regex.is_match(line),
         }
     }
 }
 
-/// A parsed `sed` command.
-#[derive(Debug, PartialEq, Eq)]
-enum SedCommand {
-    /// `s/pattern/replacement/[g]`.
-    Substitute {
-        /// The search pattern.
-        pattern: String,
-        /// The replacement text.
-        replacement: String,
-        /// Whether the `g` flag replaces every occurrence.
-        global: bool,
-    },
-    /// `d`: delete the line.
-    Delete,
-    /// `p`: print a copy of the line.
-    Print,
-}
-
-/// The pattern with its anchors removed: the literal body being matched.
-fn pattern_body(pattern: &str) -> &str {
-    let body = pattern.strip_prefix('^').unwrap_or(pattern);
-    if !body.is_empty() && pattern.ends_with('$') {
-        body.strip_suffix('$').unwrap_or(body)
-    } else {
-        body
+impl Item {
+    fn selects(&mut self, number: usize, total: usize, line: &str) -> bool {
+        let selected = match (&self.start, &self.end) {
+            (None, _) => true,
+            (Some(start), None) => start.matches(number, total, line),
+            (Some(start), Some(end)) => {
+                if let Some(until) = self.active_until {
+                    let closes = match (end, until) {
+                        (RangeEnd::Relative(_), Some(last)) => number >= last,
+                        (RangeEnd::Relative(_), None) => true,
+                        (RangeEnd::Address(Address::Line(last)), _) => number >= *last,
+                        (RangeEnd::Address(address), _) => address.matches(number, total, line),
+                    };
+                    if closes {
+                        self.active_until = None;
+                    }
+                    true
+                } else if start.matches(number, total, line) {
+                    self.active_until = match end {
+                        RangeEnd::Relative(count) => (*count > 0).then_some(Some(number + count)),
+                        RangeEnd::Address(Address::Line(last)) => (*last > number).then_some(None),
+                        RangeEnd::Address(Address::Last) => (number < total).then_some(None),
+                        RangeEnd::Address(Address::Pattern(_)) => Some(None),
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        selected != self.negate
     }
 }
 
-/// Locates the first match of a basic-regex pattern in one line, returning
-/// the byte offset and matched span.
-///
-/// Supported syntax is the honest core of real `sed` basic expressions:
-/// literal text with the two anchors (`^` at the start of the pattern, `$`
-/// at the end). Other metacharacters are literal. This keeps the common
-/// hardening forms (`s/^Key value/Key other/`, `/^entry$/d`) real without
-/// embedding a regex engine.
-fn find_match(line: &str, pattern: &str) -> Option<(usize, usize)> {
-    let anchored_start = pattern.starts_with('^');
-    let anchored_end = pattern.len() > 1 && pattern.ends_with('$');
-    let body = pattern_body(pattern);
-    if body.is_empty() {
-        // `^$` matches an empty line; an empty body otherwise matches the
-        // empty string at the search position.
-        return (!anchored_start || !anchored_end || line.is_empty()).then_some((0, 0));
-    }
-    let mut candidates: Box<dyn Iterator<Item = usize>> = if anchored_start {
-        if line.starts_with(body) {
-            Box::new(std::iter::once(0))
-        } else {
-            Box::new(std::iter::empty())
-        }
-    } else {
-        Box::new(
-            line.match_indices(body)
-                .map(|(offset, _)| offset)
-                .collect::<Vec<_>>()
-                .into_iter(),
-        )
-    };
-    candidates
-        .find(|offset| !anchored_end || offset + body.len() == line.len())
-        .map(|offset| (offset, offset + body.len()))
-}
-
-/// Applies one substitution command to a single line.
-fn substitute_in_line(line: &str, pattern: &str, replacement: &str, global: bool) -> String {
-    // A start-anchored pattern can match at most once per line, even with
-    // the `g` flag; without `g`, only the first occurrence replaces.
-    let max_matches = if global && !pattern.starts_with('^') {
-        usize::MAX
-    } else {
-        1
-    };
+fn substitute(
+    line: &str,
+    regex: &Regex,
+    replacement: &[Replacement],
+    global: bool,
+    occurrence: usize,
+) -> Option<String> {
     let mut result = String::new();
-    let mut rest = line;
-    for _ in 0..max_matches {
-        let Some((start, end)) = find_match(rest, pattern) else {
+    let mut last = 0;
+    let mut count = 0;
+    let mut replaced = false;
+    for captures in regex.captures_iter(line) {
+        let whole = captures.get(0)?;
+        count += 1;
+        if count < occurrence {
+            continue;
+        }
+        result.push_str(&line[last..whole.start()]);
+        for part in replacement {
+            match part {
+                Replacement::Literal(text) => result.push_str(text),
+                Replacement::Whole => result.push_str(whole.as_str()),
+                Replacement::Group(index) => {
+                    result.push_str(captures.get(*index).map_or("", |group| group.as_str()));
+                }
+            }
+        }
+        last = whole.end();
+        replaced = true;
+        if !global {
+            break;
+        }
+    }
+    replaced.then(|| {
+        result.push_str(&line[last..]);
+        result
+    })
+}
+
+/// A cursor over the script text.
+struct Parser {
+    chars: Vec<char>,
+    index: usize,
+    dialect: Dialect,
+}
+
+fn parse_program(script: &str, dialect: Dialect) -> Result<Program, String> {
+    let mut parser = Parser {
+        chars: script.chars().collect(),
+        index: 0,
+        dialect,
+    };
+    let mut items = Vec::new();
+    loop {
+        parser.skip(|ch| ch.is_whitespace() || ch == ';');
+        let Some(ch) = parser.peek() else {
             break;
         };
-        if end == start {
-            // An empty-body match would loop forever; stop scanning.
-            break;
+        if ch == '#' {
+            parser.skip(|ch| ch != '\n');
+            continue;
         }
-        result.push_str(&rest[..start]);
-        // The real sed expands `&` to the matched text.
-        result.push_str(&replacement.replace('&', &rest[start..end]));
-        rest = &rest[end..];
+        items.push(parser.item()?);
     }
-    result.push_str(rest);
-    result
+    Ok(Program { items })
 }
 
-/// Parses a whole script: commands separated by `;`, each with an optional
-/// address (`12`, `$`, `/pattern/`). Parsing is sequential so delimiters
-/// may contain `;` (like `s/a;b/c/`).
-fn parse_script(script: &str) -> Option<Vec<ScriptItem>> {
-    let mut items = Vec::new();
-    let mut rest = script.trim();
-    while !rest.is_empty() {
-        let (address, after_address) = parse_address(rest)?;
-        let (command, after_command) = parse_one_command(after_address)?;
-        items.push(ScriptItem { address, command });
-        rest = after_command.trim();
-        rest = rest.strip_prefix(';').unwrap_or(rest).trim();
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.index).copied()
     }
-    if items.is_empty() {
-        return None;
-    }
-    Some(items)
-}
 
-/// Parses one optional address prefix.
-fn parse_address(text: &str) -> Option<(Address, &str)> {
-    let first = text.chars().next()?;
-    if first.is_ascii_digit() {
-        let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        let rest = &text[digits.len()..];
-        return digits
-            .parse::<usize>()
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.index += 1;
+        Some(ch)
+    }
+
+    fn skip(&mut self, predicate: impl Fn(char) -> bool) {
+        while self.peek().is_some_and(&predicate) {
+            self.index += 1;
+        }
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let start = self.index;
+        self.skip(|ch| ch.is_ascii_digit());
+        self.chars[start..self.index]
+            .iter()
+            .collect::<String>()
+            .parse()
             .ok()
-            .map(|number| (Address::Line(number), rest));
     }
-    if first == '$' {
-        return Some((Address::Last, &text[1..]));
+
+    fn address(&mut self) -> Result<Option<Address>, String> {
+        let delimiter = match self.peek() {
+            Some(ch) if ch.is_ascii_digit() => return Ok(self.number().map(Address::Line)),
+            Some('$') => {
+                self.index += 1;
+                return Ok(Some(Address::Last));
+            }
+            Some('/') => {
+                self.index += 1;
+                '/'
+            }
+            Some('\\') => {
+                self.index += 1;
+                self.next().ok_or("unterminated address regex")?
+            }
+            _ => return Ok(None),
+        };
+        let body = self.delimited(delimiter, "unterminated address regex")?;
+        let ignore_case = self.peek() == Some('I');
+        if ignore_case {
+            self.index += 1;
+        }
+        Ok(Some(Address::Pattern(pattern::compile(
+            &body,
+            self.dialect,
+            ignore_case,
+        )?)))
     }
-    if matches!(first, '/' | '|' | '#') {
-        let body_end = text[1..].find(first)?;
-        return Some((
-            Address::Pattern(text[1..1 + body_end].to_owned()),
-            &text[1 + body_end + 1..],
-        ));
+
+    /// Reads up to an unescaped delimiter; `\delim` becomes the delimiter.
+    fn delimited(&mut self, delimiter: char, error: &str) -> Result<String, String> {
+        let mut body = String::new();
+        let mut in_bracket = false;
+        loop {
+            let ch = self.next().ok_or_else(|| error.to_owned())?;
+            match ch {
+                '\\' if !in_bracket => {
+                    let next = self.next().ok_or_else(|| error.to_owned())?;
+                    if next == delimiter {
+                        body.push(next);
+                    } else if next == 'n' {
+                        body.push('\n');
+                    } else {
+                        body.push('\\');
+                        body.push(next);
+                    }
+                }
+                '[' if !in_bracket => {
+                    in_bracket = true;
+                    body.push(ch);
+                    if self.peek() == Some('^') {
+                        body.push('^');
+                        self.index += 1;
+                    }
+                    if self.peek() == Some(']') {
+                        body.push(']');
+                        self.index += 1;
+                    }
+                }
+                ']' if in_bracket => {
+                    in_bracket = false;
+                    body.push(ch);
+                }
+                ch if ch == delimiter && !in_bracket => return Ok(body),
+                ch => body.push(ch),
+            }
+        }
     }
-    Some((Address::Every, text))
+
+    fn item(&mut self) -> Result<Item, String> {
+        let start = self.address()?;
+        let mut end = None;
+        if start.is_some() && self.peek() == Some(',') {
+            self.index += 1;
+            end = Some(if self.peek() == Some('+') {
+                self.index += 1;
+                RangeEnd::Relative(self.number().ok_or("expected newer version of sed")?)
+            } else {
+                RangeEnd::Address(self.address()?.ok_or("unexpected `,'")?)
+            });
+        }
+        self.skip(char::is_whitespace);
+        let negate = self.peek() == Some('!');
+        if negate {
+            self.index += 1;
+            self.skip(char::is_whitespace);
+        }
+        let command = self.next().ok_or("missing command")?;
+        let action = match command {
+            's' => self.substitution()?,
+            'y' => self.translation()?,
+            'd' => Action::Delete,
+            'p' => Action::Print,
+            '=' => Action::LineNumber,
+            'q' | 'Q' => {
+                self.skip(|ch| ch == ' ');
+                let code = self.number().unwrap_or(0).min(255) as u8;
+                Action::Quit {
+                    code,
+                    print: command == 'q',
+                }
+            }
+            'a' | 'i' | 'c' => {
+                let text = self.text();
+                let action = match command {
+                    'a' => Action::Append(text),
+                    'i' => Action::Insert(text),
+                    _ => Action::Change(text),
+                };
+                return Ok(make_item(start, end, negate, action));
+            }
+            other => return Err(format!("unknown command: `{other}'")),
+        };
+        self.skip(|ch| ch == ' ' || ch == '\t');
+        match self.peek() {
+            None | Some(';') | Some('\n') | Some('#') => {}
+            Some(other) => return Err(format!("extra characters after command ({other})")),
+        }
+        Ok(make_item(start, end, negate, action))
+    }
+
+    /// The text argument of `a`, `i`, `c`: GNU one-liner or `a\` forms.
+    fn text(&mut self) -> String {
+        self.skip(|ch| ch == ' ' || ch == '\t');
+        if self.peek() == Some('\\') {
+            self.index += 1;
+            if self.peek() == Some('\n') {
+                self.index += 1;
+            }
+        }
+        let mut text = String::new();
+        while let Some(ch) = self.next() {
+            match ch {
+                '\n' => break,
+                '\\' => {
+                    if let Some(next) = self.next() {
+                        text.push(if next == 't' { '\t' } else { next });
+                    }
+                }
+                ch => text.push(ch),
+            }
+        }
+        text
+    }
+
+    fn substitution(&mut self) -> Result<Action, String> {
+        let delimiter = self.next().ok_or("unterminated `s' command")?;
+        if delimiter == '\n' || delimiter == '\\' {
+            return Err("unterminated `s' command".to_owned());
+        }
+        let pattern_text = self.delimited(delimiter, "unterminated `s' command")?;
+        let replacement_text = self.replacement(delimiter)?;
+        let mut global = false;
+        let mut print = false;
+        let mut ignore_case = false;
+        let mut occurrence = 1;
+        while let Some(ch) = self.peek() {
+            match ch {
+                'g' => global = true,
+                'p' => print = true,
+                'I' | 'i' => ignore_case = true,
+                '0'..='9' => {
+                    occurrence = self.number().unwrap_or(1).max(1);
+                    continue;
+                }
+                _ => break,
+            }
+            self.index += 1;
+        }
+        Ok(Action::Substitute {
+            regex: pattern::compile(&pattern_text, self.dialect, ignore_case)?,
+            replacement: replacement_parts(&replacement_text),
+            global,
+            occurrence,
+            print,
+        })
+    }
+
+    /// The raw replacement text: escapes are kept for [`replacement_parts`].
+    fn replacement(&mut self, delimiter: char) -> Result<String, String> {
+        let mut text = String::new();
+        loop {
+            let ch = self.next().ok_or("unterminated `s' command")?;
+            if ch == '\\' {
+                let next = self.next().ok_or("unterminated `s' command")?;
+                if next != delimiter {
+                    text.push('\\');
+                }
+                text.push(next);
+            } else if ch == delimiter {
+                return Ok(text);
+            } else {
+                text.push(ch);
+            }
+        }
+    }
+
+    fn translation(&mut self) -> Result<Action, String> {
+        let delimiter = self.next().ok_or("unterminated `y' command")?;
+        let from: Vec<char> = self
+            .delimited(delimiter, "unterminated `y' command")?
+            .chars()
+            .collect();
+        let to: Vec<char> = self
+            .delimited(delimiter, "unterminated `y' command")?
+            .chars()
+            .collect();
+        if from.len() != to.len() {
+            return Err("strings for `y' command are different lengths".to_owned());
+        }
+        Ok(Action::Translate(from.into_iter().zip(to).collect()))
+    }
 }
 
-/// Parses exactly one command at the start of `text`.
-fn parse_one_command(text: &str) -> Option<(SedCommand, &str)> {
-    if let Some(rest) = text.strip_prefix('s') {
-        let delimiter = rest.chars().next()?;
-        if !matches!(delimiter, '/' | '|' | '#') {
-            return None;
-        }
-        let body = &rest[delimiter.len_utf8()..];
-        // Pattern, then the closing delimiter, then flags up to `;` or end.
-        let pattern_end = body.find(delimiter)?;
-        let pattern = &body[..pattern_end];
-        let after_pattern = &body[pattern_end + delimiter.len_utf8()..];
-        let replacement_end = after_pattern.find(delimiter)?;
-        let replacement = &after_pattern[..replacement_end];
-        let flags_and_rest = &after_pattern[replacement_end + delimiter.len_utf8()..];
-        let flags_end = flags_and_rest.find(';').unwrap_or(flags_and_rest.len());
-        let flags = &flags_and_rest[..flags_end];
-        if !flags.chars().all(|flag| flag == 'g') {
-            return None;
-        }
-        return Some((
-            SedCommand::Substitute {
-                pattern: pattern.to_owned(),
-                replacement: replacement.to_owned(),
-                global: flags.contains('g'),
+fn make_item(start: Option<Address>, end: Option<RangeEnd>, negate: bool, action: Action) -> Item {
+    Item {
+        start,
+        end,
+        negate,
+        action,
+        active_until: None,
+    }
+}
+
+fn replacement_parts(text: &str) -> Vec<Replacement> {
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => {
+                parts.push(Replacement::Literal(std::mem::take(&mut literal)));
+                parts.push(Replacement::Whole);
+            }
+            '\\' => match chars.next() {
+                Some(digit @ '0'..='9') => {
+                    parts.push(Replacement::Literal(std::mem::take(&mut literal)));
+                    parts.push(Replacement::Group(digit as usize - '0' as usize));
+                }
+                Some('n') => literal.push('\n'),
+                Some('t') => literal.push('\t'),
+                Some(other) => literal.push(other),
+                None => literal.push('\\'),
             },
-            &flags_and_rest[flags_end..],
-        ));
+            other => literal.push(other),
+        }
     }
-    let first = text.chars().next()?;
-    match first {
-        'd' => Some((SedCommand::Delete, &text[1..])),
-        'p' => Some((SedCommand::Print, &text[1..])),
-        _ => None,
-    }
+    parts.push(Replacement::Literal(literal));
+    parts
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, SedCommand, find_match, parse_script, substitute_in_line};
+    use super::*;
 
-    fn script(text: &str) -> Vec<(Address, SedCommand)> {
-        parse_script(text)
-            .expect("script parses")
-            .into_iter()
-            .map(|item| (item.address, item.command))
-            .collect()
+    fn sed(script: &str, input: &str) -> String {
+        sed_with(script, input, false, Dialect::Basic)
+    }
+
+    fn sed_with(script: &str, input: &str, quiet: bool, dialect: Dialect) -> String {
+        parse_program(script, dialect)
+            .unwrap()
+            .run(&[input], quiet)
+            .text
     }
 
     #[test]
-    fn parses_substitutions() {
-        assert!(matches!(
-            script("s/old/new/").as_slice(),
-            [(_, SedCommand::Substitute { global: false, .. })]
-        ));
-        assert!(matches!(
-            script("s/old/new/g").as_slice(),
-            [(_, SedCommand::Substitute { global: true, .. })]
-        ));
-        assert!(matches!(
-            script("s|old|new|g").as_slice(),
-            [(_, SedCommand::Substitute { global: true, .. })]
-        ));
-        assert!(parse_script("old").is_none());
-        assert!(parse_script("s/old/new/x").is_none());
-    }
-
-    #[test]
-    fn parses_delete_print_and_addresses() {
-        assert!(matches!(
-            script("/pattern/d").as_slice(),
-            [(Address::Pattern(pattern), SedCommand::Delete)] if pattern == "pattern"
-        ));
-        assert!(matches!(
-            script("$d").as_slice(),
-            [(Address::Last, SedCommand::Delete)]
-        ));
-        assert!(matches!(
-            script("3p").as_slice(),
-            [(Address::Line(3), SedCommand::Print)]
-        ));
-        assert!(matches!(
-            script("2s/yes/no/").as_slice(),
-            [(Address::Line(2), SedCommand::Substitute { .. })]
-        ));
-        assert!(matches!(
-            script("p").as_slice(),
-            [(Address::Every, SedCommand::Print)]
-        ));
-    }
-
-    #[test]
-    fn scripts_compose_with_semicolons() {
-        let parsed = script("/^#/d;/^$/d;s/yes/no/");
-        assert_eq!(parsed.len(), 3);
-        // A `;` inside the s body does not split the command.
-        let parsed = script("s/a;b/c/");
-        assert!(matches!(
-            parsed.as_slice(),
-            [(_, SedCommand::Substitute { pattern, replacement, .. })]
-                if pattern == "a;b" && replacement == "c"
-        ));
-    }
-
-    #[test]
-    fn start_anchor_matches_only_the_line_start() {
-        let line = "PermitRootLogin yes";
-        assert_eq!(find_match(line, "^PermitRootLogin yes"), Some((0, 19)));
-        assert_eq!(find_match(line, "^PermitRootLogin no"), None);
-        // Without the anchor the text is found mid-line.
+    fn substitutes_with_regular_expressions() {
+        let defs = "PASS_MAX_DAYS\t99999\nPASS_MIN_DAYS\t0\n";
         assert_eq!(
-            find_match("x PermitRootLogin yes", "PermitRootLogin"),
-            Some((2, 17))
+            sed("s/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 90/", defs),
+            "PASS_MAX_DAYS 90\nPASS_MIN_DAYS\t0\n"
         );
-    }
-
-    #[test]
-    fn end_anchor_matches_only_the_line_end() {
-        assert_eq!(find_match("value 90", "90$"), Some((6, 8)));
-        assert_eq!(find_match("value 900", "90$"), None);
-    }
-
-    #[test]
-    fn anchored_substitution_rewrites_the_line() {
-        let out = substitute_in_line(
-            "PASS_MAX_DAYS\t99999",
-            "^PASS_MAX_DAYS\\t99999",
-            "PASS_MAX_DAYS 90",
-            false,
+        assert_eq!(sed("s/a/b/g", "aaa\n"), "bbb\n");
+        assert_eq!(sed("s/a/b/2", "aaa\n"), "aba\n");
+        assert_eq!(sed("s/[0-9]\\+/<&>/", "x 42 y\n"), "x <42> y\n");
+        assert_eq!(
+            sed_with(
+                "s/(\\w+)=(\\w+)/\\2=\\1/",
+                "a=b\n",
+                false,
+                Dialect::Extended
+            ),
+            "b=a\n"
         );
-        // `\t` in a pattern is not an escape here (honest subset): the
-        // literal backslash does not match, so the line is unchanged.
-        assert_eq!(out, "PASS_MAX_DAYS\t99999");
-
-        let out = substitute_in_line(
-            "PermitRootLogin yes",
-            "^PermitRootLogin yes$",
-            "PermitRootLogin no",
-            false,
+        assert_eq!(sed("s|/tmp|/var|", "/tmp/x\n"), "/var/x\n");
+        assert_eq!(sed("s/\\/tmp/\\/var/", "/tmp/x\n"), "/var/x\n");
+        assert_eq!(
+            sed("s/YES/no/I", "PermitRootLogin yes\n"),
+            "PermitRootLogin no\n"
         );
-        assert_eq!(out, "PermitRootLogin no");
+        assert_eq!(sed("s/x/y/", "no newline"), "no newline");
     }
 
     #[test]
-    fn ampersand_expands_to_the_match() {
-        assert_eq!(substitute_in_line("a b", "b", "[&]", false), "a [b]");
+    fn deletes_prints_and_addresses() {
+        let text = "#c\nPort 22\n\nPermitRootLogin yes\n";
+        assert_eq!(sed("/^#/d;/^$/d", text), "Port 22\nPermitRootLogin yes\n");
+        assert_eq!(
+            sed_with("/Root/p", text, true, Dialect::Basic),
+            "PermitRootLogin yes\n"
+        );
+        assert_eq!(sed_with("2p", text, true, Dialect::Basic), "Port 22\n");
+        assert_eq!(
+            sed_with("$p", text, true, Dialect::Basic),
+            "PermitRootLogin yes\n"
+        );
+        assert_eq!(sed("/^#/!d", text), "#c\n");
+        assert_eq!(sed("2,3d", "1\n2\n3\n4\n"), "1\n4\n");
+        assert_eq!(sed("/b/,+1d", "a\nb\nc\nd\n"), "a\nd\n");
+        assert_eq!(sed("/b/,/c/d", "a\nb\nx\nc\nd\n"), "a\nd\n");
+        assert_eq!(sed("\\|/tmp|d", "/tmp/x\nkeep\n"), "keep\n");
     }
 
     #[test]
-    fn global_replaces_every_occurrence_but_start_anchor_matches_once() {
-        assert_eq!(substitute_in_line("abab", "a", "x", true), "xbxb");
-        assert_eq!(substitute_in_line("aaa", "^a", "x", true), "xaa");
+    fn appends_inserts_changes_and_quits() {
+        assert_eq!(sed("/a/a after", "a\nb\n"), "a\nafter\nb\n");
+        assert_eq!(sed("1i before", "a\n"), "before\na\n");
+        assert_eq!(sed("/a/c changed", "a\nb\n"), "changed\nb\n");
+        assert_eq!(sed("$a\\\nlast", "a\n"), "a\nlast\n");
+        assert_eq!(sed("1q", "a\nb\n"), "a\n");
+        assert_eq!(sed("y/abc/xyz/", "aabbcc\n"), "xxyyzz\n");
+        assert_eq!(sed_with("=", "a\n", true, Dialect::Basic), "1\n");
+    }
+
+    #[test]
+    fn rejects_unknown_commands() {
+        assert!(parse_program("k", Dialect::Basic).is_err());
+        assert!(parse_program("s/a/b", Dialect::Basic).is_err());
+        assert!(parse_program("{p}", Dialect::Basic).is_err());
     }
 }

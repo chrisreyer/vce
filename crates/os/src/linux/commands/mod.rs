@@ -38,7 +38,8 @@ pub fn install(
     let usr_bin = ensure_usr_bin(engine, actor)?;
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
-        ("apt", bin, Arc::new(apt::apt())),
+        ("apt", bin, Arc::new(apt::Apt::APT)),
+        ("apt-get", bin, Arc::new(apt::Apt::APT_GET)),
         ("useradd", usr_bin, Arc::new(UserAdd)),
         ("usermod", usr_bin, Arc::new(UserMod)),
         ("userdel", usr_bin, Arc::new(account::UserDel)),

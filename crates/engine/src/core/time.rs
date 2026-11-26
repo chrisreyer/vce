@@ -70,7 +70,7 @@ impl Clock for VirtualClock {
         // never overwrite one another (which could move time backwards).
         let _ = self
             .current
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(nanos))
             });
     }
@@ -81,7 +81,7 @@ impl Clock for VirtualClock {
         // already-running timeline must never move backwards.
         let _ = self
             .current
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 debug_assert!(nanos >= current, "virtual time must never move backwards");
                 Some(nanos)
             });

@@ -51,26 +51,22 @@ impl Net {
             .get("COMPUTERNAME")
             .unwrap_or("VCE")
             .to_owned();
-        let _ = context.stdout.write(
-            format!("User accounts for \\\\{computer}\n\n-------------------------------------------------------------------------------\n").as_bytes(),
-        );
+        // Three left-aligned columns of 25, names in case-insensitive order.
         let mut names: Vec<&str> = users.iter().map(|user| user.name()).collect();
-        names.sort();
-        let mut line = String::new();
-        for name in names {
-            if line.chars().count() + name.len() + 1 > 60 {
-                let _ = context.stdout.write(format!("{line}\n").as_bytes());
-                line.clear();
-            }
-            line.push_str(name);
-            line.push(' ');
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        let mut text = format!(
+            "\nUser accounts for \\\\{}\n\n-------------------------------------------------------------------------------\n",
+            computer.to_ascii_uppercase()
+        );
+        for row in names.chunks(3) {
+            let line: String = row.iter().map(|name| format!("{name:<25}")).collect();
+            text.push_str(line.trim_end());
+            text.push('\n');
         }
-        if !line.is_empty() {
-            let _ = context.stdout.write(format!("{line}\n").as_bytes());
-        }
+        let _ = context.stdout.write(text.as_bytes());
         let _ = context
             .stdout
-            .write(b"\nThe command completed successfully.\n");
+            .write(b"The command completed successfully.\n\n");
         Ok(ExitStatus::SUCCESS)
     }
 
@@ -182,6 +178,10 @@ impl Net {
                 let _ = context.stderr.write(b"The user name could not be found.\n");
                 return Ok(ExitStatus::FAILURE);
             }
+            // The SAM drops a deleted account from every local group.
+            for group in context.os.groups() {
+                context.os.set_group_member(&group.name, &name, false)?;
+            }
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
@@ -206,6 +206,8 @@ impl Net {
                 .with_password(&password)
                 .with_enabled(active.unwrap_or(true));
             context.os.users().add(user)?;
+            // A new local account is a standard user: a member of Users.
+            context.os.set_group_member("Users", &name, true)?;
             let _ = context
                 .stdout
                 .write(b"The command completed successfully.\n");
@@ -439,6 +441,7 @@ impl WindowsCommand for Sc {
             "" => self.usage(context),
             "query" => self.query(context, false),
             "queryex" => self.query(context, true),
+            "qc" => self.query_config(context),
             "start" => self.start(context),
             "stop" => self.stop(context),
             "config" => self.config(context),
@@ -463,29 +466,17 @@ impl Sc {
         context.os.service_state()
     }
 
-    /// The `START_TYPE` line of a status block.
-    fn start_type_line(&self, start_type: &str) -> &'static str {
+    /// The `START_TYPE` value, as `sc qc` prints it.
+    fn start_type_text(&self, start_type: &str) -> &'static str {
         match start_type {
-            "disabled" => "        START_TYPE         : 4  DISABLED\n",
-            "demand" => "        START_TYPE         : 3  DEMAND_START\n",
-            "system" => "        START_TYPE         : 1  SYSTEM_START\n",
-            _ => "        START_TYPE         : 2  AUTO_START\n",
+            "disabled" => "4   DISABLED",
+            "demand" => "3   DEMAND_START",
+            "system" => "1   SYSTEM_START",
+            _ => "2   AUTO_START",
         }
     }
 
-    /// The state line of a status block (`RUNNING`, `STOPPED`).
-    fn state_line(&self, state: &str) -> String {
-        let upper = state.to_uppercase();
-        let mut line = format!("        STATE              : 4  {upper}\n");
-        if upper == "RUNNING" {
-            line.push_str(
-                "                                (NOT_STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)\n",
-            );
-        }
-        line
-    }
-
-    /// A full status block for one service.
+    /// One `sc query` status block. Only a running service accepts stop.
     fn status_block(
         &self,
         context: &WindowsCommandContext<'_>,
@@ -496,38 +487,64 @@ impl Sc {
         blank_line: bool,
     ) -> Result<String, OsError> {
         let name = engine.metadata(actor, object)?.name().as_str().to_owned();
-        let services = self.services(context)?;
-        let state = services.state(object);
-        let start_type = services.start_type(object);
-        let mut block = format!("SERVICE_NAME: {name}\n");
-        block.push_str("        TYPE               : 20  WIN32_SHARE_PROCESS\n");
-        block.push_str(self.start_type_line(&start_type));
-        block.push_str(&self.state_line(&state));
-        block.push_str("        WIN32_EXIT_CODE    : 0  (0x0)\n");
-        block.push_str("        SERVICE_EXIT_CODE  : 0  (0x0)\n");
-        block.push_str("        CHECKPOINT         : 0x0\n");
-        block.push_str("        WAIT_HINT          : 0x0\n");
+        let state = self.services(context)?.state(object).to_uppercase();
+        let (code, controls) = if state == "RUNNING" {
+            (
+                4,
+                "\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)",
+            )
+        } else {
+            (1, "")
+        };
+        let mut block = format!(
+            "SERVICE_NAME: {name}\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : {code}  {state}{controls}\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0\n"
+        );
         if extended {
-            let services = self.services(context)?;
+            // ponytail: a stable fake PID derived from the object id.
+            let pid = if code == 4 {
+                1000 + object.get() % 9000 * 4
+            } else {
+                0
+            };
             block.push_str(&format!(
-                "        BINARY_PATH_NAME     : {}\n",
-                services.binary_path(object)
+                "        PID                : {pid}\n        FLAGS              : \n"
             ));
-            block.push_str(&format!(
-                "        SERVICE_START_NAME   : {}\n",
-                services.account(object)
-            ));
-            block.push_str(&format!(
-                "        DISPLAY_NAME         : {}\n",
-                services.display_name(object)
-            ));
-            block.push_str("        DEPENDENCIES         : \n");
         }
         if blank_line {
             block.push('\n');
         }
-        let _ = context;
         Ok(block)
+    }
+
+    /// `sc qc <name>`: a service's configuration.
+    fn query_config(&self, context: &mut WindowsCommandContext<'_>) -> Result<ExitStatus, OsError> {
+        let Some(name) = context.argv.get(2).cloned() else {
+            let _ = context.stderr.write(SC_INVALID_SYNTAX);
+            return Ok(ExitStatus::FAILURE);
+        };
+        let Some(object) = self.find_service(context, &name)? else {
+            let _ = context.stderr.write(
+                b"[SC] OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        };
+        let services = self.services(context)?;
+        let name = context
+            .os
+            .engine()
+            .metadata(Some(context.actor), object)?
+            .name()
+            .as_str()
+            .to_owned();
+        let text = format!(
+            "[SC] QueryServiceConfig SUCCESS\n\nSERVICE_NAME: {name}\n        TYPE               : 10  WIN32_OWN_PROCESS\n        START_TYPE         : {}\n        ERROR_CONTROL      : 1   NORMAL\n        BINARY_PATH_NAME   : {}\n        LOAD_ORDER_GROUP   : \n        TAG                : 0\n        DISPLAY_NAME       : {}\n        DEPENDENCIES       : \n        SERVICE_START_NAME : {}\n",
+            self.start_type_text(&services.start_type(object)),
+            services.binary_path(object),
+            services.display_name(object),
+            services.account(object),
+        );
+        let _ = context.stdout.write(text.as_bytes());
+        Ok(ExitStatus::SUCCESS)
     }
 
     /// Finds a service object by name.

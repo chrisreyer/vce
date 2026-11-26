@@ -8,9 +8,9 @@ use crate::unix::user::{UnixUser, UserId};
 
 /// Creates a new user account.
 ///
-/// Supports the common real forms: `useradd name`, `useradd -m name`
-/// (create the home directory), `useradd -g group [-m] name` (primary
-/// group), `useradd -u uid name`, and `useradd -s shell name`.
+/// Supports the common real forms: `-m`/`-M` (home directory), `-g`
+/// (primary group), `-G g1,g2` (supplementary groups), `-u`, `-s`, `-c`
+/// (comment), `-d` (home path), and `-N`; short flags combine (`-mG sudo`).
 pub struct UserAdd;
 
 impl Command for UserAdd {
@@ -28,28 +28,76 @@ impl Command for UserAdd {
         // following argument; combined short options are not accepted by
         // the real useradd either.
         let mut create_home = false;
-        let mut primary_group: Option<&str> = None;
-        let mut shell: Option<&str> = None;
-        let mut requested_uid: Option<&str> = None;
+        let mut no_user_group = false;
+        let mut primary_group: Option<String> = None;
+        let mut supplementary: Option<String> = None;
+        let mut shell: Option<String> = None;
+        let mut requested_uid: Option<String> = None;
+        let mut comment: Option<String> = None;
+        let mut home_override: Option<String> = None;
         let mut operands: Vec<&str> = Vec::new();
-        let mut arguments = context.argv.iter().skip(1).peekable();
+        let mut arguments = context.argv.iter().skip(1);
         while let Some(argument) = arguments.next() {
-            match argument.as_str() {
-                "-m" => create_home = true,
-                "-M" => create_home = false,
-                "-g" | "--gid" => primary_group = arguments.next().map(String::as_str),
-                "-s" | "--shell" => shell = arguments.next().map(String::as_str),
-                "-u" | "--uid" => requested_uid = arguments.next().map(String::as_str),
-                other if other.starts_with("--uid=") => {
-                    requested_uid = other.split_once('=').map(|(_, value)| value);
+            if let Some(long) = argument.strip_prefix("--") {
+                let (name, inline) = match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value.to_owned())),
+                    None => (long, None),
+                };
+                let mut value = || inline.clone().or_else(|| arguments.next().cloned());
+                match name {
+                    "create-home" => create_home = true,
+                    "no-create-home" => create_home = false,
+                    "no-user-group" => no_user_group = true,
+                    "gid" => primary_group = value(),
+                    "groups" => supplementary = value(),
+                    "shell" => shell = value(),
+                    "uid" => requested_uid = value(),
+                    "comment" => comment = value(),
+                    "home-dir" => home_override = value(),
+                    _ => {
+                        let _ = context.stderr.write(
+                            format!("useradd: unrecognized option '{argument}'\n").as_bytes(),
+                        );
+                        return Ok(ExitStatus::USAGE);
+                    }
                 }
-                other if other.starts_with('-') && other.len() > 1 => {
-                    let _ = context
-                        .stderr
-                        .write(format!("useradd: invalid option '{other}'\n").as_bytes());
-                    return Ok(ExitStatus::FAILURE);
+                continue;
+            }
+            if !argument.starts_with('-') || argument.len() == 1 {
+                operands.push(argument);
+                continue;
+            }
+            let flags: Vec<char> = argument[1..].chars().collect();
+            for (position, flag) in flags.iter().enumerate() {
+                let rest: String = flags[position + 1..].iter().collect();
+                let takes_value = matches!(flag, 'g' | 'G' | 's' | 'u' | 'c' | 'd');
+                let value = if !takes_value {
+                    None
+                } else if !rest.is_empty() {
+                    Some(rest)
+                } else {
+                    arguments.next().cloned()
+                };
+                match flag {
+                    'm' => create_home = true,
+                    'M' => create_home = false,
+                    'N' => no_user_group = true,
+                    'g' => primary_group = value,
+                    'G' => supplementary = value,
+                    's' => shell = value,
+                    'u' => requested_uid = value,
+                    'c' => comment = value,
+                    'd' => home_override = value,
+                    other => {
+                        let _ = context
+                            .stderr
+                            .write(format!("useradd: invalid option -- '{other}'\n").as_bytes());
+                        return Ok(ExitStatus::USAGE);
+                    }
                 }
-                other => operands.push(other),
+                if takes_value {
+                    break;
+                }
             }
         }
         let Some(username) = operands.first().copied() else {
@@ -63,19 +111,20 @@ impl Command for UserAdd {
             return Ok(ExitStatus::FAILURE);
         }
 
-        // The next uid is one past the highest in use, at least one past the
-        // first regular user (Debian's UID_MIN convention).
+        // One past the highest regular uid in use, within login.defs'
+        // UID_MIN..UID_MAX (1000..60000); system accounts such as
+        // `nobody` (65534) sit outside the range and do not count.
         let next_id = context
             .os
             .users()
             .users()
             .into_iter()
             .map(|user| user.uid().get())
+            .filter(|uid| (1000..=60000).contains(uid))
             .max()
-            .unwrap_or(crate::unix::user::FIRST_SYSTEM_UID)
-            + 1;
+            .map_or(1000, |uid| uid + 1);
         let uid = match requested_uid {
-            Some(value) => match value.parse::<u32>() {
+            Some(ref value) => match value.parse::<u32>() {
                 Ok(value) if context.os.users().get(UserId::new(value)).is_none() => {
                     UserId::new(value)
                 }
@@ -97,7 +146,21 @@ impl Command for UserAdd {
 
         // The primary group: an explicit `-g` must name an existing group;
         // otherwise a per-user group is created, as on Ubuntu.
-        let (gid, per_user_group) = match primary_group {
+        // Every supplementary group must exist before anything is created.
+        let mut memberships = Vec::new();
+        for name in supplementary.iter().flat_map(|list| list.split(',')) {
+            match context.os.groups().by_name(name.trim()) {
+                Some(group) => memberships.push(group.gid()),
+                None => {
+                    let _ = context
+                        .stderr
+                        .write(format!("useradd: group '{name}' does not exist\n").as_bytes());
+                    return Ok(ExitStatus::new(6));
+                }
+            }
+        }
+        let primary_group = primary_group.or_else(|| no_user_group.then(|| "users".to_owned()));
+        let (gid, per_user_group) = match primary_group.as_deref() {
             Some(name) => match context.os.groups().by_name(name) {
                 Some(group) => (group.gid(), false),
                 None => {
@@ -118,14 +181,14 @@ impl Command for UserAdd {
             }
         };
 
-        let home = format!("/home/{username}");
+        let home = home_override.unwrap_or_else(|| format!("/home/{username}"));
         let user = UnixUser::new(
             username,
             uid,
             gid,
-            username,
+            comment.as_deref().unwrap_or(""),
             &home,
-            shell.unwrap_or("/bin/bash"),
+            shell.as_deref().unwrap_or("/bin/sh"),
             PasswordState::hashed(username),
         );
         if per_user_group {
@@ -133,6 +196,9 @@ impl Command for UserAdd {
             context.os.groups().add(group)?;
         }
         context.os.users().add(user)?;
+        for group in memberships {
+            context.os.groups().add_member(group, uid)?;
+        }
 
         // Create the home directory only when asked, like the real
         // useradd without CREATE_HOME.
@@ -145,12 +211,15 @@ impl Command for UserAdd {
                 .engine()
                 .lookup(Some(context.credentials.actor()), &parent_path)?;
             let name = engine::Name::new(&home_name)?;
-            context.os.create_directory(
+            let directory = context.os.create_directory(
                 context.credentials,
                 parent,
                 name,
-                crate::unix::mode::FileMode::DIR_755,
+                crate::unix::mode::FileMode::new(0o750),
             )?;
+            context
+                .os
+                .chown(context.credentials, directory, Some(uid), Some(gid))?;
         }
 
         // Re-render /etc files to reflect the new user.

@@ -33,6 +33,7 @@ pub mod su;
 pub mod sudo;
 pub mod system;
 pub mod tail;
+pub mod tee;
 pub mod test;
 pub mod top;
 pub mod touch;
@@ -76,6 +77,7 @@ pub use su::Su;
 pub use sudo::Sudo;
 pub use system::{Env, Hostname, Uname, Whoami};
 pub use tail::Tail;
+pub use tee::Tee;
 pub use test::{False, Test, True};
 pub use top::Top;
 pub use touch::Touch;
@@ -151,6 +153,7 @@ pub fn install(
         ("/usr/bin", "grep", Arc::new(Grep)),
         ("/usr/bin", "man", Arc::new(Man)),
         ("/usr/bin", "top", Arc::new(Top)),
+        ("/usr/bin", "tee", Arc::new(Tee)),
         ("/usr/bin", "touch", Arc::new(Touch)),
         ("/usr/bin", "su", Arc::new(Su)),
         ("/usr/bin", "sudo", Arc::new(Sudo)),

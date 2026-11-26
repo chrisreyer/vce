@@ -35,6 +35,9 @@ pub fn read_password(
                 _ => {}
             }
         }
+        // Echo is off, so the Enter key is not shown; like real `sudo`,
+        // end the prompt line so output starts on its own line.
+        let _ = prompt_out.write(b"\n");
         Some(password)
     } else {
         let mut password = String::new();

@@ -191,6 +191,30 @@ struct PositionalFrame {
     args: Vec<String>,
 }
 
+/// A directory as prompts show it: the home directory as `~`.
+pub(crate) fn tilde(cwd: &engine::VirtualPath, home: &str) -> String {
+    let cwd = cwd.to_string();
+    if cwd == home {
+        "~".to_owned()
+    } else if let Some(rest) = cwd.strip_prefix(&format!("{home}/")) {
+        format!("~/{rest}")
+    } else {
+        cwd
+    }
+}
+
+/// The host name up to its first dot (`\\h`, `%m`).
+pub(crate) fn short_hostname(hostname: &str) -> &str {
+    hostname.split('.').next().unwrap_or(hostname)
+}
+
+/// ponytail: vce runs every job synchronously, so a loop that never ends
+/// would hang the whole simulator. A loop inside a background job runs one
+/// pass (the job then stays listed as running); a foreground loop stops
+/// after `LOOP_LIMIT` passes as if interrupted, status 130. Upgrade path:
+/// check `SessionControl` inside loops so Ctrl-C and deadlines reach them.
+const LOOP_LIMIT: u32 = 10_000;
+
 /// The shared session state and execution machinery.
 ///
 /// The core owns the session's working directory, environment, and the
@@ -220,6 +244,8 @@ pub struct ShellCore<'os> {
     loop_break: bool,
     /// A `continue` executed inside a loop (cleared per command line).
     loop_continue: bool,
+    /// Set while a backgrounded script runs (see [`LOOP_LIMIT`]).
+    in_background_job: bool,
     /// An `exit [N]` executed by the session. When set, the
     /// shell stops processing the current line and the application stops
     /// reading input; the value is the process exit status.
@@ -272,6 +298,7 @@ impl<'os> ShellCore<'os> {
             hash: BTreeMap::new(),
             loop_break: false,
             loop_continue: false,
+            in_background_job: false,
             exit_request: None,
             positionals: Vec::new(),
             dir_stack: Vec::new(),
@@ -952,9 +979,14 @@ impl<'os> ShellCore<'os> {
                 self.loop_break = false;
                 self.loop_continue = false;
                 let values: Vec<String> = match &clause.values {
+                    // The word list expands like command arguments,
+                    // pathname expansion included.
                     Some(words) => words
                         .iter()
-                        .map(|word| self.expand_word(&word.value))
+                        .flat_map(|word| match self.expand_word_with_glob(&word.value) {
+                            (pattern, true) => self.expand_glob(&pattern),
+                            (value, false) => vec![value],
+                        })
                         .collect(),
                     None => Vec::new(),
                 };
@@ -1075,7 +1107,21 @@ impl<'os> ShellCore<'os> {
         // into it.
         self.loop_break = false;
         self.loop_continue = false;
+        let limit = if background || self.in_background_job {
+            1
+        } else {
+            LOOP_LIMIT
+        };
+        let mut passes = 0;
         loop {
+            if passes == limit {
+                if limit == LOOP_LIMIT {
+                    // As if the user pressed Ctrl-C.
+                    last_status = ExitStatus::new(130);
+                }
+                break;
+            }
+            passes += 1;
             let (condition_status, returned) = self.execute_compound_list(
                 condition,
                 stdin,
@@ -1573,12 +1619,16 @@ impl<'os> ShellCore<'os> {
                         .record_background_job(final_argv.join(" "), executable.name.clone());
                     let _ = pid;
                 }
-                shell.run_script_invocation(
+                let outer = shell.in_background_job;
+                shell.in_background_job |= background;
+                let status = shell.run_script_invocation(
                     &final_argv,
                     effective_stdin,
                     effective_stdout,
                     effective_stderr,
-                )
+                );
+                shell.in_background_job = outer;
+                status
             });
             return (status, terminal);
         }
@@ -1614,7 +1664,12 @@ impl<'os> ShellCore<'os> {
                         .record_background_job(final_argv.join(" "), interpreter.to_owned());
                     let _ = pid;
                 }
-                shell.execute(&line, effective_stdin, effective_stdout, effective_stderr)
+                let outer = shell.in_background_job;
+                shell.in_background_job |= background;
+                let status =
+                    shell.execute(&line, effective_stdin, effective_stdout, effective_stderr);
+                shell.in_background_job = outer;
+                status
             });
             return (status, terminal);
         }

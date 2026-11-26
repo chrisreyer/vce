@@ -127,6 +127,25 @@ impl UnixGroupDatabase {
         Ok(())
     }
 
+    /// Removes a user from a group's member list. Idempotent; fails if the
+    /// group is unknown.
+    pub fn remove_member(&self, gid: GroupId, uid: UserId) -> Result<(), OsError> {
+        let mut groups = self.groups.lock().expect("group database lock poisoned");
+        groups
+            .get_mut(&gid)
+            .ok_or_else(|| OsError::UnknownGroupId(gid.get()))?
+            .remove_member(uid);
+        Ok(())
+    }
+
+    /// Removes a user from every group's member list (account deletion).
+    pub fn remove_from_all(&self, uid: UserId) {
+        let mut groups = self.groups.lock().expect("group database lock poisoned");
+        for group in groups.values_mut() {
+            group.remove_member(uid);
+        }
+    }
+
     /// The number of groups.
     pub fn len(&self) -> usize {
         self.groups

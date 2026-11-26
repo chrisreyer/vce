@@ -16,7 +16,8 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Formats a timestamp with a `strftime`-style format supporting the common
-/// directives: `%Y` `%m` `%d` `%H` `%M` `%S` `%a` `%b` `%s` `%Z` `%%`.
+/// directives: `%Y` `%m` `%d` `%H` `%I` `%M` `%S` `%p` `%a` `%b` `%s` `%Z`
+/// `%%`, and GNU's `-` flag (`%-d`: no padding).
 pub fn format_timestamp(timestamp: Timestamp, format: &str) -> String {
     let seconds = timestamp.as_nanos() / 1_000_000_000;
     let days = seconds / 86_400;
@@ -38,11 +39,25 @@ pub fn format_timestamp(timestamp: Timestamp, format: &str) -> String {
             out.push(ch);
             continue;
         }
-        match chars.next() {
+        let mut next = chars.next();
+        let pad = next != Some('-');
+        if !pad {
+            next = chars.next();
+        }
+        let number = |value: u64| {
+            if pad {
+                format!("{value:02}")
+            } else {
+                value.to_string()
+            }
+        };
+        match next {
             Some('Y') => out.push_str(&year.to_string()),
-            Some('m') => out.push_str(&format!("{month:02}")),
-            Some('d') => out.push_str(&format!("{day:02}")),
-            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('m') => out.push_str(&number(u64::from(month))),
+            Some('d') => out.push_str(&number(u64::from(day))),
+            Some('H') => out.push_str(&number(hour)),
+            Some('I') => out.push_str(&number((hour + 11) % 12 + 1)),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
             Some('M') => out.push_str(&format!("{minute:02}")),
             Some('S') => out.push_str(&format!("{second:02}")),
             Some('a') => out.push_str(weekday),

@@ -20,15 +20,14 @@ impl Command for Dpkg {
                 let _ = context.stdout.write(
                     b"Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n||/ Name           Version      Architecture Description\n+++-==============-============-============-=================================\n",
                 );
-                let mut packages = crate::unix::package_manager::installed_packages(context)?;
+                let mut packages = super::apt::installed_packages(context)?;
                 packages.sort();
                 for package in packages {
+                    let (version, description) =
+                        super::apt::installed_version(context, &package).unwrap_or_default();
                     let _ = context.stdout.write(
-                        format!(
-                            "ii  {:<15} 1.0         amd64       virtual package\n",
-                            package
-                        )
-                        .as_bytes(),
+                        format!("ii  {package:<14} {version:<12} amd64        {description}\n")
+                            .as_bytes(),
                     );
                 }
                 Ok(ExitStatus::SUCCESS)
@@ -38,7 +37,7 @@ impl Command for Dpkg {
                     let _ = context.stderr.write(b"dpkg: missing package name\n");
                     return Ok(ExitStatus::FAILURE);
                 };
-                let found = crate::unix::package_manager::installed_packages(context)?
+                let found = super::apt::installed_packages(context)?
                     .iter()
                     .any(|package| package == name);
                 if !found {
@@ -47,9 +46,11 @@ impl Command for Dpkg {
                     );
                     return Ok(ExitStatus::FAILURE);
                 }
+                let (version, description) =
+                    super::apt::installed_version(context, name).unwrap_or_default();
                 let _ = context.stdout.write(
                     format!(
-                        "Package: {name}\nStatus: install ok installed\nPriority: optional\nSection: utils\nInstalled-Size: 1\nArchitecture: amd64\nVersion: 1.0\nDescription: virtual package\n"
+                        "Package: {name}\nStatus: install ok installed\nPriority: optional\nSection: utils\nInstalled-Size: 1\nArchitecture: amd64\nVersion: {version}\nDescription: {description}\n"
                     )
                     .as_bytes(),
                 );

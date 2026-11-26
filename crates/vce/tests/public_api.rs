@@ -138,7 +138,7 @@ fn linux_account_and_file_queries_share_authoritative_state() {
     let mut session = machine.session(Some(ShellChoice::Bash)).unwrap();
     assert_eq!(
         session.execute("getent passwd jdoe").unwrap().stdout_text(),
-        "jdoe:x:2002:50:jdoe:/home/jdoe:/bin/bash\n"
+        "jdoe:x:2002:50::/home/jdoe:/bin/sh\n"
     );
     assert_eq!(
         session
@@ -308,4 +308,26 @@ fn macos_structured_preferences_share_defaults_plist_state() {
     assert!(shown.success(), "{}", shown.stderr_text());
     assert_eq!(shown.stdout_text(), "1\n");
     assert!(machine.supports(Capability::Preferences));
+}
+
+#[test]
+fn endless_loops_end_instead_of_hanging_the_simulator() {
+    let machine = Machine::builder(OsKind::Linux).build().unwrap();
+    let configuration = machine.configuration();
+    configuration
+        .write_file(
+            "/usr/local/bin/agent",
+            "#!/bin/sh\nwhile true; do echo beat >> /tmp/beats; sleep 300; done\n",
+            vce::FileMode::new(0o755),
+        )
+        .unwrap();
+    let mut session = configuration.session().unwrap();
+    // A backgrounded endless job returns at once, having run one pass.
+    assert!(session.execute("/usr/local/bin/agent &").unwrap().success());
+    assert_eq!(machine.read_file("/tmp/beats").unwrap().unwrap(), b"beat\n");
+    // A foreground one stops as if interrupted.
+    assert_eq!(
+        session.execute("while true; do :; done").unwrap().status(),
+        130
+    );
 }

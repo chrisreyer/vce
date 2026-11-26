@@ -456,6 +456,8 @@ impl MacOS {
             "arm64",
             "26.5",
         )?;
+        // A default APFS volume: names are case-insensitive, case-preserving.
+        unix.engine().set_case_insensitive_names(true);
 
         unix.bootstrap_filesystem(&macos_layout(identity.hostname(), standard_user.as_deref()))?;
         unix.network()?

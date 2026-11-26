@@ -20,8 +20,24 @@ impl Command for Sudo {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        if context.argv.len() < 2 {
-            let _ = context.stderr.write(b"sudo: missing command\n");
+        // Leading options; the rest is the command.
+        let mut options = String::new();
+        let mut rest = 1;
+        while let Some(option) = context.argv.get(rest).and_then(|a| a.strip_prefix('-'))
+            && !option.is_empty()
+            && option.chars().all(|c| "SnkKv".contains(c))
+        {
+            options.push_str(option);
+            rest += 1;
+        }
+        let user = context.credentials.username().to_owned();
+        if options.contains('K') || (options.contains('k') && rest == context.argv.len()) {
+            remove_ticket(context, &user);
+            return Ok(ExitStatus::SUCCESS);
+        }
+        let validate_only = options.contains('v');
+        if context.argv.len() == rest && !validate_only {
+            let _ = context.stderr.write(b"usage: sudo -h | -K | -k | -V\n");
             return Ok(ExitStatus::FAILURE);
         }
 
@@ -50,8 +66,18 @@ impl Command for Sudo {
             return Ok(ExitStatus::FAILURE);
         }
 
-        if !context.credentials.is_root() {
-            let prompt = format!("[sudo] password for {}: ", context.credentials.username());
+        let fresh = !options.contains('k') && ticket_valid(context, &user);
+        if !context.credentials.is_root() && !fresh {
+            if options.contains('n') {
+                let _ = context.stderr.write(b"sudo: a password is required\n");
+                return Ok(ExitStatus::FAILURE);
+            }
+            // Ubuntu's sudoers sets a custom prompt; macOS keeps sudo's own.
+            let prompt = if context.os.name() == "macOS" {
+                "Password:".to_owned()
+            } else {
+                format!("[sudo] password for {}: ", context.credentials.username())
+            };
             let password = {
                 let CommandContext {
                     terminal,
@@ -80,14 +106,16 @@ impl Command for Sudo {
                 return Ok(ExitStatus::FAILURE);
             }
         }
+        if !context.credentials.is_root() && !options.contains('k') {
+            write_ticket(context, &user)?;
+        }
+        if validate_only {
+            return Ok(ExitStatus::SUCCESS);
+        }
 
-        // `sudo -S`: read the password from standard input (the default in
-        // non-terminal contexts); the flag itself is not launched.
-        let target_argv: Vec<String> = context.argv[1..]
-            .iter()
-            .skip_while(|argument| matches!(argument.as_str(), "-S" | "-n"))
-            .cloned()
-            .collect();
+        // `-S` (read the password from standard input) is how non-terminal
+        // contexts always read it here.
+        let target_argv: Vec<String> = context.argv[rest..].to_vec();
         let elevated = context
             .credentials
             .elevate(UserId::ROOT, GroupId::ROOT)
@@ -107,7 +135,19 @@ impl Command for Sudo {
             }
         };
 
-        let status = launcher.launch(
+        if target_argv.first().map(String::as_str) == Some("-l") {
+            let host = crate::unix::unix_os::hostname(context.os);
+            let _ = context.stdout.write(
+                format!(
+                    "Matching Defaults entries for {0} on {host}:\n    env_reset, mail_badpass,\n    secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin\\:/snap/bin,\n    use_pty\n\nUser {0} may run the following commands on {host}:\n    (ALL : ALL) ALL\n",
+                    context.credentials.username()
+                )
+                .as_bytes(),
+            );
+            return Ok(ExitStatus::SUCCESS);
+        }
+
+        match launcher.launch(
             &target_argv,
             &elevated,
             context.cwd,
@@ -115,8 +155,59 @@ impl Command for Sudo {
             context.stdin,
             context.stdout,
             context.stderr,
-        )?;
+        ) {
+            Err(OsError::CannotExecute(name)) => {
+                let _ = context
+                    .stderr
+                    .write(format!("sudo: {name}: command not found\n").as_bytes());
+                Ok(ExitStatus::FAILURE)
+            }
+            other => other,
+        }
+    }
+}
 
-        Ok(status)
+/// sudo's credential cache: a successful authentication refreshes
+/// `/run/sudo/ts/USER`, and for the next 15 minutes (`timestamp_timeout`)
+/// sudo does not ask again. `-k` ignores the ticket, `-K` removes it.
+/// ponytail: one ticket per user, not per terminal (`timestamp_type=tty`).
+const TICKET_DIR: &str = "/run/sudo/ts";
+const ROOT: Option<engine::ActorId> = Some(UserId::ROOT.actor_id());
+const TICKET_NANOS: u64 = 15 * 60 * 1_000_000_000;
+
+fn ticket_valid(context: &CommandContext<'_, '_, '_, '_>, user: &str) -> bool {
+    let engine = context.os.engine();
+    let Ok(path) = format!("{TICKET_DIR}/{user}").parse() else {
+        return false;
+    };
+    engine
+        .lookup(ROOT, &path)
+        .and_then(|ticket| engine.metadata(ROOT, ticket))
+        .is_ok_and(|metadata| {
+            engine
+                .time()
+                .as_nanos()
+                .saturating_sub(metadata.modified().as_nanos())
+                < TICKET_NANOS
+        })
+}
+
+fn write_ticket(context: &CommandContext<'_, '_, '_, '_>, user: &str) -> Result<(), OsError> {
+    crate::fs_util::write_root_file_with_mode(
+        context.os.engine(),
+        ROOT,
+        &format!("{TICKET_DIR}/{user}"),
+        b"",
+        crate::unix::mode::FileMode::new(0o600),
+    )
+    .map(|_| ())
+}
+
+fn remove_ticket(context: &CommandContext<'_, '_, '_, '_>, user: &str) {
+    let engine = context.os.engine();
+    if let Ok(path) = format!("{TICKET_DIR}/{user}").parse()
+        && let Ok(ticket) = engine.lookup(ROOT, &path)
+    {
+        let _ = engine.delete(ROOT, ticket);
     }
 }

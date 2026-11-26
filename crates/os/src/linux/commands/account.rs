@@ -41,8 +41,13 @@ impl Command for UserDel {
                 .write(format!("userdel: user '{username}' does not exist\n").as_bytes());
             return Ok(ExitStatus::FAILURE);
         }
-        // Remove the primary group of the same name, like the real tool.
+        // Remove the primary group of the same name and every supplementary
+        // membership, like the real tool: a uid left in a member list would
+        // grant its groups to whichever account reuses the uid.
         context.os.groups().delete(&username);
+        if let Some(user) = &user {
+            context.os.groups().remove_from_all(user.uid());
+        }
         if remove_home {
             let home: engine::VirtualPath = user
                 .as_ref()
@@ -55,6 +60,7 @@ impl Command for UserDel {
             }
         }
         context.os.users().delete(&username);
+        crate::unix::bootstrap::rerender_etc(context.os)?;
         Ok(ExitStatus::SUCCESS)
     }
 }

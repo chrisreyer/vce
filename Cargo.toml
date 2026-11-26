@@ -16,7 +16,6 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 authors = ["Chris Reyer <chrisreyercollege@gmail.com>"]
 repository = "https://github.com/chrisreyer/vce"
-homepage = "https://github.com/chrisreyer/vce"
 
 [profile.release]
 codegen-units = 1

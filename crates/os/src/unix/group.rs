@@ -64,6 +64,11 @@ impl UnixGroup {
         &self.members
     }
 
+    /// Removes a member; absent members are ignored.
+    pub(crate) fn remove_member(&mut self, uid: UserId) {
+        self.members.retain(|member| *member != uid);
+    }
+
     /// Adds a member, keeping the member list sorted and deduplicated.
     pub(crate) fn add_member(&mut self, uid: UserId) {
         self.members.push(uid);

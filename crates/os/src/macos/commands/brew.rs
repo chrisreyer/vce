@@ -82,6 +82,42 @@ const CATALOG: &[Seed] = &[
         binary: "wget",
     },
     Seed {
+        token: "nmap",
+        kind: Kind::Formula,
+        version: "7.97",
+        display: "nmap",
+        description: "Port scanning utility for large networks",
+        homepage: "https://nmap.org/",
+        binary: "nmap",
+    },
+    Seed {
+        token: "john",
+        kind: Kind::Formula,
+        version: "1.9.0",
+        display: "john",
+        description: "Featureful UNIX password cracker",
+        homepage: "https://www.openwall.com/john/",
+        binary: "john",
+    },
+    Seed {
+        token: "hydra",
+        kind: Kind::Formula,
+        version: "9.5",
+        display: "hydra",
+        description: "Network logon cracker which supports many services",
+        homepage: "https://github.com/vanhauser-thc/thc-hydra",
+        binary: "hydra",
+    },
+    Seed {
+        token: "aircrack-ng",
+        kind: Kind::Formula,
+        version: "1.7",
+        display: "aircrack-ng",
+        description: "Next-generation aircrack with lots of new features",
+        homepage: "https://aircrack-ng.org/",
+        binary: "aircrack-ng",
+    },
+    Seed {
         token: "firefox",
         kind: Kind::Cask,
         version: "142.0.1",
@@ -126,6 +162,14 @@ impl Command for Brew {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
+        // Homebrew refuses root outright: it would hand build scripts the
+        // whole system. Administrators run it as themselves.
+        if context.credentials.is_root() {
+            let _ = context.stderr.write(
+                b"Error: Running Homebrew as root is extremely dangerous and no longer supported.\nAs Homebrew does not drop privileges on installation you would be giving all\nbuild scripts full access to your system.\n",
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
         match context.argv.get(1).map(String::as_str) {
             Some("search") => search(context),
             Some("install") => install(context),

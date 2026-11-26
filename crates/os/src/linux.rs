@@ -117,6 +117,119 @@ const UFW_USER6_RULES: &str = "*filter\n\
 COMMIT\n";
 
 /// The executable search path.
+/// `/etc/login.defs` as Ubuntu 24.04 ships it (directives only; the long
+/// explanatory comments are abbreviated).
+const LOGIN_DEFS: &str = "#\n# /etc/login.defs - Configuration control definitions for the login package.\n#\n\
+MAIL_DIR\t\t/var/mail\n\
+FAILLOG_ENAB\t\tyes\n\
+LOG_UNKFAIL_ENAB\tno\n\
+LOG_OK_LOGINS\t\tno\n\
+SYSLOG_SU_ENAB\t\tyes\n\
+SYSLOG_SG_ENAB\t\tyes\n\
+FTMP_FILE\t/var/log/btmp\n\
+SU_NAME\t\tsu\n\
+HUSHLOGIN_FILE\t.hushlogin\n\
+ENV_SUPATH\tPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+ENV_PATH\tPATH=/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games\n\
+TTYGROUP\ttty\n\
+TTYPERM\t\t0600\n\
+ERASECHAR\t0177\n\
+KILLCHAR\t025\n\
+UMASK\t\t022\n\
+HOME_MODE\t0750\n\
+#\n# Password aging controls:\n#\n\
+#\tPASS_MAX_DAYS\tMaximum number of days a password may be used.\n\
+#\tPASS_MIN_DAYS\tMinimum number of days allowed between password changes.\n\
+#\tPASS_WARN_AGE\tNumber of days warning given before a password expires.\n\
+#\n\
+PASS_MAX_DAYS\t99999\n\
+PASS_MIN_DAYS\t0\n\
+PASS_WARN_AGE\t7\n\
+UID_MIN\t\t\t 1000\n\
+UID_MAX\t\t\t60000\n\
+GID_MIN\t\t\t 1000\n\
+GID_MAX\t\t\t60000\n\
+LOGIN_RETRIES\t\t5\n\
+LOGIN_TIMEOUT\t\t60\n\
+CHFN_RESTRICT\t\trwh\n\
+DEFAULT_HOME\tyes\n\
+USERGROUPS_ENAB yes\n\
+ENCRYPT_METHOD SHA512\n";
+
+/// `/etc/ssh/sshd_config` as the openssh-server package installs it.
+const SSHD_CONFIG: &str = "\n# This is the sshd server system-wide configuration file.  See\n\
+# sshd_config(5) for more information.\n\n\
+Include /etc/ssh/sshd_config.d/*.conf\n\n\
+#Port 22\n#AddressFamily any\n#ListenAddress 0.0.0.0\n#ListenAddress ::\n\n\
+# Authentication:\n\n\
+#LoginGraceTime 2m\n#PermitRootLogin prohibit-password\n#StrictModes yes\n\
+#MaxAuthTries 6\n#MaxSessions 10\n\n\
+#PubkeyAuthentication yes\n\n\
+# To disable tunneled clear text passwords, change to no here!\n\
+#PasswordAuthentication yes\n#PermitEmptyPasswords no\n\n\
+KbdInteractiveAuthentication no\n\n\
+UsePAM yes\n\n\
+#AllowAgentForwarding yes\n#AllowTcpForwarding yes\n#GatewayPorts no\n\
+X11Forwarding yes\n\
+#PrintMotd yes\n\n\
+PrintMotd no\n\n\
+# Allow client to pass locale environment variables\n\
+AcceptEnv LANG LC_*\n\n\
+# override default of no subsystems\n\
+Subsystem\tsftp\t/usr/lib/openssh/sftp-server\n";
+
+/// `/etc/pam.d/common-password` as `pam-auth-update` writes it.
+const PAM_COMMON_PASSWORD: &str = "#\n# /etc/pam.d/common-password - password-related modules common to all services\n#\n\
+# here are the per-package modules (the \"Primary\" block)\n\
+password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt\n\
+# here's the fallback if no module succeeds\n\
+password\trequisite\t\t\tpam_deny.so\n\
+password\trequired\t\t\tpam_permit.so\n\
+# and here are more per-package modules (the \"Additional\" block)\n\
+password\toptional\tpam_gnome_keyring.so \n\
+# end of pam-auth-update config\n";
+
+/// `/etc/pam.d/common-auth` as `pam-auth-update` writes it.
+const PAM_COMMON_AUTH: &str = "#\n# /etc/pam.d/common-auth - authentication settings common to all services\n#\n\
+# here are the per-package modules (the \"Primary\" block)\n\
+auth\t[success=1 default=ignore]\tpam_unix.so nullok\n\
+# here's the fallback if no module succeeds\n\
+auth\trequisite\t\t\tpam_deny.so\n\
+auth\trequired\t\t\tpam_permit.so\n\
+# and here are more per-package modules (the \"Additional\" block)\n\
+auth\toptional\t\t\tpam_cap.so \n\
+# end of pam-auth-update config\n";
+
+/// `/etc/crontab` as the cron package installs it.
+const CRONTAB: &str = "# /etc/crontab: system-wide crontab\n\
+# Unlike any other crontab you don't have to run the `crontab'\n\
+# command to install the new version when you edit this file\n\
+# and files in /etc/cron.d. These files also have username fields,\n\
+# that none of the other crontabs do.\n\n\
+SHELL=/bin/sh\n\
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n\n\
+# Example of job definition:\n\
+# .---------------- minute (0 - 59)\n\
+# |  .------------- hour (0 - 23)\n\
+# |  |  .---------- day of month (1 - 31)\n\
+# |  |  |  .------- month (1 - 12) OR jan,feb,mar,apr ...\n\
+# |  |  |  |  .---- day of week (0 - 6) (Sunday=0 or 7) OR sun,mon,tue,wed,thu,fri,sat\n\
+# |  |  |  |  |\n\
+# *  *  *  *  * user-name command to be executed\n\
+17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n\
+25 6\t* * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n\
+47 6\t* * 7\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.weekly; }\n\
+52 6\t1 * *\troot\ttest -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.monthly; }\n\
+#\n";
+
+/// The root account's shell profile from `/etc/skel`.
+const ROOT_BASHRC: &str = "# ~/.bashrc: executed by bash(1) for non-login shells.\n\n\
+# If not running interactively, don't do anything\n\
+[ -z \"$PS1\" ] && return\n\n\
+HISTCONTROL=ignoredups:ignorespace\n\
+HISTSIZE=1000\n\
+HISTFILESIZE=2000\n";
+
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// The Linux operating system (Ubuntu-flavored).
@@ -535,6 +648,22 @@ fn linux_layout(
         Entry::standard_file("/etc/fstab", FSTAB),
         Entry::standard_file("/etc/apt/sources.list", APT_SOURCES),
         Entry::standard_file("/etc/os-release", OS_RELEASE),
+        // Account policy, SSH, PAM, and cron as their packages install them.
+        Entry::standard_file("/etc/login.defs", LOGIN_DEFS),
+        Entry::standard_dir("/etc/ssh"),
+        Entry::standard_dir("/etc/ssh/sshd_config.d"),
+        Entry::standard_file("/etc/ssh/sshd_config", SSHD_CONFIG),
+        Entry::standard_dir("/etc/pam.d"),
+        Entry::standard_file("/etc/pam.d/common-password", PAM_COMMON_PASSWORD),
+        Entry::standard_file("/etc/pam.d/common-auth", PAM_COMMON_AUTH),
+        Entry::standard_file("/etc/crontab", CRONTAB),
+        Entry::standard_dir("/etc/cron.d"),
+        Entry::standard_dir("/etc/cron.hourly"),
+        Entry::standard_dir("/etc/cron.daily"),
+        Entry::standard_dir("/etc/cron.weekly"),
+        Entry::standard_dir("/etc/cron.monthly"),
+        Entry::standard_dir("/etc/profile.d"),
+        Entry::standard_dir("/etc/update-motd.d"),
         // The systemd file facts: unit definitions, the wants
         // directory whose entries mark enabled units. Runtime state lives
         // under /run/systemd below. `systemctl` reads and mutates these
@@ -547,11 +676,21 @@ fn linux_layout(
         Entry::standard_dir("/home"),
         // The superuser's home is private.
         Entry::directory("/root", FileMode::DIR_700, "root", "root"),
+        Entry::standard_file("/root/.bashrc", ROOT_BASHRC),
         // World-writable scratch space carries the sticky bit, like real
         // /tmp directories.
         Entry::directory("/tmp", FileMode::DIR_1777, "root", "root"),
         Entry::standard_dir("/var"),
-        Entry::standard_dir("/var/log"),
+        Entry::directory("/var/log", FileMode::new(0o775), "root", "syslog"),
+        // rsyslog's logs: readable by the adm group, not by everyone.
+        Entry::file(
+            "/var/log/auth.log",
+            FileMode::new(0o640),
+            "syslog",
+            "adm",
+            "",
+        ),
+        Entry::file("/var/log/syslog", FileMode::new(0o640), "syslog", "adm", ""),
         // System-wide bash startup file (Ubuntu-style): sourced by every
         // interactive session before the prompt.
         Entry::standard_file(
@@ -562,6 +701,13 @@ fn linux_layout(
         Entry::standard_dir("/var/lib"),
         Entry::standard_dir("/var/cache"),
         Entry::standard_dir("/var/spool"),
+        Entry::standard_dir("/var/spool/cron"),
+        Entry::directory(
+            "/var/spool/cron/crontabs",
+            FileMode::new(0o1730),
+            "root",
+            "crontab",
+        ),
         Entry::standard_dir("/dev"),
         // Device nodes are world read/writable, like real ones.
         Entry::file("/dev/null", FileMode::new(0o666), "root", "root", ""),

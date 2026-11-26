@@ -47,8 +47,13 @@ impl Defaults {
             let home = context.environment.get("HOME").unwrap_or("/Users/user");
             return format!("{home}/Library/Preferences/.GlobalPreferences.plist");
         }
+        // `defaults` names a plist by path without its extension.
         if domain.starts_with('/') {
-            return domain.to_owned();
+            return if domain.ends_with(".plist") {
+                domain.to_owned()
+            } else {
+                format!("{domain}.plist")
+            };
         }
         let home = context.environment.get("HOME").unwrap_or("/Users/user");
         format!("{home}/Library/Preferences/{domain}.plist")
@@ -79,12 +84,13 @@ impl Defaults {
                 .stdout
                 .write(format!("{}\n", display_single(value)).as_bytes());
         } else {
-            // The `read` output shape: one line per key.
+            // The domain as an old-style property list.
+            let mut text = String::from("{\n");
             for (key, value) in &dict {
-                let _ = context
-                    .stdout
-                    .write(format!("{key} = {};\n", display(value)).as_bytes());
+                text.push_str(&format!("    {} = {};\n", quoted(key), display(value)));
             }
+            text.push_str("}\n");
+            let _ = context.stdout.write(text.as_bytes());
         }
         Ok(ExitStatus::SUCCESS)
     }
@@ -227,15 +233,23 @@ impl Defaults {
 /// The display form of a plist value (`defaults read` output).
 fn display(value: &PlistValue) -> String {
     match value {
-        PlistValue::String(text) => format!("\"{text}\""),
+        PlistValue::String(text) => quoted(text),
         PlistValue::Integer(number) => number.to_string(),
-        PlistValue::Boolean(value) => {
-            if *value {
-                "1".to_owned()
-            } else {
-                "0".to_owned()
-            }
-        }
+        PlistValue::Boolean(value) => u8::from(*value).to_string(),
+    }
+}
+
+/// An old-style plist string: bare when it is only safe characters,
+/// otherwise quoted with `"` and `\\` escaped.
+fn quoted(text: &str) -> String {
+    let bare = !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_$+/:.-".contains(ch));
+    if bare {
+        text.to_owned()
+    } else {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     }
 }
 

@@ -214,12 +214,15 @@ impl<'os> crate::Shell for Bash<'os> {
         self.core.cwd()
     }
 
+    /// Ubuntu's default `PS1`, `\\u@\\h:\\w\\$ `.
     fn prompt(&self, hostname: &str) -> String {
+        let credentials = self.core.credentials();
         format!(
-            "{}@{}:{}> ",
-            self.core.credentials().username(),
-            hostname,
-            self.core.cwd()
+            "{}@{}:{}{} ",
+            credentials.username(),
+            crate::core::short_hostname(hostname),
+            crate::core::tilde(self.core.cwd(), credentials.user().home()),
+            if credentials.is_root() { '#' } else { '$' }
         )
     }
 
@@ -573,6 +576,9 @@ mod tests {
         // Quoted globs stay literal.
         let (_, out, _) = run(&mut shell, "echo '/tmp/glob_*.txt'");
         assert_eq!(out, b"/tmp/glob_*.txt\n");
+        // `for` word lists expand too.
+        let (_, out, _) = run(&mut shell, "for f in /tmp/glob_*.txt; do echo $f; done");
+        assert_eq!(out, b"/tmp/glob_a.txt\n/tmp/glob_b.txt\n");
     }
 
     #[test]

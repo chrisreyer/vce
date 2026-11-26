@@ -49,6 +49,9 @@ pub(crate) struct ObjectStore {
     objects: HashMap<ObjectId, ObjectData>,
     next_id: u64,
     root: ObjectId,
+    /// Names match without regard to ASCII case (NTFS, default APFS), while
+    /// keeping the case they were created with.
+    case_insensitive: bool,
 }
 
 impl ObjectStore {
@@ -61,6 +64,7 @@ impl ObjectStore {
             objects: HashMap::new(),
             next_id: 1,
             root: ObjectId::new(1),
+            case_insensitive: false,
         };
         let root = store.allocate();
         debug_assert_eq!(root, store.root);
@@ -241,15 +245,35 @@ impl ObjectStore {
 
     /// Returns `true` if a child of `parent` is named `name`.
     pub fn has_child_named(&self, parent: ObjectId, name: &Name) -> Result<bool, Error> {
-        let parent_data = self
-            .objects
-            .get(&parent)
-            .ok_or(Error::ObjectNotFound(parent))?;
-        Ok(parent_data.children.iter().any(|child| {
-            self.objects
-                .get(child)
-                .is_some_and(|child_data| child_data.metadata.name() == name)
-        }))
+        if !self.objects.contains_key(&parent) {
+            return Err(Error::ObjectNotFound(parent));
+        }
+        Ok(self.child_named(parent, name.as_str()).is_some())
+    }
+
+    /// The child of `parent` called `name`, under this filesystem's case
+    /// rule.
+    pub fn child_named(&self, parent: ObjectId, name: &str) -> Option<ObjectId> {
+        self.objects
+            .get(&parent)?
+            .children
+            .iter()
+            .copied()
+            .find(|child| {
+                self.objects.get(child).is_some_and(|data| {
+                    let own = data.metadata.name().as_str();
+                    if self.case_insensitive {
+                        own.eq_ignore_ascii_case(name)
+                    } else {
+                        own == name
+                    }
+                })
+            })
+    }
+
+    /// Switches the filesystem's name matching to case-insensitive.
+    pub fn set_case_insensitive(&mut self, on: bool) {
+        self.case_insensitive = on;
     }
 
     /// Returns `true` if `object` is an ancestor of `node`.

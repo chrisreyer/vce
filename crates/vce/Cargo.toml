@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "A stateful virtual OS engine with an embeddable machine and shell API"
 readme = "../../README.md"
 documentation = "https://docs.rs/vce"

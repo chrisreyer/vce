@@ -139,7 +139,7 @@ impl Command for Hostname {
     }
 }
 
-/// Prints the session's user name.
+/// Prints the effective user's name (`root` under `sudo`).
 pub struct Whoami;
 
 impl Command for Whoami {
@@ -148,9 +148,13 @@ impl Command for Whoami {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        let _ = context
-            .stdout
-            .write(format!("{}\n", context.credentials.username()).as_bytes());
+        let uid = context.credentials.effective_uid();
+        let name = context
+            .os
+            .users()
+            .get(uid)
+            .map_or_else(|| uid.get().to_string(), |user| user.name().to_owned());
+        let _ = context.stdout.write(format!("{name}\n").as_bytes());
         Ok(ExitStatus::SUCCESS)
     }
 }

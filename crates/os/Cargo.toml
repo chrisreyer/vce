@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "../../README.md"
 documentation = "https://docs.rs/vce-os"
 
@@ -16,6 +15,7 @@ name = "os"
 
 [dependencies]
 engine = { package = "vce-engine", version = "0.1.1", path = "../engine" }
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 sha2 = "0.10"
 thiserror = "2"
 

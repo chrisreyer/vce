@@ -838,7 +838,7 @@ fn windows_services_shares_users_and_firewall_are_registry_state() {
         .value(admin, term, "Start")
         .unwrap()
         .expect("Start exists");
-    assert_eq!(start.data, "0", "sc config writes the registry Start value");
+    assert_eq!(start.data, "4", "sc config writes the registry Start value");
 
     // Shares: the share table is the registry share values.
     let shares = registry
@@ -1115,7 +1115,7 @@ fn macos_firewall_and_filevault_follow_their_state_files() {
         |context| os::macos::commands::socketfilterfw::Socketfilterfw.execute(context),
         vec!["--setglobalstate".to_owned(), "on".to_owned()],
     );
-    assert_eq!(out.trim(), "");
+    assert_eq!(out.trim(), "Firewall is enabled. (State = 1)");
     let (out, _) = macos_launch(
         &macos,
         &demo,
@@ -1279,7 +1279,7 @@ fn apt_install_and_remove_are_stateful() {
         terminal: None,
         launcher: Some(&mut runtime),
     };
-    os::linux::commands::apt::apt()
+    os::linux::commands::apt::Apt::APT
         .execute(&mut context)
         .unwrap();
     let curl = unix
@@ -1304,13 +1304,13 @@ fn apt_install_and_remove_are_stateful() {
         terminal: None,
         launcher: None,
     };
-    os::linux::commands::apt::apt()
+    os::linux::commands::apt::Apt::APT
         .execute(&mut list_context)
         .unwrap();
     assert!(
         String::from_utf8(list_stdout.into_bytes())
             .unwrap()
-            .contains("[installed] curl")
+            .contains("curl/noble 8.5.0-2ubuntu10.6 amd64 [installed]")
     );
     let status_path: engine::VirtualPath = "/var/lib/dpkg/status".parse().unwrap();
     let status_file = unix
@@ -1351,7 +1351,7 @@ fn apt_install_and_remove_are_stateful() {
         terminal: None,
         launcher: None,
     };
-    os::linux::commands::apt::apt()
+    os::linux::commands::apt::Apt::APT
         .execute(&mut demo_context)
         .unwrap();
     assert!(
@@ -1361,6 +1361,11 @@ fn apt_install_and_remove_are_stateful() {
 
     // Directly changing dpkg's database changes apt's view: there is no
     // detached installed-package marker behind the file.
+    let saved_status = unix
+        .engine()
+        .read(Some(root.actor()), status_file)
+        .unwrap()
+        .unwrap();
     unix.engine()
         .write(Some(root.actor()), status_file, Vec::new())
         .unwrap();
@@ -1380,13 +1385,17 @@ fn apt_install_and_remove_are_stateful() {
         terminal: None,
         launcher: None,
     };
-    os::linux::commands::apt::apt()
+    os::linux::commands::apt::Apt::APT
         .execute(&mut direct_context)
         .unwrap();
     assert!(
-        String::from_utf8_lossy(direct_stdout.bytes()).contains("[available] curl"),
+        String::from_utf8_lossy(direct_stdout.bytes())
+            .contains("curl/noble 8.5.0-2ubuntu10.6 amd64\n"),
         "the status file is the installed-state authority"
     );
+    unix.engine()
+        .write(Some(root.actor()), status_file, saved_status)
+        .unwrap();
 
     // Root removal deletes the file and the package record.
     let mut rm_stdout = engine::BytesOutput::new();
@@ -1405,7 +1414,7 @@ fn apt_install_and_remove_are_stateful() {
         terminal: None,
         launcher: None,
     };
-    os::linux::commands::apt::apt()
+    os::linux::commands::apt::Apt::APT
         .execute(&mut rm_context)
         .unwrap();
     assert!(

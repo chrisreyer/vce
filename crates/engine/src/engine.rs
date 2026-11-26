@@ -230,6 +230,16 @@ impl Engine {
         }
     }
 
+    /// Makes name lookup case-insensitive and case-preserving, like NTFS
+    /// and the default APFS volume: `C:\\users` finds `C:\\Users`, and a
+    /// name differing only in case already exists.
+    pub fn set_case_insensitive_names(&self, on: bool) {
+        self.store
+            .lock()
+            .expect("store lock poisoned")
+            .set_case_insensitive(on);
+    }
+
     /// Creates an Engine with a fresh [`VirtualClock`] and the given policy.
     pub fn with_virtual_clock(policy: Box<dyn AuthorizationPolicy>) -> Self {
         Self::new(policy, Box::new(VirtualClock::new()))
@@ -469,10 +479,13 @@ impl Engine {
         let store = self.store.lock().expect("store lock poisoned");
         let (object, traversed) = self.walk(&store, path)?;
         drop(store);
+        // POSIX path resolution needs search permission on every
+        // directory walked, not access to the final object: `stat` and
+        // `ls -l` work on files the caller cannot read. Each operation on
+        // the object authorizes itself.
         for directory in traversed {
             self.authorize(actor, Operation::Execute, directory)?;
         }
-        self.authorize(actor, Operation::Read, object)?;
         Ok(object)
     }
 
@@ -493,16 +506,9 @@ impl Engine {
         let segments: &[String] = path.segments();
         for (index, segment) in segments.iter().enumerate() {
             traversed.push(current);
-            let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
-            let next = data
-                .children
-                .iter()
-                .copied()
-                .find(|child| {
-                    store
-                        .get(*child)
-                        .is_some_and(|child_data| child_data.metadata.name().as_str() == segment)
-                })
+            store.get(current).ok_or(Error::ObjectNotFound(current))?;
+            let next = store
+                .child_named(current, segment)
                 .ok_or_else(|| Error::PathNotFound(path.clone()))?;
             let is_last = index + 1 == segments.len();
             let is_link = store
@@ -564,7 +570,8 @@ impl Engine {
         actor: Option<ActorId>,
         object: ObjectId,
     ) -> Result<Option<String>, Error> {
-        self.authorize(actor, Operation::Read, object)?;
+        // `readlink`: no permission on the link itself is needed.
+        let _ = actor;
         let store = self.store.lock().expect("store lock poisoned");
         let data = store.get(object).ok_or(Error::ObjectNotFound(object))?;
         match &data.kind {
@@ -575,7 +582,8 @@ impl Engine {
 
     /// Returns `true` when the object is a symbolic link.
     pub fn is_link(&self, actor: Option<ActorId>, object: ObjectId) -> Result<bool, Error> {
-        self.authorize(actor, Operation::Read, object)?;
+        // `lstat`: no permission on the link itself is needed.
+        let _ = actor;
         let store = self.store.lock().expect("store lock poisoned");
         Ok(store
             .get(object)
@@ -597,26 +605,33 @@ impl Engine {
             let ObjectKind::Symlink { target } = &data.kind else {
                 return Ok(current);
             };
-            let target_path = if target.starts_with('/') {
-                target
-                    .parse()
-                    .map_err(|_| Error::InvalidPath(target.clone()))?
-            } else {
-                let mut base = Self::path_of(&store, current).unwrap_or(VirtualPath::root());
-                if let Some(parent) = base.parent() {
-                    base = parent.clone();
-                }
-                for component in target.split('/').filter(|part| !part.is_empty()) {
-                    base = base.join(
-                        &Name::new(component)
-                            .map_err(|_| Error::InvalidPath(component.to_owned()))?,
-                    );
-                }
-                base
-            };
+            let base = Self::path_of(&store, current).unwrap_or(VirtualPath::root());
+            let target_path = Self::link_target(&base, target)?;
             current = self.walk(&store, &target_path)?.0;
         }
         Err(Error::SymlinkLoop(object.get().to_string()))
+    }
+
+    /// The path a link's target text names: absolute text from the root,
+    /// relative text from the link's directory. `.` and `..` resolve
+    /// lexically (`..` at the root stays at the root).
+    fn link_target(link: &VirtualPath, target: &str) -> Result<VirtualPath, Error> {
+        let mut path = if target.starts_with('/') {
+            VirtualPath::root()
+        } else {
+            link.parent().unwrap_or(VirtualPath::root())
+        };
+        for component in target.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => path = path.parent().unwrap_or(VirtualPath::root()),
+                name => {
+                    path = path
+                        .join(&Name::new(name).map_err(|_| Error::InvalidPath(target.to_owned()))?);
+                }
+            }
+        }
+        Ok(path)
     }
 
     /// The maximum number of symbolic links followed during one path
@@ -670,16 +685,9 @@ impl Engine {
         let mut current_path = VirtualPath::root();
         for segment in path.segments() {
             traversed.push(current);
-            let data = store.get(current).ok_or(Error::ObjectNotFound(current))?;
-            let next = data
-                .children
-                .iter()
-                .copied()
-                .find(|child| {
-                    store
-                        .get(*child)
-                        .is_some_and(|child_data| child_data.metadata.name().as_str() == segment)
-                })
+            store.get(current).ok_or(Error::ObjectNotFound(current))?;
+            let next = store
+                .child_named(current, segment)
                 .ok_or_else(|| Error::PathNotFound(path.clone()))?;
             current_path = current_path
                 .join(&Name::new(segment).map_err(|_| Error::InvalidPath(segment.to_owned()))?);
@@ -699,20 +707,7 @@ impl Engine {
             };
             // The target path: the text itself when absolute, or the
             // link's parent joined with the text when relative.
-            let target_path = if target.starts_with('/') {
-                target
-                    .parse()
-                    .map_err(|_| Error::InvalidPath(target.clone()))?
-            } else {
-                let mut base = current_path.parent().unwrap_or(VirtualPath::root()).clone();
-                for component in target.split('/').filter(|part| !part.is_empty()) {
-                    base = base.join(
-                        &Name::new(component)
-                            .map_err(|_| Error::InvalidPath(component.to_owned()))?,
-                    );
-                }
-                base
-            };
+            let target_path = Self::link_target(&current_path, target)?;
             // Resolve the target chain (its directories join the
             // authorization walk), then continue the original path from
             // the resolved object.

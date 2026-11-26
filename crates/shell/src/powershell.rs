@@ -372,6 +372,7 @@ impl<'os> PowerShell<'os> {
             "copy-item" => Some(self.builtin_copy_item(argv, stdout, stderr)),
             "move-item" => Some(self.builtin_move_item(argv, stdout, stderr)),
             "new-item" => Some(self.builtin_new_item(argv, stdout, stderr)),
+            "test-path" => Some(self.builtin_test_path(argv, stdout)),
             "get-process" => Some(self.builtin_get_process(argv, stdout, stderr)),
             "stop-process" => Some(self.builtin_stop_process(argv, stdout, stderr)),
             "get-itemproperty" => Some(self.builtin_get_itemproperty(argv, stdout, stderr)),
@@ -762,98 +763,189 @@ impl<'os> PowerShell<'os> {
         }
     }
 
-    /// `New-Item`: creates a file or directory (`ni`).
+    /// `New-Item`: creates a file or directory (`ni`), then shows it.
+    /// A directory is created with any missing parents; `-Force` accepts an
+    /// existing directory and overwrites an existing file.
     fn builtin_new_item(
         &self,
         argv: &[String],
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let _ = stdout;
-        let mut item_type = "File".to_owned();
-        let mut target: Option<String> = None;
-        for argument in argv.iter().skip(1) {
-            if argument == "-ItemType" {
-                if let Some(value) = argv
-                    .iter()
-                    .skip(1)
-                    .skip(1)
-                    .find(|value| *value != "-ItemType")
-                {
-                    item_type = value.to_owned();
-                }
-            } else if argument.starts_with('-') {
-                continue;
-            } else if target.is_none() {
-                target = Some(argument.clone());
-            }
+        let bound = bind(
+            argv,
+            &["Path", "Name", "ItemType", "Type", "Value"],
+            &["Force"],
+        );
+        let mut target = bound.value("Path").unwrap_or_default();
+        if let Some(name) = bound.value("Name") {
+            target = if target.is_empty() {
+                name
+            } else {
+                format!("{target}\\{name}")
+            };
         }
-        let Some(target) = target else {
+        if target.is_empty() {
             let _ = stderr.write(
                 b"New-Item : Cannot bind argument to parameter 'Path' because it is an empty string.\n",
             );
             return ExitStatus::FAILURE;
-        };
-        let path = match self.resolve_path(&target) {
-            Ok(path) => path,
-            Err(_) => {
-                let _ = stderr.write(
-                    format!(
-                        "New-Item : Cannot find path '{}' because it does not exist.\n",
-                        self.display_path_of(&target)
-                    )
-                    .as_bytes(),
-                );
-                return ExitStatus::FAILURE;
-            }
+        }
+        let directory = bound
+            .value("ItemType")
+            .or_else(|| bound.value("Type"))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Directory"));
+        let force = bound.switch("Force");
+        let Ok(path) = self.resolve_path(&target) else {
+            let _ = stderr.write(b"New-Item : Illegal characters in path.\n");
+            return ExitStatus::FAILURE;
         };
         let engine = self.os.engine();
         let actor = Some(self.actor);
-        if engine.lookup(actor, &path).is_ok() {
-            let _ = stderr.write(
-                format!(
-                    "New-Item : An item with the specified name '{}' already exists.\n",
-                    self.display_path(&path)
-                )
-                .as_bytes(),
-            );
-            return ExitStatus::FAILURE;
-        }
-        let parent_path = path.parent().expect("path has parent").clone();
-        let parent = match engine.lookup(actor, &parent_path) {
-            Ok(parent) => parent,
-            Err(_) => {
-                let _ = stderr.write(
+        let failed = |stderr: &mut dyn Output, message: String| {
+            let _ = stderr.write(format!("New-Item : {message}\n").as_bytes());
+            ExitStatus::FAILURE
+        };
+        let object = match engine.lookup(actor, &path) {
+            Ok(existing) if force => {
+                if !directory {
+                    let content = bound.value("Value").unwrap_or_default().into_bytes();
+                    if let Err(error) = engine.write(actor, existing, content) {
+                        return failed(stderr, error.to_string());
+                    }
+                }
+                existing
+            }
+            Ok(_) => {
+                return failed(
+                    stderr,
                     format!(
-                        "New-Item : Cannot find path '{}' because it does not exist.\n",
-                        self.display_path(&parent_path)
-                    )
-                    .as_bytes(),
+                        "An item with the specified name {} already exists.",
+                        self.display_path(&path)
+                    ),
                 );
-                return ExitStatus::FAILURE;
             }
-        };
-        let name = path.name().expect("path has name").to_owned();
-        let name = match engine::Name::new(&name) {
-            Ok(name) => name,
             Err(_) => {
-                let _ = stderr.write(b"New-Item : Illegal characters in path.\n");
-                return ExitStatus::FAILURE;
+                // Directories get their missing parents; a file needs its own.
+                let mut current = engine::VirtualPath::root();
+                let mut parent = match engine.lookup(actor, &current) {
+                    Ok(root) => root,
+                    Err(error) => return failed(stderr, error.to_string()),
+                };
+                let segments = path.segments();
+                for (index, segment) in segments.iter().enumerate() {
+                    let Ok(name) = engine::Name::new(segment) else {
+                        return failed(stderr, "Illegal characters in path.".to_owned());
+                    };
+                    current = current.join(&name);
+                    let last = index + 1 == segments.len();
+                    if let Ok(existing) = engine.lookup(actor, &current) {
+                        parent = existing;
+                        continue;
+                    }
+                    let created = if last && !directory {
+                        let content = bound.value("Value").unwrap_or_default().into_bytes();
+                        engine.create_file(actor, parent, name, Some(content))
+                    } else if last || directory {
+                        engine.create_directory(actor, parent, name)
+                    } else {
+                        return failed(
+                            stderr,
+                            format!(
+                                "Could not find a part of the path '{}'.",
+                                self.display_path(&path)
+                            ),
+                        );
+                    };
+                    match created {
+                        Ok(object) => parent = object,
+                        Err(error) => return failed(stderr, error.to_string()),
+                    }
+                }
+                parent
             }
         };
-        let directory = item_type.eq_ignore_ascii_case("Directory");
-        let result = if directory {
-            engine.create_directory(actor, parent, name)
-        } else {
-            engine.create_file(actor, parent, name, Some(Vec::new()))
-        };
-        match result {
-            Ok(_) => ExitStatus::SUCCESS,
-            Err(error) => {
-                let _ = stderr.write(format!("New-Item : {error}\n").as_bytes());
-                ExitStatus::FAILURE
-            }
+        let _ = stdout.write(self.single_item_table(&path, object).as_bytes());
+        ExitStatus::SUCCESS
+    }
+
+    /// The table PowerShell prints for items of one directory
+    /// (`Get-ChildItem`, `Get-Item`, `New-Item`).
+    fn item_table(&self, directory: &engine::VirtualPath, rows: &[String]) -> String {
+        let mut table = format!(
+            "\n\n    Directory: {}\n\n\nMode                 LastWriteTime         Length Name\n----                 -------------         ------ ----\n",
+            self.display_path(directory)
+        );
+        for row in rows {
+            table.push_str(row);
+            table.push('\n');
         }
+        table.push_str("\n\n");
+        table
+    }
+
+    /// One item's row: mode, last write time, length (files only), name.
+    fn item_row(&self, name: &str, object: engine::ObjectId) -> String {
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        let (mode, length) = if engine.list(actor, object).is_ok() {
+            ("d-----", String::new())
+        } else {
+            let size = engine
+                .read(actor, object)
+                .ok()
+                .flatten()
+                .map_or(0, |bytes| bytes.len());
+            ("-a----", size.to_string())
+        };
+        let modified = engine
+            .metadata(actor, object)
+            .map_or(engine.time(), |metadata| metadata.modified());
+        let date = os::datetime::format_timestamp(modified, "%-m/%-d/%Y");
+        let time = os::datetime::format_timestamp(modified, "%-I:%M %p");
+        format!(
+            "{mode}{:>28}{length:>15} {name}",
+            format!("{date:>10} {time:>8}")
+        )
+    }
+
+    /// The single-item table of `Get-Item` and `New-Item`.
+    fn single_item_table(&self, path: &engine::VirtualPath, object: engine::ObjectId) -> String {
+        let parent = path.parent().unwrap_or_else(|| path.clone());
+        self.item_table(
+            &parent,
+            &[self.item_row(path.name().unwrap_or_default(), object)],
+        )
+    }
+
+    /// `Test-Path`: whether a path exists (`-PathType Leaf|Container`
+    /// narrows it to files or directories).
+    fn builtin_test_path(&self, argv: &[String], stdout: &mut dyn Output) -> ExitStatus {
+        let bound = bind(argv, &["Path", "PathType"], &[]);
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        let found = bound
+            .value("Path")
+            .and_then(|target| self.resolve_path(&target).ok())
+            .and_then(|path| engine.lookup(actor, &path).ok())
+            .is_some_and(|object| {
+                let directory = engine.list(actor, object).is_ok();
+                match bound
+                    .value("PathType")
+                    .map(|kind| kind.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("leaf") => !directory,
+                    Some("container") => directory,
+                    _ => true,
+                }
+            });
+        let _ = stdout.write(if found {
+            b"True\n" as &[u8]
+        } else {
+            b"False\n"
+        });
+        ExitStatus::SUCCESS
     }
 
     /// `Get-Process`: the process table (`ps`).
@@ -1400,39 +1492,45 @@ impl<'os> PowerShell<'os> {
                 return ExitStatus::FAILURE;
             }
         };
-        if let Some(target) = argv.get(1) {
-            let Some(object) = services.find(target).unwrap_or(None) else {
-                let _ = stderr.write(
-                    format!(
-                        "Get-Service : Cannot find any service with service name '{target}'.\n"
-                    )
-                    .as_bytes(),
-                );
-                return ExitStatus::FAILURE;
-            };
-            let (name, state) = services
-                .entries()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|(_, entry_object)| *entry_object == object)
-                .map(|(name, _)| (name, services.state(object)))
-                .unwrap_or_else(|| (target.to_owned(), services.state(object)));
-            let _ = stdout.write(
-                format!(
-                    "Status   Name               DisplayName\n------   ----               -----------\n{:<7} {:<18} {}\n",
-                    state, name, name
-                )
-                .as_bytes(),
-            );
-            return ExitStatus::SUCCESS;
-        }
-        let _ = stdout.write(
-            b"Status   Name               DisplayName\n------   ----               -----------\n",
+        let entries = services.entries().unwrap_or_default();
+        let selected: Vec<(String, engine::ObjectId)> = match bind(argv, &["Name"], &[])
+            .value("Name")
+        {
+            Some(target) => {
+                let Some(object) = services.find(&target).unwrap_or(None) else {
+                    let _ = stderr.write(
+                        format!(
+                            "Get-Service : Cannot find any service with service name '{target}'.\n"
+                        )
+                        .as_bytes(),
+                    );
+                    return ExitStatus::FAILURE;
+                };
+                entries
+                    .into_iter()
+                    .filter(|(_, entry)| *entry == object)
+                    .collect()
+            }
+            None => entries,
+        };
+        let mut table = String::from(
+            "\nStatus   Name               DisplayName\n------   ----               -----------\n",
         );
-        for (entry, object) in services.entries().unwrap_or_default() {
+        for (name, object) in selected {
+            // `running` -> `Running`, as the ServiceControllerStatus enum prints.
             let state = services.state(object);
-            let _ = stdout.write(format!("{:<7} {:<18} {}\n", state, entry, entry).as_bytes());
+            let mut status = state.chars();
+            let status: String = status
+                .next()
+                .map(|first| first.to_uppercase().chain(status).collect())
+                .unwrap_or_default();
+            table.push_str(&format!(
+                "{status:<8} {name:<18} {}\n",
+                services.display_name(object)
+            ));
         }
+        table.push('\n');
+        let _ = stdout.write(table.as_bytes());
         ExitStatus::SUCCESS
     }
 
@@ -1462,17 +1560,7 @@ impl<'os> PowerShell<'os> {
         };
         match self.os.engine().lookup(Some(self.actor), &path) {
             Ok(object) => {
-                let name = path.name().map(str::to_owned).unwrap_or_default();
-                let directory = self.os.engine().list(Some(self.actor), object).is_ok();
-                let kind = if directory { "Directory" } else { "File" };
-                let parent = path.parent().unwrap_or_else(|| path.clone());
-                let _ = stdout.write(
-                    format!(
-                        "    Directory: {}\n\nMode                LastWriteTime     Length Name\n----                -------------     ------ ----\n{kind}                {name}\n",
-                        self.display_path(&parent)
-                    )
-                    .as_bytes(),
-                );
+                let _ = stdout.write(self.single_item_table(&path, object).as_bytes());
             }
             Err(_) => {
                 let _ = stderr.write(
@@ -1658,47 +1746,60 @@ impl<'os> PowerShell<'os> {
         exit_status
     }
 
+    /// `Get-ChildItem` (`dir`, `ls`, `gci`): directories first, then
+    /// files, each by name; `-Name` prints bare names.
     fn builtin_ls(
         &self,
         argv: &[String],
         stdout: &mut dyn Output,
         stderr: &mut dyn Output,
     ) -> ExitStatus {
-        let target = argv.get(1).cloned().unwrap_or_else(|| self.cwd.to_string());
-        let path = match self.resolve_path(&target) {
-            Ok(path) => path,
-            Err(_) => {
-                let _ = stderr.write(
-                    format!(
-                        "ls: Cannot find path '{}' because it does not exist.\n",
-                        self.display_path_of(&target)
-                    )
-                    .as_bytes(),
-                );
-                return ExitStatus::FAILURE;
-            }
+        let bound = bind(argv, &["Path"], &["Name", "Force"]);
+        let target = bound.value("Path").unwrap_or_else(|| ".".to_owned());
+        let engine = self.os.engine();
+        let actor = Some(self.actor);
+        let found = self.resolve_path(&target).ok().and_then(|path| {
+            engine
+                .lookup(actor, &path)
+                .ok()
+                .map(|object| (path, object))
+        });
+        let Some((path, object)) = found else {
+            let _ = stderr.write(
+                format!(
+                    "Get-ChildItem : Cannot find path '{}' because it does not exist.\n",
+                    self.display_path_of(&target)
+                )
+                .as_bytes(),
+            );
+            return ExitStatus::FAILURE;
         };
-        let directory = match self.os.engine().lookup(Some(self.actor), &path) {
-            Ok(object) => object,
-            Err(_) => {
-                let _ = stderr.write(
-                    format!(
-                        "ls: Cannot find path '{}' because it does not exist.\n",
-                        self.display_path_of(&target)
-                    )
-                    .as_bytes(),
-                );
-                return ExitStatus::FAILURE;
-            }
-        };
-        let Ok(entries) = self.os.engine().list(Some(self.actor), directory) else {
-            // A file: print its name.
-            let name = path.name().unwrap_or(&target).to_owned();
-            let _ = stdout.write(format!("{name}\n").as_bytes());
+        let Ok(entries) = engine.list(actor, object) else {
+            // A file lists as itself.
+            let _ = stdout.write(self.single_item_table(&path, object).as_bytes());
             return ExitStatus::SUCCESS;
         };
-        for (name, _) in entries {
-            let _ = stdout.write(format!("{}\n", name.as_str()).as_bytes());
+        let mut entries: Vec<(String, engine::ObjectId, bool)> = entries
+            .into_iter()
+            .map(|(name, child)| {
+                (
+                    name.as_str().to_owned(),
+                    child,
+                    engine.list(actor, child).is_err(),
+                )
+            })
+            .collect();
+        entries.sort_by_key(|(name, _, file)| (*file, name.to_ascii_lowercase()));
+        if bound.switch("Name") {
+            for (name, _, _) in &entries {
+                let _ = stdout.write(format!("{name}\n").as_bytes());
+            }
+        } else if !entries.is_empty() {
+            let rows: Vec<String> = entries
+                .iter()
+                .map(|(name, child, _)| self.item_row(name, *child))
+                .collect();
+            let _ = stdout.write(self.item_table(&path, &rows).as_bytes());
         }
         ExitStatus::SUCCESS
     }
@@ -1974,6 +2075,70 @@ fn default_aliases() -> [(&'static str, &'static str); 37] {
         ("type", "Get-Content"),
         ("write", "Write-Output"),
     ]
+}
+
+/// Cmdlet arguments bound the way PowerShell binds them: `-Name value`
+/// pairs (case-insensitive, any unambiguous prefix), switches, and the
+/// remaining positional arguments, the first of which binds to the first
+/// named parameter when that parameter was not given by name.
+struct Bound {
+    named: std::collections::BTreeMap<&'static str, String>,
+    switches: Vec<&'static str>,
+}
+
+impl Bound {
+    fn value(&self, name: &str) -> Option<String> {
+        self.named.get(name).cloned()
+    }
+
+    fn switch(&self, name: &str) -> bool {
+        self.switches.contains(&name)
+    }
+}
+
+fn bind(argv: &[String], parameters: &[&'static str], switches: &[&'static str]) -> Bound {
+    let matching = |argument: &str, names: &[&'static str]| {
+        let wanted = argument.to_ascii_lowercase();
+        let mut found = names
+            .iter()
+            .filter(|name| name.to_ascii_lowercase().starts_with(&wanted));
+        let first = found.next().copied();
+        // An exact name wins over a longer one sharing its prefix.
+        names
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(argument))
+            .copied()
+            .or(first.filter(|_| found.next().is_none()))
+    };
+    let mut bound = Bound {
+        named: std::collections::BTreeMap::new(),
+        switches: Vec::new(),
+    };
+    let mut positional = Vec::new();
+    let mut arguments = argv.iter().skip(1);
+    while let Some(argument) = arguments.next() {
+        let Some(name) = argument.strip_prefix('-').filter(|name| !name.is_empty()) else {
+            positional.push(argument.clone());
+            continue;
+        };
+        if let Some(switch) = matching(name, switches) {
+            bound.switches.push(switch);
+        } else if let Some(parameter) = matching(name, parameters) {
+            if let Some(value) = arguments.next() {
+                bound.named.insert(parameter, value.clone());
+            }
+        } else {
+            positional.push(argument.clone());
+        }
+    }
+    // ponytail: only the first positional argument binds; cmdlets here take
+    // at most one.
+    if let Some(parameter) = parameters.iter().find(|p| !bound.named.contains_key(*p))
+        && let Some(value) = positional.into_iter().next()
+    {
+        bound.named.insert(parameter, value);
+    }
+    bound
 }
 
 #[cfg(test)]

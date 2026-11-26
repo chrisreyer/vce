@@ -18,8 +18,12 @@ use crate::runtime::{Command, CommandContext, ExitStatus};
 #[derive(Clone, Copy, Default)]
 struct LsFlags {
     show_all: bool,
+    /// `-A`: like `-a` without the `.` and `..` entries.
+    almost_all: bool,
     long_format: bool,
     color: bool,
+    /// `-1`: one name per line.
+    one_per_line: bool,
     classify: bool,
     human: bool,
     by_time: bool,
@@ -69,9 +73,19 @@ impl Command for Ls {
             if !after_double_dash && argument == "--" {
                 after_double_dash = true;
             } else if !after_double_dash && argument.starts_with("--color") {
-                flags.color = true;
+                // `--color` alone means always; `auto` (and BSD `-G`,
+                // below) color only a terminal, so captured output stays
+                // plain like a real pipe.
+                flags.color = match argument.strip_prefix("--color=") {
+                    None | Some("always" | "yes" | "force") => true,
+                    Some("auto" | "tty" | "if-tty") => context.terminal.is_some(),
+                    Some(_) => false,
+                };
             } else if !after_double_dash && argument.starts_with('-') && argument.len() > 1 {
                 for ch in argument.chars().skip(1) {
+                    if ch == 'G' && context.terminal.is_none() {
+                        continue;
+                    }
                     match parse_flag(ch) {
                         Some(apply) => flags = apply(flags),
                         None => {
@@ -144,9 +158,15 @@ impl Ls {
                     let _ = context.stdout.write(b"\n");
                 }
                 *first = false;
-                let name = path.name().unwrap_or("").to_owned();
-                let display = styled_name(context, flags, object, &name);
-                let _ = context.stdout.write(format!("{display}\n").as_bytes());
+                let shown = path.to_string();
+                if flags.long_format {
+                    let object = engine.lookup_no_follow(actor, path).unwrap_or(object);
+                    let row = long_row(context, flags, &shown, object);
+                    let _ = context.stdout.write(render_long(flags, &[row]).as_bytes());
+                } else {
+                    let display = styled_name(context, flags, object, &shown);
+                    let _ = context.stdout.write(format!("{display}\n").as_bytes());
+                }
             }
             return Ok(ExitStatus::SUCCESS);
         };
@@ -160,7 +180,7 @@ impl Ls {
         }
 
         if !flags.directories_only {
-            let children = render_entries(context, flags, entries)?;
+            let children = render_entries(context, flags, Some(object), entries)?;
             if flags.recursive {
                 for (name, _) in children {
                     let child_path = path.join(&engine::Name::new(&name).expect("valid name"));
@@ -180,8 +200,13 @@ impl Ls {
 /// option is invalid.
 fn parse_flag(ch: char) -> Option<fn(LsFlags) -> LsFlags> {
     match ch {
-        'a' | 'A' => Some(|mut flags| {
+        'a' => Some(|mut flags| {
             flags.show_all = true;
+            flags
+        }),
+        'A' => Some(|mut flags| {
+            flags.show_all = true;
+            flags.almost_all = true;
             flags
         }),
         'l' => Some(|mut flags| {
@@ -279,7 +304,10 @@ fn parse_flag(ch: char) -> Option<fn(LsFlags) -> LsFlags> {
             flags.no_sort = true;
             flags
         }),
-        '1' => Some(|flags| flags),
+        '1' => Some(|mut flags| {
+            flags.one_per_line = true;
+            flags
+        }),
         _ => None,
     }
 }
@@ -289,6 +317,7 @@ fn parse_flag(ch: char) -> Option<fn(LsFlags) -> LsFlags> {
 fn render_entries(
     context: &mut CommandContext<'_, '_, '_, '_>,
     flags: &LsFlags,
+    directory: Option<engine::ObjectId>,
     entries: Vec<(engine::Name, engine::ObjectId)>,
 ) -> Result<Vec<(String, engine::ObjectId)>, OsError> {
     let actor = Some(context.credentials.actor());
@@ -327,14 +356,31 @@ fn render_entries(
         collected.reverse();
     }
     let _ = flags.no_sort;
+    // `-a` shows the directory itself and its parent first.
+    let mut shown = collected.clone();
+    if flags.show_all
+        && !flags.almost_all
+        && let Some(directory) = directory
+    {
+        let parent = engine
+            .parent(actor, directory)
+            .ok()
+            .flatten()
+            .unwrap_or(directory);
+        shown.insert(0, ("..".to_owned(), parent));
+        shown.insert(0, (".".to_owned(), directory));
+    }
 
     if flags.long_format {
-        for (name, object) in &collected {
-            let line = long_line(context, flags, name, *object);
-            let _ = context.stdout.write(line.as_bytes());
-        }
+        let rows: Vec<LongRow> = shown
+            .iter()
+            .map(|(name, object)| long_row(context, flags, name, *object))
+            .collect();
+        let total: u64 = rows.iter().map(|row| row.blocks).sum();
+        let _ = context.stdout.write(format!("total {total}\n").as_bytes());
+        let _ = context.stdout.write(render_long(flags, &rows).as_bytes());
     } else if flags.comma {
-        let names: Vec<String> = collected
+        let names: Vec<String> = shown
             .iter()
             .map(|(name, object)| styled_name(context, flags, *object, name))
             .collect();
@@ -342,7 +388,7 @@ fn render_entries(
             .stdout
             .write(format!("{}\n", names.join(", ")).as_bytes());
     } else {
-        let names: Vec<String> = collected
+        let names: Vec<String> = shown
             .iter()
             .map(|(name, object)| {
                 let display = styled_name(context, flags, *object, name);
@@ -361,6 +407,13 @@ fn render_entries(
             .unwrap_or(80);
         // `-f` keeps the filesystem order; the entries arrive in that order
         // because sorting above is skipped when `no_sort` is set.
+        // Like real `ls`, columns are for a terminal; a pipe or a file
+        // gets one name per line.
+        let width = if flags.one_per_line || context.terminal.is_none() {
+            0
+        } else {
+            width
+        };
         for line in columnar(&names, width) {
             let _ = context.stdout.write(format!("{line}\n").as_bytes());
         }
@@ -418,112 +471,155 @@ fn styled_name(
     display
 }
 
-/// One long-format line: mode, links, owner, group, size, mtime, name.
-fn long_line(
+/// One long-format entry before column alignment.
+struct LongRow {
+    inode: u64,
+    blocks: u64,
+    mode: String,
+    links: u64,
+    owner: String,
+    group: String,
+    size: String,
+    time: String,
+    name: String,
+}
+
+/// Stats one entry like `lstat`: the caller needs no access to the object
+/// itself, so metadata is read through the root channel.
+fn long_row(
     context: &CommandContext<'_, '_, '_, '_>,
     flags: &LsFlags,
     name: &str,
     object: engine::ObjectId,
-) -> String {
-    let actor = Some(context.credentials.actor());
+) -> LongRow {
+    let root = Some(crate::unix::user::UserId::ROOT.actor_id());
     let engine = context.os.engine();
+    let gnu = context.os.name() != "macOS";
     let attrs = context.os.attrs(object).ok();
-    // `ls -l` stats through the directory, not the file: an unreadable
-    // file still shows its true owner, group, size, and time. When the
-    // session's read permission is denied, stat as root (the same channel
-    // `UnixAttrs` uses).
-    let metadata = engine
-        .metadata(actor, object)
-        .or_else(|_| engine.metadata(Some(crate::unix::user::UserId::ROOT.actor_id()), object))
-        .ok();
-    let size = engine
-        .size(actor, object)
-        .or_else(|_| engine.size(Some(crate::unix::user::UserId::ROOT.actor_id()), object))
-        .unwrap_or(0);
-    let owner = metadata
+    let metadata = engine.metadata(root, object).ok();
+    let link_target = engine.read_link(root, object).ok().flatten();
+    let children = engine
+        .children(root, object)
+        .ok()
+        .filter(|_| link_target.is_none());
+    let (kind, links, size) = match (&link_target, &children) {
+        (Some(target), _) => ('l', 1, target.len() as u64),
+        (None, Some(children)) => {
+            let subdirectories = children
+                .iter()
+                .filter(|child| engine.children(root, **child).is_ok())
+                .count() as u64;
+            let size = if gnu {
+                4096
+            } else {
+                64 + 32 * children.len() as u64
+            };
+            ('d', 2 + subdirectories, size)
+        }
+        (None, None) => ('-', 1, engine.size(root, object).unwrap_or(0)),
+    };
+    let blocks_of = |bytes: u64| bytes.div_ceil(4096) * 4;
+    let blocks = if kind == 'l' {
+        0
+    } else if gnu {
+        blocks_of(size)
+    } else {
+        blocks_of(size) * 2
+    };
+    let owner_uid = metadata
         .as_ref()
         .and_then(|metadata| metadata.owner())
-        .and_then(|owner| {
-            crate::unix::user::UserId::from_actor(owner).and_then(|uid| {
-                context
-                    .os
-                    .users()
-                    .get(uid)
-                    .map(|user| user.name().to_owned())
-            })
-        })
-        .unwrap_or_else(|| "?".to_owned());
-    let owner_id = metadata
-        .as_ref()
-        .and_then(|metadata| metadata.owner())
-        .and_then(crate::unix::user::UserId::from_actor)
-        .map(|uid| uid.get().to_string())
-        .unwrap_or_else(|| "?".to_owned());
+        .and_then(crate::unix::user::UserId::from_actor);
+    let owner = match owner_uid {
+        Some(uid) if flags.numeric_ids => uid.get().to_string(),
+        Some(uid) => context
+            .os
+            .users()
+            .get(uid)
+            .map(|user| user.name().to_owned())
+            .unwrap_or_else(|| uid.get().to_string()),
+        None => "?".to_owned(),
+    };
     let gid = attrs
         .map(|attrs| attrs.gid)
         .unwrap_or(crate::unix::group::GroupId::ROOT);
-    let group = context
-        .os
-        .groups()
-        .get(gid)
-        .map(|group| group.name().to_owned())
-        .unwrap_or_else(|| "?".to_owned());
-    let gid_text = gid.get().to_string();
-    let size_text = if flags.human {
-        human_size(size)
+    let group = if flags.numeric_ids {
+        gid.get().to_string()
     } else {
-        size.to_string()
+        context
+            .os
+            .groups()
+            .get(gid)
+            .map(|group| group.name().to_owned())
+            .unwrap_or_else(|| gid.get().to_string())
     };
-    let mut mtime = metadata
+    let seconds = metadata
         .as_ref()
-        .map(|metadata| render_time(metadata.modified().as_nanos() / 1_000_000_000))
-        .unwrap_or_default();
-    if flags.full_time {
-        mtime = metadata
-            .as_ref()
-            .map(|metadata| render_full_time(metadata.modified().as_nanos() / 1_000_000_000))
-            .unwrap_or_default();
-    }
-    let mode = attrs
-        .map(|attrs| attrs.mode.to_symbolic())
-        .unwrap_or_else(|| "----------".to_owned());
-    let owner_text = if flags.numeric_ids { owner_id } else { owner };
-    let group_text = if flags.numeric_ids { gid_text } else { group };
-    let block_count = if flags.blocks {
-        let divisor = if flags.kilobyte_blocks { 1024 } else { 512 };
-        (size / divisor)
-            .max(if size > 0 { 1 } else { 0 })
-            .to_string()
+        .map(|metadata| metadata.modified().as_nanos() / 1_000_000_000)
+        .unwrap_or(0);
+    let permissions = if kind == 'l' {
+        "rwxrwxrwx".to_owned()
     } else {
-        String::new()
+        attrs
+            .map(|attrs| attrs.mode.to_symbolic())
+            .unwrap_or_else(|| "---------".to_owned())
     };
-    let inode_prefix = if flags.inode {
-        format!("{} ", object.get())
-    } else {
-        String::new()
-    };
-    // A symbolic link shows the `l` type bit and its target (`ls -l`
-    // reads the link itself, not what it points at).
-    if engine.is_link(actor, object).unwrap_or(false)
-        && let Some(target) = engine.read_link(actor, object).unwrap_or(None)
-    {
-        return format!(
-            "{inode_prefix}lrwxrwxrwx 1 {owner_text} {group_text} {size_text} {mtime} {name} -> {target}\n"
-        );
+    let mut shown = styled_name(context, flags, object, name);
+    if let Some(target) = link_target {
+        shown = format!("{shown} -> {target}");
     }
-    let mut parts = vec![mode.clone(), "1".to_owned()];
-    if !flags.group_only {
-        parts.push(owner_text);
+    LongRow {
+        inode: object.get(),
+        blocks,
+        mode: format!("{kind}{permissions}"),
+        links,
+        owner,
+        group,
+        size: if flags.human {
+            human_size(size)
+        } else {
+            size.to_string()
+        },
+        time: if flags.full_time {
+            render_full_time(seconds)
+        } else {
+            render_time(seconds)
+        },
+        name: shown,
     }
-    if !flags.owner_only {
-        parts.push(group_text);
+}
+
+/// Aligns long-format rows the way `ls -l` does: numbers right-aligned,
+/// names left-aligned, one space between columns.
+fn render_long(flags: &LsFlags, rows: &[LongRow]) -> String {
+    let width = |field: fn(&LongRow) -> usize| rows.iter().map(field).max().unwrap_or(0);
+    let links_width = width(|row| row.links.to_string().len());
+    let owner_width = width(|row| row.owner.len());
+    let group_width = width(|row| row.group.len());
+    let size_width = width(|row| row.size.len());
+    let blocks_width = width(|row| row.blocks.to_string().len());
+    let inode_width = width(|row| row.inode.to_string().len());
+    let mut out = String::new();
+    for row in rows {
+        if flags.inode {
+            out.push_str(&format!("{:>inode_width$} ", row.inode));
+        }
+        if flags.blocks {
+            out.push_str(&format!("{:>blocks_width$} ", row.blocks));
+        }
+        out.push_str(&format!("{} {:>links_width$} ", row.mode, row.links));
+        if !flags.group_only {
+            out.push_str(&format!("{:<owner_width$} ", row.owner));
+        }
+        if !flags.owner_only {
+            out.push_str(&format!("{:<group_width$} ", row.group));
+        }
+        out.push_str(&format!(
+            "{:>size_width$} {} {}\n",
+            row.size, row.time, row.name
+        ));
     }
-    if flags.blocks {
-        parts.push(block_count);
-    }
-    parts.push(size_text);
-    parts.push(mtime);
-    format!("{inode_prefix}{} {name}\n", parts.join(" "))
+    out
 }
 
 /// Renders a modification time like `ls`: `Aug 21 03:02`.

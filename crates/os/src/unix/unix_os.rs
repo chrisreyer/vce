@@ -281,7 +281,7 @@ impl UnixOs {
     /// allocations.
     pub fn allocate_pid(&self) -> u32 {
         self.next_pid
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pid| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pid| {
                 Some(pid.wrapping_add(1).max(1))
             })
             .unwrap_or(1)
