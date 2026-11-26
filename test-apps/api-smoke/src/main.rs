@@ -210,7 +210,10 @@ fn exercise_windows() -> Result<(), MachineError> {
     let mut powershell = machine.session(None)?;
     assert_eq!(powershell.shell_name(), "powershell");
     powershell.execute("cd C:\\Windows")?;
-    assert_eq!(powershell.execute("pwd")?.stdout_text(), "C:\\Windows\n");
+    assert_eq!(
+        powershell.execute("pwd")?.stdout_text(),
+        "\nPath\n----\nC:\\Windows\n\n"
+    );
 
     let mut cmd = machine.session(Some(ShellChoice::Cmd))?;
     assert_eq!(cmd.shell_name(), "cmd");
