@@ -1,6 +1,5 @@
-//! The Unix user database.
+//! The Unix user database: `/etc/passwd` and `/etc/shadow`, in file order.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use engine::Timestamp;
@@ -11,137 +10,111 @@ use super::password::PasswordState;
 use super::user::{UnixUser, UserId};
 use crate::OsError;
 
-/// The OS's user database.
-///
-/// The database is the authoritative source of user identity, home
-/// directories, and login state. It is shared with the authorization policy
-/// through an [`Arc`](std::sync::Arc), so lookups are cheap and safe across
-/// threads; mutations take an internal lock.
+/// The OS's user database, shared with the authorization policy through an
+/// [`Arc`](std::sync::Arc). On Linux it mirrors `/etc/passwd` and
+/// `/etc/shadow` both ways (see `bootstrap::sync_from_files`), so, as in
+/// the real files, two accounts may share a uid (a second uid 0 is root).
 pub struct UnixUserDatabase {
-    users: Mutex<BTreeMap<UserId, UnixUser>>,
+    users: Mutex<Vec<UnixUser>>,
 }
 
 impl UnixUserDatabase {
     /// Creates an empty database.
     pub fn new() -> Self {
         Self {
-            users: Mutex::new(BTreeMap::new()),
+            users: Mutex::new(Vec::new()),
         }
     }
 
-    /// Adds a user. Fails if a user with the same name or id already exists.
+    fn with<T>(&self, f: impl FnOnce(&mut Vec<UnixUser>) -> T) -> T {
+        f(&mut self.users.lock().expect("user database lock poisoned"))
+    }
+
+    /// Adds a user. Fails if a user with the same name or id exists, as
+    /// `useradd` does without `-o`.
     pub fn add(&self, user: UnixUser) -> Result<(), OsError> {
-        let mut users = self.users.lock().expect("user database lock poisoned");
-        if users
-            .values()
-            .any(|existing| existing.name() == user.name())
-        {
-            return Err(OsError::UserAlreadyExists(user.name().to_owned()));
-        }
-        if users.contains_key(&user.uid()) {
-            return Err(OsError::UserAlreadyExists(user.uid().get().to_string()));
-        }
-        users.insert(user.uid(), user);
-        Ok(())
+        self.with(|users| {
+            if users.iter().any(|existing| existing.name() == user.name()) {
+                return Err(OsError::UserAlreadyExists(user.name().to_owned()));
+            }
+            if users.iter().any(|existing| existing.uid() == user.uid()) {
+                return Err(OsError::UserAlreadyExists(user.uid().get().to_string()));
+            }
+            users.push(user);
+            Ok(())
+        })
     }
 
-    /// Returns a user by id.
+    /// The first user with this id (`getpwuid`).
     pub fn get(&self, uid: UserId) -> Option<UnixUser> {
-        self.users
-            .lock()
-            .expect("user database lock poisoned")
-            .get(&uid)
-            .cloned()
+        self.with(|users| users.iter().find(|user| user.uid() == uid).cloned())
     }
 
-    /// Returns a user by login name.
+    /// The user with this login name (`getpwnam`).
     pub fn by_name(&self, name: &str) -> Option<UnixUser> {
-        self.users
-            .lock()
-            .expect("user database lock poisoned")
-            .values()
-            .find(|user| user.name() == name)
-            .cloned()
+        self.with(|users| users.iter().find(|user| user.name() == name).cloned())
     }
 
-    /// Removes a user by name (`userdel`); returns whether the account
-    /// existed.
+    /// Changes one account in place; `None` when there is no such user.
+    pub fn update<T>(&self, name: &str, change: impl FnOnce(&mut UnixUser) -> T) -> Option<T> {
+        self.with(|users| {
+            users
+                .iter_mut()
+                .find(|user| user.name() == name)
+                .map(change)
+        })
+    }
+
+    /// Removes a user by name (`userdel`); returns whether it existed.
     pub fn delete(&self, name: &str) -> bool {
-        let mut users = self.users.lock().expect("user database lock poisoned");
-        let Some(uid) = users
-            .values()
-            .find(|user| user.name() == name)
-            .map(|user| user.uid())
-        else {
-            return false;
-        };
-        users.remove(&uid);
-        true
+        self.with(|users| {
+            let before = users.len();
+            users.retain(|user| user.name() != name);
+            users.len() != before
+        })
     }
 
-    /// The next free uid above 1000 (system accounts occupy 0-999).
-    ///
-    /// Deleted accounts leave holes; the first free id is returned, as the
-    /// real `useradd` chooses, rather than highest+1.
+    /// The next uid `useradd` assigns: one above the highest regular uid
+    /// (1000 to 59999), or 1000.
     pub fn next_uid(&self) -> u32 {
-        let users = self.users.lock().expect("user database lock poisoned");
-        let mut candidate = 1001u32;
-        for id in users.keys() {
-            let id = id.get();
-            if id < 1001 {
-                continue;
-            }
-            if id > candidate {
-                break;
-            }
-            candidate = candidate.max(id + 1);
-        }
-        candidate
+        self.with(|users| {
+            users
+                .iter()
+                .map(|user| user.uid().get())
+                .filter(|uid| (1000..60_000).contains(uid))
+                .max()
+                .map_or(1000, |uid| uid + 1)
+        })
     }
 
     /// Replaces a user's password state (the `passwd` command).
-    ///
-    /// Returns `None` when no such user exists.
-    pub fn set_password(&self, name: &str, state: super::password::PasswordState) -> Option<()> {
-        let mut users = self.users.lock().expect("user database lock poisoned");
-        let user = users.values_mut().find(|user| user.name() == name)?;
-        user.set_password(state);
-        Some(())
+    pub fn set_password(&self, name: &str, state: PasswordState) -> Option<()> {
+        self.update(name, |user| user.set_password(state))
     }
 
-    /// Records when a user's password changed (the `/etc/shadow` field-3
-    /// fact). Called by `passwd` alongside [`Self::set_password`].
+    /// Records when a user's password changed (`/etc/shadow` field 3).
     pub fn set_password_changed(&self, name: &str, at: Timestamp) -> Option<()> {
-        let mut users = self.users.lock().expect("user database lock poisoned");
-        let user = users.values_mut().find(|user| user.name() == name)?;
-        user.set_password_changed(at);
-        Some(())
+        self.update(name, |user| user.set_password_changed(at))
     }
 
     /// Replaces an account's login-screen hint.
     pub fn set_hint(&self, name: &str, hint: Option<String>) -> Option<()> {
-        let mut users = self.users.lock().expect("user database lock poisoned");
-        let user = users.values_mut().find(|user| user.name() == name)?;
-        user.set_hint(hint);
-        Some(())
+        self.update(name, |user| user.set_hint(hint))
     }
 
-    /// All users, sorted by id.
+    /// All users, in file order.
     pub fn users(&self) -> Vec<UnixUser> {
-        self.users
-            .lock()
-            .expect("user database lock poisoned")
-            .values()
-            .cloned()
-            .collect()
+        self.with(|users| users.clone())
+    }
+
+    /// Replaces every user (a re-read of `/etc/passwd`).
+    pub fn replace_all(&self, replacement: Vec<UnixUser>) {
+        self.with(|users| *users = replacement);
     }
 
     /// The number of users.
     pub fn len(&self) -> usize {
-        self.users
-            .lock()
-            .expect("user database lock poisoned")
-            .len()
+        self.with(|users| users.len())
     }
 
     /// Returns `true` when there are no users.
@@ -149,8 +122,8 @@ impl UnixUserDatabase {
         self.len() == 0
     }
 
-    /// The groups a user belongs to: the primary group plus any group the
-    /// user is a member of, sorted and deduplicated.
+    /// The groups a user belongs to: the primary group plus every group
+    /// listing the user, sorted and deduplicated.
     pub fn groups_of(
         &self,
         uid: UserId,
@@ -160,7 +133,7 @@ impl UnixUserDatabase {
             .get(uid)
             .ok_or_else(|| OsError::UnknownUserId(uid.get()))?;
         let mut result = vec![user.primary_group()];
-        result.extend(groups.memberships_of(uid));
+        result.extend(groups.memberships_of(user.name()));
         result.sort_unstable();
         result.dedup();
         Ok(result)
@@ -168,12 +141,9 @@ impl UnixUserDatabase {
 
     /// Authenticates a user against a password.
     ///
-    /// - An unknown name and a wrong password both yield
-    ///   [`OsError::AuthenticationFailed`], so the existence of an account
-    ///   is not revealed.
-    /// - A locked account yields [`OsError::LockedAccount`].
-    /// - Success yields [`Credentials`](crate::Credentials) for the user,
-    ///   including their supplementary groups.
+    /// An unknown name and a wrong password both yield
+    /// [`OsError::AuthenticationFailed`], so the existence of an account is
+    /// not revealed; a locked account yields [`OsError::LockedAccount`].
     pub fn authenticate(
         &self,
         name: &str,
@@ -183,21 +153,14 @@ impl UnixUserDatabase {
         let user = self
             .by_name(name)
             .ok_or_else(|| OsError::AuthenticationFailed(name.to_owned()))?;
-        match user.password() {
-            PasswordState::Locked => Err(OsError::LockedAccount(name.to_owned())),
-            PasswordState::None => {
-                let supplementary = groups.memberships_of(user.uid());
-                Ok(crate::Credentials::login(user, supplementary))
-            }
-            PasswordState::Hashed { .. } => {
-                if user.password().verify(password) {
-                    let supplementary = groups.memberships_of(user.uid());
-                    Ok(crate::Credentials::login(user, supplementary))
-                } else {
-                    Err(OsError::AuthenticationFailed(name.to_owned()))
-                }
-            }
+        if user.password().is_locked() {
+            return Err(OsError::LockedAccount(name.to_owned()));
         }
+        if !user.password().verify(password) {
+            return Err(OsError::AuthenticationFailed(name.to_owned()));
+        }
+        let supplementary = groups.memberships_of(user.name());
+        Ok(crate::Credentials::login(user, supplementary))
     }
 }
 
@@ -210,10 +173,9 @@ impl Default for UnixUserDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unix::password::PasswordState;
 
-    fn add_user(db: &UnixUserDatabase, name: &str, uid: u32) {
-        db.add(UnixUser::new(
+    fn user(name: &str, uid: u32) -> UnixUser {
+        UnixUser::new(
             name,
             UserId::new(uid),
             GroupId::new(uid),
@@ -221,44 +183,30 @@ mod tests {
             format!("/home/{name}"),
             "/bin/sh",
             PasswordState::hashed("pw"),
-        ))
-        .unwrap();
+        )
     }
 
     #[test]
-    fn add_rejects_duplicates() {
+    fn add_rejects_duplicates_but_the_file_may_share_a_uid() {
         let db = UnixUserDatabase::new();
-        add_user(&db, "rey", 501);
+        db.add(user("rey", 501)).unwrap();
         assert!(matches!(
-            db.add(UnixUser::new(
-                "rey",
-                UserId::new(502),
-                GroupId::new(502),
-                "x",
-                "/home/rey",
-                "/bin/sh",
-                PasswordState::Locked,
-            )),
+            db.add(user("rey", 502)),
             Err(OsError::UserAlreadyExists(_))
         ));
         assert!(matches!(
-            db.add(UnixUser::new(
-                "rey2",
-                UserId::new(501),
-                GroupId::new(501),
-                "x",
-                "/home/rey2",
-                "/bin/sh",
-                PasswordState::Locked,
-            )),
+            db.add(user("rey2", 501)),
             Err(OsError::UserAlreadyExists(_))
         ));
+        db.replace_all(vec![user("root", 0), user("toor", 0)]);
+        assert_eq!(db.get(UserId::new(0)).unwrap().name(), "root");
+        assert_eq!(db.by_name("toor").unwrap().uid(), UserId::ROOT);
     }
 
     #[test]
     fn authenticate_round_trips() {
         let users = UnixUserDatabase::new();
-        add_user(&users, "rey", 501);
+        users.add(user("rey", 501)).unwrap();
         let groups = UnixGroupDatabase::new();
         let creds = users.authenticate("rey", "pw", &groups).unwrap();
         assert_eq!(creds.username(), "rey");

@@ -10,6 +10,7 @@
 use crate::OsError;
 use crate::macos::plist::PlistValue;
 use crate::runtime::{Command, CommandContext, ExitStatus};
+use crate::unix::group::GroupId;
 
 /// Directory Service command line utility.
 pub struct Dscl;
@@ -42,7 +43,7 @@ fn delete_account(
     let Some(user) = context.os.users().by_name(name) else {
         return Ok(false);
     };
-    context.os.groups().remove_from_all(user.uid());
+    context.os.groups().remove_from_all(user.name());
     context.os.users().delete(name);
     if remove_home {
         let actor = Some(crate::unix::user::UserId::ROOT.actor_id());
@@ -69,9 +70,12 @@ fn edit_membership(
         return Ok(false);
     };
     if add {
-        context.os.groups().add_member(group.gid(), user.uid())?;
+        context.os.groups().add_member(group.gid(), user.name())?;
     } else {
-        context.os.groups().remove_member(group.gid(), user.uid())?;
+        context
+            .os
+            .groups()
+            .remove_member(group.gid(), user.name())?;
     }
     Ok(true)
 }
@@ -156,10 +160,86 @@ impl Command for Dscl {
                 }
                 Ok(ExitStatus::SUCCESS)
             }
-            ["-create", ..] | ["-passwd", ..] | ["-change", ..] => {
-                let _ = context.stderr.write(
-                    b"dscl: record creation and attribute editing are not implemented in this environment\n",
-                );
+            ["-create", record, attribute @ ..] if record.starts_with("/Users/") => {
+                if !root {
+                    return fail(context, PERMISSION);
+                }
+                let name = &record["/Users/".len()..];
+                if context.os.users().by_name(name).is_none() {
+                    super::admin::create_account(context, name, "", None, false)?;
+                }
+                if let [key, values @ ..] = attribute {
+                    let value = values.join(" ");
+                    let applied = context.os.users().update(name, |user| match *key {
+                        "UniqueID" => value
+                            .parse()
+                            .map(|uid| user.set_uid(crate::unix::user::UserId::new(uid)))
+                            .is_ok(),
+                        "PrimaryGroupID" => value
+                            .parse()
+                            .map(|gid| user.set_primary_group(GroupId::new(gid)))
+                            .is_ok(),
+                        "RealName" => {
+                            user.set_gecos(&value);
+                            true
+                        }
+                        "NFSHomeDirectory" => {
+                            user.set_home(&value);
+                            true
+                        }
+                        "UserShell" => {
+                            user.set_shell(&value);
+                            true
+                        }
+                        // Other attributes are stored by the real service
+                        // and have no effect modeled here.
+                        _ => true,
+                    });
+                    if applied != Some(true) {
+                        return fail(
+                            context,
+                            b"<dscl_cmd> DS Error: -14136 (eDSInvalidAttributeValue)\n",
+                        );
+                    }
+                }
+                Ok(ExitStatus::SUCCESS)
+            }
+            ["-create", record, ..] if record.starts_with("/Groups/") => {
+                if !root {
+                    return fail(context, PERMISSION);
+                }
+                let name = &record["/Groups/".len()..];
+                if context.os.groups().by_name(name).is_none() {
+                    let gid = context.os.groups().next_gid();
+                    context.os.groups().add(crate::unix::group::UnixGroup::new(
+                        name,
+                        GroupId::new(gid),
+                        [],
+                    ))?;
+                }
+                Ok(ExitStatus::SUCCESS)
+            }
+            ["-passwd", record, passwords @ ..] if record.starts_with("/Users/") => {
+                let name = &record["/Users/".len()..];
+                let Some(user) = context.os.users().by_name(name) else {
+                    return fail(context, NOT_FOUND);
+                };
+                let new = match passwords {
+                    [new] if root => *new,
+                    [old, new] if user.password().verify(old) => *new,
+                    [_, _] => return fail(context, b"Permission denied. Please enter user's old password:\n<dscl_cmd> DS Error: -14090 (eDSAuthFailed)\n"),
+                    _ => return fail(context, PERMISSION),
+                };
+                context
+                    .os
+                    .users()
+                    .set_password(name, crate::unix::password::PasswordState::hashed(new));
+                Ok(ExitStatus::SUCCESS)
+            }
+            ["-change", ..] => {
+                let _ = context
+                    .stderr
+                    .write(b"dscl: -change is not available; use -create to replace a value\n");
                 Ok(ExitStatus::FAILURE)
             }
             _ => {
@@ -195,12 +275,7 @@ fn read(context: &mut CommandContext<'_, '_, '_, '_>, record: &str) -> Result<Ex
         let Some(group) = context.os.groups().by_name(name) else {
             return fail(context, NOT_FOUND);
         };
-        let members: Vec<String> = group
-            .members()
-            .iter()
-            .filter_map(|uid| context.os.users().get(*uid))
-            .map(|user| user.name().to_owned())
-            .collect();
+        let members: Vec<String> = group.members().to_vec();
         let membership = if members.is_empty() {
             String::new()
         } else {
@@ -242,7 +317,7 @@ impl Command for Dseditgroup {
                         .os
                         .users()
                         .by_name(&user)
-                        .is_some_and(|user| group.members().contains(&user.uid()))
+                        .is_some_and(|user| group.has_member(user.name()))
                 });
                 let verdict = if member {
                     format!("yes {user} is a member of {group}\n")
@@ -330,6 +405,70 @@ impl Command for Sysadminctl {
                     Ok(ExitStatus::FAILURE)
                 }
             }
+            ["-addUser", name, options @ ..] => {
+                if !context.credentials.is_root() {
+                    let _ = context.stderr.write(b"### Error:-14120 File:SysadminctlCommandAddUser.m Description: Operation requires root privileges\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let option = |flag: &str| {
+                    options
+                        .iter()
+                        .position(|o| *o == flag)
+                        .and_then(|i| options.get(i + 1))
+                        .copied()
+                };
+                let stamp = format!(
+                    "{} sysadminctl[{}:{}]",
+                    crate::datetime::format_timestamp(
+                        context.os.engine().time(),
+                        "%Y-%m-%d %H:%M:%S.000"
+                    ),
+                    1204,
+                    8811
+                );
+                if context.os.users().by_name(name).is_some() {
+                    let _ = context
+                        .stderr
+                        .write(format!("{stamp} Error:-14135 Record already exists\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let user = super::admin::create_account(
+                    context,
+                    name,
+                    option("-fullName").unwrap_or(""),
+                    option("-password"),
+                    options.contains(&"-admin"),
+                )?;
+                let _ = context.stderr.write(
+                    format!(
+                        "{stamp} Creating user record…\n{stamp} Assigning UID: {} GID: 20\n{stamp} Creating home directory at {}\n",
+                        user.uid().get(),
+                        user.home()
+                    )
+                    .as_bytes(),
+                );
+                Ok(ExitStatus::SUCCESS)
+            }
+            ["-resetPasswordFor", name, "-newPassword", password, ..] => {
+                if !context.credentials.is_root() {
+                    let _ = context
+                        .stderr
+                        .write(b"### Error:-14120 Operation requires root privileges\n");
+                    return Ok(ExitStatus::FAILURE);
+                }
+                if context
+                    .os
+                    .users()
+                    .set_password(name, crate::unix::password::PasswordState::hashed(password))
+                    .is_none()
+                {
+                    let _ = context
+                        .stderr
+                        .write(format!("Unknown user {name}\n").as_bytes());
+                    return Ok(ExitStatus::FAILURE);
+                }
+                Ok(ExitStatus::SUCCESS)
+            }
             ["-guestAccount", "status"] => {
                 let enabled = super::read_plist(context, LOGIN_WINDOW)
                     .get("GuestEnabled")
@@ -360,7 +499,7 @@ impl Command for Sysadminctl {
             }
             _ => {
                 let _ = context.stderr.write(
-                    b"Usage: sysadminctl -deleteUser <user> [-secure]\n       sysadminctl -listUsers\n       sysadminctl -guestAccount <on | off | status>\n",
+                    b"Usage: sysadminctl -addUser <user name> [-fullName <full name>] [-password <user password>] [-admin]\n       sysadminctl -deleteUser <user name> [-secure]\n       sysadminctl -resetPasswordFor <user name> -newPassword <new password>\n       sysadminctl -listUsers\n       sysadminctl -guestAccount <on | off | status>\n",
                 );
                 Ok(ExitStatus::FAILURE)
             }

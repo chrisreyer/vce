@@ -62,7 +62,7 @@ fn builder_identity_matches_the_account_that_sessions_authenticate() {
         .unwrap();
 
     assert_eq!(machine.default_user(), "apiuser");
-    assert_eq!(machine.hostname(), "apihost");
+    assert_eq!(machine.hostname(), "APIHost");
     assert_eq!(
         machine
             .session(None)
@@ -330,4 +330,107 @@ fn endless_loops_end_instead_of_hanging_the_simulator() {
         session.execute("while true; do :; done").unwrap().status(),
         130
     );
+}
+
+#[test]
+fn the_account_files_are_the_account_database() {
+    let machine = Machine::builder(OsKind::Linux)
+        .username("jordan")
+        .build()
+        .unwrap();
+    let configuration = machine.configuration();
+    // A second uid 0 account, added by editing the files directly.
+    configuration
+        .run_checked("echo 'toor:x:0:0::/root:/bin/bash' >> /etc/passwd")
+        .unwrap();
+    let hash = os_hash("letmein");
+    configuration
+        .run_checked(&format!(
+            "echo 'toor:{hash}:20000:0:99999:7:::' >> /etc/shadow"
+        ))
+        .unwrap();
+    let mut toor = machine
+        .login("toor", "letmein", None)
+        .expect("the file account logs in");
+    assert_eq!(toor.execute("whoami").unwrap().stdout_text(), "root\n");
+    // Removing jordan from the sudo line of /etc/group revokes sudo.
+    assert!(machine.user_in_group("jordan", "sudo"));
+    configuration
+        .run_checked("sed -i 's/^sudo:x:27:jordan$/sudo:x:27:/' /etc/group")
+        .unwrap();
+    assert!(!machine.user_in_group("jordan", "sudo"));
+    // Tool changes still land in the files.
+    configuration.run_checked("useradd -m bob").unwrap();
+    let passwd = String::from_utf8(machine.read_file("/etc/passwd").unwrap().unwrap()).unwrap();
+    assert!(passwd.contains("toor:x:0:0::/root:/bin/bash\n"), "{passwd}");
+    assert!(passwd.contains("\nbob:x:"));
+}
+
+/// The shadow field `passwd` would write for a password.
+fn os_hash(password: &str) -> String {
+    let machine = Machine::builder(OsKind::Linux)
+        .username("probe")
+        .build()
+        .unwrap();
+    machine
+        .configuration()
+        .run_checked(&format!("echo 'probe:{password}' | chpasswd"))
+        .ok();
+    let shadow = String::from_utf8(machine.read_file("/etc/shadow").unwrap().unwrap()).unwrap();
+    shadow
+        .lines()
+        .find(|l| l.starts_with("probe:"))
+        .unwrap()
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn sudo_follows_the_sudoers_policy() {
+    let machine = Machine::builder(OsKind::Linux)
+        .username("jordan")
+        .build()
+        .unwrap();
+    let configuration = machine.configuration();
+    configuration
+        .run_checked("useradd -m bob && echo 'bob:pw123456' | chpasswd")
+        .unwrap();
+    let sudo = |user: &str, password: &str, command: &str| {
+        let mut session = machine.login(user, password, None).unwrap();
+        let result = session
+            .execute_with_input(command, format!("{password}\n"))
+            .unwrap();
+        (result.status(), result.stderr_text())
+    };
+    let (status, stderr) = sudo("bob", "pw123456", "sudo -S true");
+    assert_eq!(status, 1);
+    assert!(
+        stderr.contains("bob is not in the sudoers file."),
+        "{stderr}"
+    );
+    // A drop-in grants one command without a password.
+    configuration
+        .run_checked("echo 'bob ALL=(root) NOPASSWD: /usr/bin/cat' > /etc/sudoers.d/bob")
+        .unwrap();
+    let mut session = machine.login("bob", "pw123456", None).unwrap();
+    assert_eq!(
+        session.execute("sudo cat /etc/hostname").unwrap().status(),
+        0
+    );
+    let (status, stderr) = sudo("bob", "pw123456", "sudo -S id");
+    assert_eq!(status, 1);
+    assert!(
+        stderr.contains("Sorry, user bob is not allowed to execute '/usr/bin/id' as root"),
+        "{stderr}"
+    );
+    // A broken policy locks everyone out, as on a real machine.
+    configuration
+        .run_checked("echo 'garbage line' >> /etc/sudoers")
+        .unwrap();
+    let (status, stderr) = sudo("jordan", "jordan", "sudo -S true");
+    assert_eq!(status, 1);
+    assert!(stderr.contains("syntax error"), "{stderr}");
+    assert_eq!(configuration.run("visudo -c").unwrap().status(), 1);
 }

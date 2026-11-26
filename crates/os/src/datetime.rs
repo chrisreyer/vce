@@ -75,6 +75,47 @@ pub fn format_timestamp(timestamp: Timestamp, format: &str) -> String {
     out
 }
 
+/// Days since the epoch of a civil date (the inverse of
+/// [`civil_from_days`]; Howard Hinnant's algorithm).
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Parses `YYYY-MM-DD` to days since the epoch.
+pub fn parse_date(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|m| (1..=12).contains(m))?;
+    let day = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|d| (1..=31).contains(d))?;
+    parts
+        .next()
+        .is_none()
+        .then(|| days_from_civil(year, month, day))
+}
+
+/// Formats days since the epoch with `format` (see [`format_timestamp`]).
+pub fn format_day(day: i64, format: &str) -> String {
+    format_timestamp(
+        Timestamp::from_nanos(u64::try_from(day).unwrap_or(0) * 86_400_000_000_000),
+        format,
+    )
+}
+
 /// Converts days since the Unix epoch to `(year, month, day)`.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -110,6 +151,14 @@ mod tests {
             format_timestamp(Timestamp::from_nanos(nanos), "%s"),
             "1000000000"
         );
+    }
+
+    #[test]
+    fn dates_parse_to_day_numbers() {
+        assert_eq!(parse_date("1970-01-01"), Some(0));
+        assert_eq!(parse_date("2026-08-20"), Some(20_685));
+        assert_eq!(civil_from_days(20_685), (2026, 8, 20));
+        assert_eq!(parse_date("2026-13-01"), None);
     }
 
     #[test]

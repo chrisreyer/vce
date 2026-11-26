@@ -1,157 +1,143 @@
-//! The Unix group database.
+//! The Unix group database: `/etc/group`, in file order.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::group::{GroupId, UnixGroup};
-use super::user::UserId;
 use crate::OsError;
 
-/// The OS's group database.
-///
-/// Like the user database, this is the authoritative source of group
-/// identity and membership, shared with the authorization policy.
+/// The OS's group database, shared with the authorization policy. On
+/// Linux it mirrors `/etc/group` both ways (see `bootstrap::sync_from_files`).
 pub struct UnixGroupDatabase {
-    groups: Mutex<BTreeMap<GroupId, UnixGroup>>,
+    groups: Mutex<Vec<UnixGroup>>,
 }
 
 impl UnixGroupDatabase {
     /// Creates an empty database.
     pub fn new() -> Self {
         Self {
-            groups: Mutex::new(BTreeMap::new()),
+            groups: Mutex::new(Vec::new()),
         }
     }
 
-    /// Adds a group. Fails if a group with the same name or id already
-    /// exists.
+    fn with<T>(&self, f: impl FnOnce(&mut Vec<UnixGroup>) -> T) -> T {
+        f(&mut self.groups.lock().expect("group database lock poisoned"))
+    }
+
+    /// Adds a group. Fails if a group with the same name or id exists.
     pub fn add(&self, group: UnixGroup) -> Result<(), OsError> {
-        let mut groups = self.groups.lock().expect("group database lock poisoned");
-        if groups
-            .values()
-            .any(|existing| existing.name() == group.name())
-        {
-            return Err(OsError::GroupAlreadyExists(group.name().to_owned()));
-        }
-        if groups.contains_key(&group.gid()) {
-            return Err(OsError::GroupAlreadyExists(group.gid().get().to_string()));
-        }
-        groups.insert(group.gid(), group);
-        Ok(())
+        self.with(|groups| {
+            if groups
+                .iter()
+                .any(|existing| existing.name() == group.name())
+            {
+                return Err(OsError::GroupAlreadyExists(group.name().to_owned()));
+            }
+            if groups.iter().any(|existing| existing.gid() == group.gid()) {
+                return Err(OsError::GroupAlreadyExists(group.gid().get().to_string()));
+            }
+            groups.push(group);
+            Ok(())
+        })
     }
 
-    /// Returns a group by id.
+    /// The first group with this id (`getgrgid`).
     pub fn get(&self, gid: GroupId) -> Option<UnixGroup> {
-        self.groups
-            .lock()
-            .expect("group database lock poisoned")
-            .get(&gid)
-            .cloned()
+        self.with(|groups| groups.iter().find(|group| group.gid() == gid).cloned())
     }
 
-    /// Returns a group by name.
+    /// The group with this name (`getgrnam`).
     pub fn by_name(&self, name: &str) -> Option<UnixGroup> {
-        self.groups
-            .lock()
-            .expect("group database lock poisoned")
-            .values()
-            .find(|group| group.name() == name)
-            .cloned()
+        self.with(|groups| groups.iter().find(|group| group.name() == name).cloned())
     }
 
-    /// Removes a group by name (`groupdel`); returns whether it existed.
+    /// Removes a group by name; returns whether it existed.
     pub fn delete(&self, name: &str) -> bool {
-        let mut groups = self.groups.lock().expect("group database lock poisoned");
-        let Some(gid) = groups
-            .values()
-            .find(|group| group.name() == name)
-            .map(|group| group.gid())
-        else {
-            return false;
-        };
-        groups.remove(&gid);
-        true
+        self.with(|groups| {
+            let before = groups.len();
+            groups.retain(|group| group.name() != name);
+            groups.len() != before
+        })
     }
 
-    /// The next free gid above 1000.
-    ///
-    /// Deleted groups leave holes; the first free id is returned, as the
-    /// real `groupadd` chooses, rather than highest+1.
+    /// The next free gid in the regular range, as `groupadd` picks it:
+    /// one above the highest in use, starting at 1000.
     pub fn next_gid(&self) -> u32 {
-        let groups = self.groups.lock().expect("group database lock poisoned");
-        let mut candidate = 1001u32;
-        for id in groups.keys() {
-            let id = id.get();
-            if id < 1001 {
-                continue;
-            }
-            if id > candidate {
-                break;
-            }
-            candidate = candidate.max(id + 1);
-        }
-        candidate
+        self.with(|groups| {
+            groups
+                .iter()
+                .map(|group| group.gid().get())
+                .filter(|gid| (1000..60_000).contains(gid))
+                .max()
+                .map_or(1000, |gid| gid + 1)
+        })
     }
 
-    /// All groups, sorted by id.
+    /// All groups, in file order.
     pub fn groups(&self) -> Vec<UnixGroup> {
-        self.groups
-            .lock()
-            .expect("group database lock poisoned")
-            .values()
-            .cloned()
-            .collect()
+        self.with(|groups| groups.clone())
     }
 
-    /// The groups a user belongs to beyond their primary group.
-    pub fn memberships_of(&self, uid: UserId) -> Vec<GroupId> {
-        self.groups
-            .lock()
-            .expect("group database lock poisoned")
-            .values()
-            .filter(|group| group.members().contains(&uid))
-            .map(UnixGroup::gid)
-            .collect()
+    /// Replaces every group (a re-read of `/etc/group`).
+    pub fn replace_all(&self, replacement: Vec<UnixGroup>) {
+        self.with(|groups| *groups = replacement);
     }
 
-    /// Adds a user to a group's member list. Idempotent; fails if the group
-    /// is unknown.
-    pub fn add_member(&self, gid: GroupId, uid: UserId) -> Result<(), OsError> {
-        let mut groups = self.groups.lock().expect("group database lock poisoned");
-        let group = groups
-            .get_mut(&gid)
-            .ok_or_else(|| OsError::UnknownGroupId(gid.get()))?;
-        if !group.members().contains(&uid) {
-            group.add_member(uid);
-        }
-        Ok(())
+    /// The groups listing `name` as a supplementary member.
+    pub fn memberships_of(&self, name: &str) -> Vec<GroupId> {
+        self.with(|groups| {
+            groups
+                .iter()
+                .filter(|group| group.has_member(name))
+                .map(UnixGroup::gid)
+                .collect()
+        })
     }
 
-    /// Removes a user from a group's member list. Idempotent; fails if the
-    /// group is unknown.
-    pub fn remove_member(&self, gid: GroupId, uid: UserId) -> Result<(), OsError> {
-        let mut groups = self.groups.lock().expect("group database lock poisoned");
-        groups
-            .get_mut(&gid)
-            .ok_or_else(|| OsError::UnknownGroupId(gid.get()))?
-            .remove_member(uid);
-        Ok(())
+    /// Adds `name` to a group's members.
+    pub fn add_member(&self, gid: GroupId, name: &str) -> Result<(), OsError> {
+        self.with(|groups| {
+            groups
+                .iter_mut()
+                .find(|group| group.gid() == gid)
+                .ok_or(OsError::UnknownGroupId(gid.get()))?
+                .add_member(name.to_owned());
+            Ok(())
+        })
     }
 
-    /// Removes a user from every group's member list (account deletion).
-    pub fn remove_from_all(&self, uid: UserId) {
-        let mut groups = self.groups.lock().expect("group database lock poisoned");
-        for group in groups.values_mut() {
-            group.remove_member(uid);
-        }
+    /// Removes `name` from a group's members.
+    pub fn remove_member(&self, gid: GroupId, name: &str) -> Result<(), OsError> {
+        self.with(|groups| {
+            groups
+                .iter_mut()
+                .find(|group| group.gid() == gid)
+                .ok_or(OsError::UnknownGroupId(gid.get()))?
+                .remove_member(name);
+            Ok(())
+        })
+    }
+
+    /// Removes `name` from every group (`userdel`).
+    pub fn remove_from_all(&self, name: &str) {
+        self.with(|groups| {
+            groups
+                .iter_mut()
+                .for_each(|group| group.remove_member(name))
+        });
+    }
+
+    /// Renames a member everywhere (`usermod -l`).
+    pub fn rename_member(&self, old: &str, new: &str) {
+        self.with(|groups| {
+            groups
+                .iter_mut()
+                .for_each(|group| group.rename_member(old, new))
+        });
     }
 
     /// The number of groups.
     pub fn len(&self) -> usize {
-        self.groups
-            .lock()
-            .expect("group database lock poisoned")
-            .len()
+        self.with(|groups| groups.len())
     }
 
     /// Returns `true` when there are no groups.
@@ -171,21 +157,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memberships_collects_supplementary_groups() {
+    fn memberships_collect_supplementary_groups() {
         let db = UnixGroupDatabase::new();
-        db.add(UnixGroup::new("wheel", GroupId::new(0), [UserId::new(501)]))
-            .unwrap();
+        db.add(UnixGroup::new(
+            "wheel",
+            GroupId::new(0),
+            ["alice".to_owned()],
+        ))
+        .unwrap();
         db.add(UnixGroup::new(
             "admin",
             GroupId::new(80),
-            [UserId::new(501)],
+            ["alice".to_owned()],
         ))
         .unwrap();
         db.add(UnixGroup::new("staff", GroupId::new(20), []))
             .unwrap();
         assert_eq!(
-            db.memberships_of(UserId::new(501)),
+            db.memberships_of("alice"),
             vec![GroupId::new(0), GroupId::new(80)]
         );
+        db.remove_from_all("alice");
+        assert!(db.memberships_of("alice").is_empty());
     }
 }

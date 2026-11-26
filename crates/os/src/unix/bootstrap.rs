@@ -11,8 +11,11 @@ use std::borrow::Cow;
 use engine::{CreateOptions, Engine, Name, ObjectId, VirtualPath};
 
 use super::attrs::UnixAttrs;
+use super::group::{GroupId, UnixGroup};
 use super::group_database::UnixGroupDatabase;
 use super::mode::FileMode;
+use super::password::PasswordState;
+use super::user::{UnixUser, UserId};
 use super::user_database::UnixUserDatabase;
 use crate::OsError;
 
@@ -253,17 +256,12 @@ pub fn render_passwd(users: &UnixUserDatabase) -> String {
 /// Renders the `/etc/group` view of the group database.
 ///
 /// Supplementary members are listed by name, like real `/etc/group`.
-pub fn render_group(groups: &UnixGroupDatabase, users: &UnixUserDatabase) -> String {
+pub fn render_group(groups: &UnixGroupDatabase) -> String {
     let lines: Vec<String> = groups
         .groups()
         .into_iter()
         .map(|group| {
-            let members: Vec<String> = group
-                .members()
-                .iter()
-                .filter_map(|uid| users.get(*uid))
-                .map(|user| user.name().to_owned())
-                .collect();
+            let members: Vec<String> = group.members().to_vec();
             format!(
                 "{}:x:{}:{}",
                 group.name(),
@@ -280,22 +278,120 @@ pub fn render_group(groups: &UnixGroupDatabase, users: &UnixUserDatabase) -> Str
 /// The "last changed" day is derived from the boot time, giving the file a
 /// realistic appearance while remaining deterministic.
 pub fn render_shadow(users: &UnixUserDatabase, boot_time: engine::Timestamp) -> String {
+    let field = |value: Option<i64>| value.map(|value| value.to_string()).unwrap_or_default();
     let lines: Vec<String> = users
         .users()
         .into_iter()
         .map(|user| {
-            // Field 3 is the last-change day; an account whose password was
-            // changed shows its own day, unchanged ones show the boot day.
-            let changed = user.password_changed().unwrap_or(boot_time);
+            let aging = user.aging();
+            let changed = aging
+                .last_change
+                .unwrap_or_else(|| crate::unix::user::day_of(boot_time));
             format!(
-                "{}:{}:{}:0:99999:7:::",
+                "{}:{}:{changed}:{}:{}:{}:{}:{}:",
                 user.name(),
                 user.password().shadow_field(),
-                changed.as_nanos() / NANOS_PER_DAY
+                field(aging.min),
+                field(aging.max),
+                field(aging.warn),
+                field(aging.inactive),
+                field(aging.expire),
             )
         })
         .collect();
     lines.join("\n") + "\n"
+}
+
+/// Reads one account file back into the databases. On Linux the files
+/// are the database: an edit with `sed`, `vipw`, or an editor is what the
+/// system then believes, exactly as on a real machine. Malformed lines are
+/// skipped, as the C library skips them.
+pub fn sync_from_file(
+    path: &str,
+    text: &str,
+    users: &UnixUserDatabase,
+    groups: &crate::unix::group_database::UnixGroupDatabase,
+) {
+    let records = text
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|line| line.split(':').collect::<Vec<_>>());
+    match path {
+        PASSWD_FILE => {
+            let mut parsed = Vec::new();
+            for fields in records {
+                let [name, password, uid, gid, gecos, home, shell] = fields[..] else {
+                    continue;
+                };
+                let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) else {
+                    continue;
+                };
+                let mut user = users.by_name(name).unwrap_or_else(|| {
+                    UnixUser::new(
+                        name,
+                        UserId::new(uid),
+                        GroupId::new(gid),
+                        "",
+                        "",
+                        "",
+                        PasswordState::locked(),
+                    )
+                });
+                user.set_uid(UserId::new(uid));
+                user.set_primary_group(GroupId::new(gid));
+                user.set_gecos(gecos);
+                user.set_home(home);
+                user.set_shell(shell);
+                // Anything but `x` is the password itself.
+                if password != "x" {
+                    user.set_password(PasswordState::from_shadow_field(password));
+                }
+                parsed.push(user);
+            }
+            users.replace_all(parsed);
+        }
+        SHADOW_FILE => {
+            for fields in records {
+                let Some((name, rest)) = fields.split_first() else {
+                    continue;
+                };
+                let day = |index: usize| rest.get(index).and_then(|value| value.parse().ok());
+                users.update(name, |user| {
+                    user.set_password(PasswordState::from_shadow_field(
+                        rest.first().copied().unwrap_or("!"),
+                    ));
+                    *user.aging_mut() = crate::unix::user::Aging {
+                        last_change: day(1),
+                        min: day(2),
+                        max: day(3),
+                        warn: day(4),
+                        inactive: day(5),
+                        expire: day(6),
+                    };
+                });
+            }
+        }
+        GROUP_FILE => {
+            let parsed = records
+                .filter_map(|fields| {
+                    let [name, _, gid, members] = fields[..] else {
+                        return None;
+                    };
+                    let members = members
+                        .split(',')
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned);
+                    Some(UnixGroup::new(
+                        name,
+                        GroupId::new(gid.parse().ok()?),
+                        members,
+                    ))
+                })
+                .collect();
+            groups.replace_all(parsed);
+        }
+        _ => {}
+    }
 }
 
 /// Re-renders the `/etc/passwd`, `/etc/group`, and `/etc/shadow` views after
@@ -335,8 +431,10 @@ pub fn rerender_etc(os: &crate::unix::unix_os::UnixOs) -> Result<(), OsError> {
     if os.name() == "macOS" {
         return Ok(());
     }
+    // These writes come from the databases; they must not be read back.
+    let _rendering = os.rendering_accounts();
     let passwd = render_passwd(os.users());
-    let group_file = render_group(os.groups(), os.users());
+    let group_file = render_group(os.groups());
     let shadow = render_shadow(os.users(), os.boot_time());
     let options = crate::fs_util::root_file_options();
     for (path_str, content, mode) in [
@@ -385,7 +483,7 @@ mod tests {
             "root",
             "/root",
             "/bin/bash",
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))
         .unwrap();
         db.add(UnixUser::new(
@@ -418,7 +516,7 @@ mod tests {
         db.add(UnixGroup::new(
             "sudo",
             crate::unix::group::GroupId::new(27),
-            [UserId::new(1000)],
+            ["ubuntu".to_owned()],
         ))
         .unwrap();
         db
@@ -433,7 +531,7 @@ mod tests {
 
     #[test]
     fn group_renders_members_by_name() {
-        let text = render_group(&groups(), &users());
+        let text = render_group(&groups());
         assert!(text.contains("sudo:x:27:ubuntu\n"));
         assert!(text.contains("root:x:0:\n"));
     }
@@ -472,7 +570,7 @@ mod shadow_change_tests {
             "root",
             "/root",
             "/bin/bash",
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))
         .unwrap();
         db.add(

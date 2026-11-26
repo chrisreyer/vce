@@ -3,11 +3,13 @@
 pub mod account;
 pub mod apt;
 pub mod dpkg;
+pub mod hostnamectl;
 pub mod ifconfig;
 pub mod ip;
-pub mod netstat;
 pub mod route;
 pub mod service;
+pub mod shadow;
+pub mod sockets;
 pub mod systemctl;
 pub mod ufw;
 pub mod useradd;
@@ -36,15 +38,25 @@ pub fn install(
     let engine = os.engine();
     let bin = ensure_bin(engine, actor)?;
     let usr_bin = ensure_usr_bin(engine, actor)?;
+    let usr_sbin = engine.lookup(
+        Some(actor.actor_id()),
+        &"/usr/sbin".parse().expect("valid path"),
+    )?;
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
         ("apt", bin, Arc::new(apt::Apt::APT)),
         ("apt-get", bin, Arc::new(apt::Apt::APT_GET)),
-        ("useradd", usr_bin, Arc::new(UserAdd)),
-        ("usermod", usr_bin, Arc::new(UserMod)),
-        ("userdel", usr_bin, Arc::new(account::UserDel)),
-        ("groupadd", usr_bin, Arc::new(account::GroupAdd)),
-        ("groupdel", usr_bin, Arc::new(account::GroupDel)),
+        ("useradd", usr_sbin, Arc::new(UserAdd)),
+        ("usermod", usr_sbin, Arc::new(UserMod)),
+        ("userdel", usr_sbin, Arc::new(account::UserDel)),
+        ("groupadd", usr_sbin, Arc::new(account::GroupAdd)),
+        ("groupdel", usr_sbin, Arc::new(account::GroupDel)),
+        ("adduser", usr_sbin, Arc::new(shadow::AddUser)),
+        ("deluser", usr_sbin, Arc::new(shadow::DelUser)),
+        ("chpasswd", usr_sbin, Arc::new(shadow::Chpasswd)),
+        ("passwd", usr_bin, Arc::new(shadow::Passwd)),
+        ("chage", usr_bin, Arc::new(shadow::Chage)),
+        ("gpasswd", usr_bin, Arc::new(shadow::Gpasswd)),
         ("ifconfig", usr_bin, Arc::new(Ifconfig)),
         ("ip", bin, Arc::new(Ip)),
         ("ufw", usr_bin, Arc::new(Ufw)),
@@ -53,7 +65,9 @@ pub fn install(
         // authority: both read and mutate `service_state`).
         ("service", usr_bin, Arc::new(service::Service)),
         ("route", usr_bin, Arc::new(route::Route)),
-        ("netstat", usr_bin, Arc::new(netstat::Netstat)),
+        ("netstat", usr_bin, Arc::new(sockets::Netstat)),
+        ("ss", usr_bin, Arc::new(sockets::Ss)),
+        ("hostnamectl", usr_bin, Arc::new(hostnamectl::Hostnamectl)),
         ("dpkg", usr_bin, Arc::new(dpkg::Dpkg)),
         ("getent", usr_bin, Arc::new(crate::unix::commands::Getent)),
         ("stat", usr_bin, Arc::new(crate::unix::commands::Stat)),

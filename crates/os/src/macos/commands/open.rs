@@ -109,6 +109,10 @@ impl Command for Open {
                 context.stdin,
                 context.stdout,
                 context.stderr,
+                context
+                    .terminal
+                    .as_mut()
+                    .map(|terminal| &mut **terminal as &mut dyn engine::Terminal),
             )
             .map_err(|_| OsError::CannotExecute(executable_name.as_str().to_owned()))
     }

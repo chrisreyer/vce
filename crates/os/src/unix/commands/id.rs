@@ -90,7 +90,13 @@ fn group_names(
     uid: crate::unix::user::UserId,
     primary: GroupId,
 ) -> Vec<String> {
-    let mut gids = context.os.groups().memberships_of(uid);
+    let name = context
+        .os
+        .users()
+        .get(uid)
+        .map(|user| user.name().to_owned())
+        .unwrap_or_default();
+    let mut gids = context.os.groups().memberships_of(&name);
     if !gids.contains(&primary) {
         // The primary group is always reported first, like real id.
         gids.insert(0, primary);

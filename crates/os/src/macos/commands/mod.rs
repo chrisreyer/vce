@@ -1,5 +1,6 @@
 //! macOS-specific commands.
 
+pub mod admin;
 pub mod brew;
 pub mod defaults;
 pub mod dscl;
@@ -28,7 +29,7 @@ pub fn install(
 ) -> Result<BTreeMap<ObjectId, Arc<dyn Command>>, OsError> {
     let engine = os.engine();
     let homebrew_bin = ensure_path(engine, actor, "/opt/homebrew/bin")?;
-    let local_bin = ensure_path(engine, actor, "/usr/local/bin")?;
+    ensure_path(engine, actor, "/usr/local/bin")?;
     // `/bin/zsh` is the standard login shell on macOS (the shared Unix
     // install provides `/bin/sh` and `/bin/bash`).
     let system_bin = ensure_path(engine, actor, "/bin")?;
@@ -38,13 +39,17 @@ pub fn install(
 
     let commands: Vec<(&str, ObjectId, Arc<dyn Command>)> = vec![
         ("brew", homebrew_bin, Arc::new(brew::brew())),
-        ("open", local_bin, Arc::new(open::Open)),
-        ("launchctl", local_bin, Arc::new(launchctl::Launchctl)),
+        ("open", usr_bin, Arc::new(open::Open)),
+        ("launchctl", system_bin, Arc::new(launchctl::Launchctl)),
         (
             "networksetup",
-            local_bin,
+            usr_sbin,
             Arc::new(networksetup::Networksetup),
         ),
+        ("spctl", usr_sbin, Arc::new(admin::Spctl)),
+        ("systemsetup", usr_sbin, Arc::new(admin::Systemsetup)),
+        ("scutil", usr_sbin, Arc::new(admin::Scutil)),
+        ("passwd", usr_bin, Arc::new(admin::Passwd)),
         ("dscl", usr_bin, Arc::new(Dscl)),
         ("dseditgroup", usr_sbin, Arc::new(Dseditgroup)),
         ("sysadminctl", usr_sbin, Arc::new(Sysadminctl)),
@@ -122,10 +127,14 @@ pub(crate) fn write_plist(
         context.os.engine().write(actor, object, content)?;
         return Ok(());
     }
-    let parent = context
-        .os
-        .engine()
-        .lookup(actor, &path.parent().expect("plist has a parent"))?;
+    // System databases such as /var/db/com.apple.xpc.launchd appear on
+    // first write, as their daemons create them.
+    let parent = crate::fs_util::ensure_directory_chain(
+        context.os.engine(),
+        actor,
+        &path.parent().expect("plist has a parent"),
+        &crate::fs_util::root_file_options_with_mode(crate::unix::mode::FileMode::DIR_755),
+    )?;
     context.os.create_file(
         context.credentials,
         parent,

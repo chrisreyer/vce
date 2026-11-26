@@ -106,13 +106,13 @@ fn sanitize_username(username: &str) -> String {
     }
 }
 
-/// Normalizes a host name: lowercase, keeping `a-z0-9.-` only, and truncated
-/// to the real limit. Empty results fall back.
+/// Normalizes a host name: keeping `A-Za-z0-9.-` only (case preserved, as
+/// `hostname` and macOS's `scutil` keep it), truncated to the real limit.
+/// Empty results fall back.
 fn sanitize_hostname(hostname: &str) -> String {
     let sanitized: String = hostname
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '.')
-        .flat_map(char::to_lowercase)
         .take(MAX_HOSTNAME_LEN)
         .collect();
     if sanitized.is_empty() {
@@ -136,8 +136,8 @@ mod tests {
     }
 
     #[test]
-    fn hostnames_keep_dots() {
-        assert_eq!(sanitize_hostname("REYS-MAC.local"), "reys-mac.local");
+    fn hostnames_keep_dots_and_case() {
+        assert_eq!(sanitize_hostname("REYS-MAC.local"), "REYS-MAC.local");
         assert_eq!(sanitize_hostname(""), "vce");
     }
 
@@ -145,7 +145,7 @@ mod tests {
     fn explicit_identities_are_sanitized() {
         let identity = HostIdentity::new("REY", "REYS-MAC");
         assert_eq!(identity.username(), "rey");
-        assert_eq!(identity.hostname(), "reys-mac");
+        assert_eq!(identity.hostname(), "REYS-MAC");
     }
 
     #[test]

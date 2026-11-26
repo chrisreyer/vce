@@ -28,7 +28,7 @@ fn exercise_linux() -> Result<(), MachineError> {
         .boot_time(Timestamp::from_nanos(10))
         .build()?;
     assert_eq!(machine.default_user(), "apiuser");
-    assert_eq!(machine.hostname(), "apihost");
+    assert_eq!(machine.hostname(), "APIHost");
     assert_eq!(machine.os_kind(), OsKind::Linux);
     assert!(machine.supports(Capability::Identity));
     assert!(machine.supports(Capability::Services));

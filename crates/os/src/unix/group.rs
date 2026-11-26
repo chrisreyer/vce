@@ -1,7 +1,5 @@
 //! Unix groups and group ids.
 
-use super::user::UserId;
-
 /// A Unix group id (gid).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct GroupId(u32);
@@ -10,43 +8,43 @@ impl GroupId {
     /// The root group id.
     pub const ROOT: Self = Self(0);
 
-    /// Wraps a raw group id.
+    /// Creates a group id.
     pub const fn new(value: u32) -> Self {
         Self(value)
     }
 
-    /// The raw group id.
+    /// The numeric value.
     pub const fn get(self) -> u32 {
         self.0
     }
 }
 
-/// A Unix group.
+/// A Unix group: an `/etc/group` line. Supplementary members are login
+/// names, as in the file (membership resolves by name, like `initgroups`),
+/// in the order the file lists them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnixGroup {
     name: String,
     gid: GroupId,
-    members: Vec<UserId>,
+    members: Vec<String>,
 }
 
 impl UnixGroup {
-    /// Creates a group.
-    ///
-    /// `members` lists the users that belong to this group in addition to
-    /// those whose primary group this is.
+    /// Creates a group. Duplicate member names are dropped.
     pub fn new(
         name: impl Into<String>,
         gid: GroupId,
-        members: impl IntoIterator<Item = UserId>,
+        members: impl IntoIterator<Item = String>,
     ) -> Self {
-        let mut members: Vec<UserId> = members.into_iter().collect();
-        members.sort_unstable();
-        members.dedup();
-        Self {
+        let mut group = Self {
             name: name.into(),
             gid,
-            members,
+            members: Vec::new(),
+        };
+        for member in members {
+            group.add_member(member);
         }
+        group
     }
 
     /// The group name.
@@ -54,26 +52,37 @@ impl UnixGroup {
         &self.name
     }
 
-    /// The numeric group id.
+    /// The group id.
     pub fn gid(&self) -> GroupId {
         self.gid
     }
 
-    /// The users that belong to this group beyond their primary group.
-    pub fn members(&self) -> &[UserId] {
+    /// Supplementary member login names.
+    pub fn members(&self) -> &[String] {
         &self.members
     }
 
-    /// Removes a member; absent members are ignored.
-    pub(crate) fn remove_member(&mut self, uid: UserId) {
-        self.members.retain(|member| *member != uid);
+    /// Whether `name` is a supplementary member.
+    pub fn has_member(&self, name: &str) -> bool {
+        self.members.iter().any(|member| member == name)
     }
 
-    /// Adds a member, keeping the member list sorted and deduplicated.
-    pub(crate) fn add_member(&mut self, uid: UserId) {
-        self.members.push(uid);
-        self.members.sort_unstable();
-        self.members.dedup();
+    pub(crate) fn add_member(&mut self, name: String) {
+        if !self.has_member(&name) {
+            self.members.push(name);
+        }
+    }
+
+    pub(crate) fn remove_member(&mut self, name: &str) {
+        self.members.retain(|member| member != name);
+    }
+
+    pub(crate) fn rename_member(&mut self, old: &str, new: &str) {
+        for member in &mut self.members {
+            if member == old {
+                new.clone_into(member);
+            }
+        }
     }
 }
 
@@ -82,12 +91,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn members_are_sorted_and_deduplicated() {
+    fn members_keep_file_order_without_duplicates() {
         let group = UnixGroup::new(
             "admin",
             GroupId::new(80),
-            [UserId::new(2), UserId::new(1), UserId::new(1)],
+            ["bob", "alice", "bob"].map(String::from),
         );
-        assert_eq!(group.members(), &[UserId::new(1), UserId::new(2)]);
+        assert_eq!(group.members(), &["bob".to_owned(), "alice".to_owned()]);
     }
 }

@@ -5,7 +5,6 @@ use os::linux::Linux;
 use os::macos::MacOS;
 use os::unix::UnixAttrs;
 use os::unix::group::GroupId;
-use os::unix::password::hash_password;
 use os::unix::user::UserId;
 use os::windows::Windows;
 use os::{Credentials, FileMode, HostIdentity, OperatingSystem, OsError};
@@ -385,7 +384,7 @@ fn etc_files_are_real_views_of_the_databases() {
         .find(|line| line.starts_with("demo:"))
         .expect("demo shadow line");
     assert!(
-        demo_line.contains(&hash_password("demo")),
+        demo_line.contains(os::unix::password::PasswordState::hashed("demo").shadow_field()),
         "shadow stores the password hash"
     );
     assert!(!demo_line.contains(":demo:"), "no plaintext in shadow");
@@ -1015,10 +1014,10 @@ fn macos_directory_service_holds_the_system_accounts() {
     // The groups carry their real memberships, and the standard user
     // joined the seeded `staff` and `admin` groups (root stays a member).
     let admin = unix.groups().by_name("admin").unwrap();
-    assert!(admin.members().contains(&UserId::new(501)));
-    assert!(admin.members().contains(&UserId::ROOT));
+    assert!(admin.has_member("demo"));
+    assert!(admin.has_member("root"));
     let staff = unix.groups().by_name("staff").unwrap();
-    assert!(staff.members().contains(&UserId::new(501)));
+    assert!(staff.has_member("demo"));
 
     // `dscl . -list /Users` and the static passwd agree on the account
     // set, like the real machine.
@@ -1232,7 +1231,7 @@ fn usermod_appends_group_memberships() {
         .unwrap();
 
     let group = unix.groups().by_name("testgroup").unwrap();
-    assert!(group.members().contains(&UserId::new(1000)));
+    assert!(group.has_member("demo"));
 
     // /etc/group reflects the new membership.
     let group_file = read_as_root(&linux, "/etc/group");

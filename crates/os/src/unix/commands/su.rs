@@ -131,6 +131,10 @@ impl Command for Su {
             context.stdin,
             context.stdout,
             context.stderr,
+            context
+                .terminal
+                .as_mut()
+                .map(|terminal| &mut **terminal as &mut dyn engine::Terminal),
         )
     }
 }

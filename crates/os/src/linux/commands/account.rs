@@ -46,7 +46,7 @@ impl Command for UserDel {
         // grant its groups to whichever account reuses the uid.
         context.os.groups().delete(&username);
         if let Some(user) = &user {
-            context.os.groups().remove_from_all(user.uid());
+            context.os.groups().remove_from_all(user.name());
         }
         if remove_home {
             let home: engine::VirtualPath = user

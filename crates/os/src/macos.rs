@@ -404,7 +404,7 @@ impl MacOS {
             "System Administrator",
             "/var/root",
             SHELL,
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))?;
 
         let groups = UnixGroupDatabase::new();
@@ -433,10 +433,10 @@ impl MacOS {
             // groups, like a real macOS account (root stays a member of
             // both, exactly as the group file states).
             if let Some(staff) = groups.by_name("staff") {
-                groups.add_member(staff.gid(), UserId::new(STANDARD_USER_UID))?;
+                groups.add_member(staff.gid(), &name)?;
             }
             if let Some(admin) = groups.by_name("admin") {
-                groups.add_member(admin.gid(), UserId::new(STANDARD_USER_UID))?;
+                groups.add_member(admin.gid(), &name)?;
             }
             Some(name)
         };
@@ -555,7 +555,7 @@ fn seed_directory_service(
             fields[4],
             fields[5],
             fields[6],
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))?;
     }
     for line in GROUP_FILE.lines() {
@@ -572,11 +572,12 @@ fn seed_directory_service(
         if groups.by_name(fields[0]).is_some() {
             continue;
         }
-        let members: Vec<UserId> = fields
+        let members: Vec<String> = fields
             .get(3)
             .into_iter()
             .flat_map(|list| list.split(','))
-            .filter_map(|name| users.by_name(name).map(|user| user.uid()))
+            .filter(|name| users.by_name(name).is_some())
+            .map(str::to_owned)
             .collect();
         groups.add(UnixGroup::new(fields[0], GroupId::new(gid), members))?;
     }
@@ -601,6 +602,34 @@ fn system_dir(path: &str) -> Entry {
 fn system_file(path: &str, content: &'static str) -> Entry {
     Entry::file(path, FileMode::FILE_644, "root", "wheel", content)
 }
+
+/// macOS's `/etc/sudoers`, trimmed to its effective lines.
+const SUDOERS: &str = "#\n\
+# Sample /etc/sudoers file.\n\
+#\n\
+# This file MUST be edited with the 'visudo' command as root.\n\
+#\n\
+# See the sudoers man page for the details on how to write a sudoers file.\n\
+\n\
+##\n\
+# Override built-in defaults\n\
+##\n\
+Defaults\tenv_reset\n\
+Defaults\tenv_keep += \"BLOCKSIZE\"\n\
+Defaults\tenv_keep += \"HOME MAIL\"\n\
+Defaults\tlecture_file = \"/etc/sudo_lecture\"\n\
+\n\
+##\n\
+# User specification\n\
+##\n\
+\n\
+# root and users in group wheel can run anything on any machine as any user\n\
+root\t\tALL = (ALL) ALL\n\
+%admin\t\tALL = (ALL) ALL\n\
+\n\
+## Read drop-in files from /private/etc/sudoers.d\n\
+## (the '#' here does not indicate a comment)\n\
+#includedir /private/etc/sudoers.d\n";
 
 /// The boot filesystem layout of macOS.
 ///
@@ -733,6 +762,14 @@ fn macos_layout(hostname: &str, standard_user: Option<&str>) -> Vec<Entry> {
             "##\n# Host Database\n#\n# localhost is used to configure the loopback interface\n# when the system is booting.  Do not change this entry.\n##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1\tlocalhost\n",
         ),
         system_file("/private/etc/resolv.conf", "nameserver 127.0.0.1\n"),
+        Entry::file(
+            "/private/etc/sudoers",
+            FileMode::FILE_440,
+            "root",
+            "wheel",
+            SUDOERS,
+        ),
+        Entry::directory("/private/etc/sudoers.d", FileMode::DIR_755, "root", "wheel"),
         // System-wide shell startup files, like a real macOS:
         // every interactive session sources these before the prompt.
         system_file(

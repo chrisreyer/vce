@@ -35,6 +35,7 @@ impl Command for UserAdd {
         let mut requested_uid: Option<String> = None;
         let mut comment: Option<String> = None;
         let mut home_override: Option<String> = None;
+        let mut password: Option<String> = None;
         let mut operands: Vec<&str> = Vec::new();
         let mut arguments = context.argv.iter().skip(1);
         while let Some(argument) = arguments.next() {
@@ -54,6 +55,7 @@ impl Command for UserAdd {
                     "uid" => requested_uid = value(),
                     "comment" => comment = value(),
                     "home-dir" => home_override = value(),
+                    "password" => password = value(),
                     _ => {
                         let _ = context.stderr.write(
                             format!("useradd: unrecognized option '{argument}'\n").as_bytes(),
@@ -70,7 +72,7 @@ impl Command for UserAdd {
             let flags: Vec<char> = argument[1..].chars().collect();
             for (position, flag) in flags.iter().enumerate() {
                 let rest: String = flags[position + 1..].iter().collect();
-                let takes_value = matches!(flag, 'g' | 'G' | 's' | 'u' | 'c' | 'd');
+                let takes_value = matches!(flag, 'g' | 'G' | 's' | 'u' | 'c' | 'd' | 'p');
                 let value = if !takes_value {
                     None
                 } else if !rest.is_empty() {
@@ -88,6 +90,7 @@ impl Command for UserAdd {
                     'u' => requested_uid = value,
                     'c' => comment = value,
                     'd' => home_override = value,
+                    'p' => password = value,
                     other => {
                         let _ = context
                             .stderr
@@ -182,22 +185,32 @@ impl Command for UserAdd {
         };
 
         let home = home_override.unwrap_or_else(|| format!("/home/{username}"));
-        let user = UnixUser::new(
+        // No password until `passwd` sets one (`!`), unless `-p` gives the
+        // encrypted field; aging comes from login.defs, as useradd reads it.
+        let mut user = UnixUser::new(
             username,
             uid,
             gid,
             comment.as_deref().unwrap_or(""),
             &home,
             shell.as_deref().unwrap_or("/bin/sh"),
-            PasswordState::hashed(username),
+            password.map_or_else(PasswordState::locked, |field| {
+                PasswordState::from_shadow_field(&field)
+            }),
         );
+        let defs = crate::unix::login_defs::LoginDefs::read(context.os);
+        let aging = user.aging_mut();
+        aging.last_change = Some(crate::unix::user::day_of(context.os.engine().time()));
+        aging.min = Some(defs.number("PASS_MIN_DAYS").unwrap_or(0));
+        aging.max = Some(defs.number("PASS_MAX_DAYS").unwrap_or(99_999));
+        aging.warn = Some(defs.number("PASS_WARN_AGE").unwrap_or(7));
         if per_user_group {
             let group = crate::unix::group::UnixGroup::new(username, gid, []);
             context.os.groups().add(group)?;
         }
         context.os.users().add(user)?;
         for group in memberships {
-            context.os.groups().add_member(group, uid)?;
+            context.os.groups().add_member(group, username)?;
         }
 
         // Create the home directory only when asked, like the real

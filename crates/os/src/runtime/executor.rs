@@ -74,6 +74,7 @@ pub trait Launcher {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
+        terminal: Option<&'a mut dyn Terminal>,
     ) -> Result<ExitStatus, OsError>;
 
     /// Returns `true` when the launcher is available to this command.
@@ -686,6 +687,7 @@ impl<'os> Launcher for CommandRuntime<'os> {
         stdin: &'a mut dyn Input,
         stdout: &'a mut dyn Output,
         stderr: &'a mut dyn Output,
+        terminal: Option<&'a mut dyn Terminal>,
     ) -> Result<ExitStatus, OsError> {
         let name = argv.first().map(String::as_str).unwrap_or("");
         let resolution = self.resolve(name, credentials, cwd, environment)?;
@@ -701,7 +703,7 @@ impl<'os> Launcher for CommandRuntime<'os> {
             stdin,
             stdout,
             stderr,
-            None,
+            terminal,
         )
         .0
     }
@@ -812,6 +814,7 @@ mod tests {
                 context.stdin,
                 context.stdout,
                 context.stderr,
+                None,
             )
         }
     }

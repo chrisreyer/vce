@@ -47,7 +47,63 @@ SUPPORT_URL=\"https://help.ubuntu.com/\"\n\
 BUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\n";
 
 /// The `/etc/sudoers` content for the default accounts.
-const SUDOERS: &str = "root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n";
+const SUDOERS: &str = "#\n\
+# This file MUST be edited with the 'visudo' command as root.\n\
+#\n\
+# Please consider adding local content in /etc/sudoers.d/ instead of\n\
+# directly modifying this file.\n\
+#\n\
+# See the man page for details on how to write a sudoers file.\n\
+#\n\
+Defaults\tenv_reset\n\
+Defaults\tmail_badpass\n\
+Defaults\tsecure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin\"\n\
+\n\
+# This fixes CVE-2005-4890 and possibly breaks some versions of kdesu\n\
+# (#1011624, https://bugs.kde.org/show_bug.cgi?id=452532)\n\
+Defaults\tuse_pty\n\
+\n\
+# Host alias specification\n\
+\n\
+# User alias specification\n\
+\n\
+# Cmnd alias specification\n\
+\n\
+# User privilege specification\n\
+root\tALL=(ALL:ALL) ALL\n\
+\n\
+# Members of the admin group may gain root privileges\n\
+%admin ALL=(ALL) ALL\n\
+\n\
+# Allow members of group sudo to execute any command\n\
+%sudo\tALL=(ALL:ALL) ALL\n\
+\n\
+# See sudoers(5) for more information on \"@include\" directives:\n\
+\n\
+@includedir /etc/sudoers.d\n";
+
+/// `/etc/sudoers.d/README` as sudo ships it.
+const SUDOERS_README: &str = "#\n\
+# The default /etc/sudoers file created on installation of the\n\
+# sudo  package now includes the directive:\n\
+# \n\
+# \t@includedir /etc/sudoers.d\n\
+# \n\
+# This will cause sudo to read and parse any files in the /etc/sudoers.d \n\
+# directory that do not end in '~' or contain a '.' character.\n\
+# \n\
+# Note that there must be at least one file in the sudoers.d directory (this\n\
+# one will do).\n\
+# \n\
+# Note also, that because sudoers contents can vary widely, no attempt is \n\
+# made to add this directive to existing sudoers files on upgrade.  Feel free\n\
+# to add the above directive to the end of your /etc/sudoers file to enable \n\
+# this functionality for existing installations if you wish!\n\
+#\n\
+# Finally, please note that using the visudo command is the recommended way\n\
+# to update sudoers content, since it protects against many failure modes.\n\
+# See the man page for visudo and sudoers for more information.\n\
+#\n";
 
 /// The `/etc/hosts` content of a clean install.
 ///
@@ -259,7 +315,7 @@ impl Linux {
             "root",
             "/root",
             SHELL,
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))?;
 
         let groups = UnixGroupDatabase::new();
@@ -290,10 +346,10 @@ impl Linux {
             groups.add(UnixGroup::new(&name, GroupId::new(STANDARD_USER_UID), []))?;
             // The standard user joins the seeded `sudo` and `adm` groups.
             if let Some(sudo) = groups.by_name("sudo") {
-                groups.add_member(sudo.gid(), UserId::new(STANDARD_USER_UID))?;
+                groups.add_member(sudo.gid(), &name)?;
             }
             if let Some(adm) = groups.by_name("adm") {
-                groups.add_member(adm.gid(), UserId::new(STANDARD_USER_UID))?;
+                groups.add_member(adm.gid(), &name)?;
             }
             Some(name)
         };
@@ -315,7 +371,7 @@ impl Linux {
         )?;
 
         let passwd = render_passwd(unix.users());
-        let group_file = render_group(unix.groups(), unix.users());
+        let group_file = render_group(unix.groups());
         let shadow = render_shadow(unix.users(), boot_time);
 
         unix.bootstrap_filesystem(&linux_layout(
@@ -535,7 +591,7 @@ fn seed_system_accounts(
             *gecos,
             *home,
             *shell,
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))?;
     }
     for (name, gid) in SYSTEM_GROUPS {
@@ -545,7 +601,7 @@ fn seed_system_accounts(
     if let Some(adm) = groups.by_name("adm")
         && let Some(syslog) = users.by_name("syslog")
     {
-        groups.add_member(adm.gid(), syslog.uid())?;
+        groups.add_member(adm.gid(), syslog.name())?;
     }
     Ok(())
 }
@@ -623,6 +679,14 @@ fn linux_layout(
         Entry::standard_file("/etc/shells", SHELLS),
         // sudo policy is root-only by design (`visudo` territory).
         Entry::file(SUDOERS_FILE, FileMode::FILE_440, "root", "root", SUDOERS),
+        Entry::directory("/etc/sudoers.d", FileMode::new(0o750), "root", "root"),
+        Entry::file(
+            "/etc/sudoers.d/README",
+            FileMode::FILE_440,
+            "root",
+            "root",
+            SUDOERS_README,
+        ),
         // The ufw configuration: the firewall's entire state.
         // A fresh Ubuntu install ships with ufw installed but inactive.
         Entry::standard_dir("/etc/ufw"),

@@ -402,10 +402,7 @@ impl Machine {
                 full_name: user.gecos().to_owned(),
                 home: user.home().to_owned(),
                 shell: user.shell().to_owned(),
-                password_locked: matches!(
-                    user.password(),
-                    os::unix::password::PasswordState::Locked
-                ),
+                password_locked: user.password().is_locked(),
             })
             .collect())
     }
@@ -429,12 +426,7 @@ impl Machine {
             .map(|group| Group {
                 name: group.name().to_owned(),
                 id: group.gid().get(),
-                members: group
-                    .members()
-                    .iter()
-                    .filter_map(|uid| unix.users().get(*uid))
-                    .map(|user| user.name().to_owned())
-                    .collect(),
+                members: group.members().to_vec(),
             })
             .collect())
     }
@@ -984,7 +976,7 @@ impl Machine {
                 let group = unix.groups().by_name(group_name).ok_or_else(|| {
                     MachineError::Login(format!("group '{group_name}' not found"))
                 })?;
-                unix.groups().add_member(group.gid(), user.uid())?;
+                unix.groups().add_member(group.gid(), user.name())?;
                 os::setup::rerender_accounts(unix)?;
                 Ok(())
             }
@@ -997,7 +989,7 @@ impl Machine {
                 let group = unix.groups().by_name(group_name).ok_or_else(|| {
                     MachineError::Login(format!("group '{group_name}' not found"))
                 })?;
-                unix.groups().add_member(group.gid(), user.uid())?;
+                unix.groups().add_member(group.gid(), user.name())?;
                 os::setup::rerender_accounts(unix)?;
                 Ok(())
             }
@@ -1018,7 +1010,7 @@ impl Machine {
                 let Some(group) = unix.groups().by_name(group_name) else {
                     return false;
                 };
-                user.primary_group() == group.gid() || group.members().contains(&user.uid())
+                user.primary_group() == group.gid() || group.has_member(user.name())
             }
             MachineInner::MacOS(os) => {
                 let unix = os.unix();
@@ -1028,7 +1020,7 @@ impl Machine {
                 let Some(group) = unix.groups().by_name(group_name) else {
                     return false;
                 };
-                user.primary_group() == group.gid() || group.members().contains(&user.uid())
+                user.primary_group() == group.gid() || group.has_member(user.name())
             }
             MachineInner::Windows(_) => false,
         }
@@ -1208,7 +1200,7 @@ fn configuration_unix_session(
         .by_name("root")
         .ok_or_else(|| MachineError::Login("root account is missing".to_owned()))?;
     let credentials =
-        os::Credentials::login(root.clone(), unix.groups().memberships_of(root.uid()));
+        os::Credentials::login(root.clone(), unix.groups().memberships_of(root.name()));
     Ok(Session::unix(unix, credentials, shell)?)
 }
 

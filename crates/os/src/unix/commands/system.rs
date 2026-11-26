@@ -201,6 +201,10 @@ impl Command for Env {
                 context.stdin,
                 context.stdout,
                 context.stderr,
+                context
+                    .terminal
+                    .as_mut()
+                    .map(|terminal| &mut **terminal as &mut dyn engine::Terminal),
             ) {
                 Ok(status) => Ok(status),
                 Err(_) => {

@@ -59,9 +59,40 @@ pub struct UnixUser {
     /// Windows and macOS accounts carry one; shown after a failed attempt).
     /// Absent on most real accounts, so it is optional.
     hint: Option<String>,
-    /// When the password was last changed. `None` means "never changed
-    /// since boot", rendered as the boot date in `/etc/shadow`.
-    password_changed: Option<engine::Timestamp>,
+    /// The `/etc/shadow` aging fields.
+    aging: Aging,
+}
+
+/// The aging fields of an `/etc/shadow` line, in days. `None` is an empty
+/// field. `last_change: None` renders as the boot day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aging {
+    /// Field 3: the day of the last password change (`0`: must change).
+    pub last_change: Option<i64>,
+    /// Field 4: minimum days between changes.
+    pub min: Option<i64>,
+    /// Field 5: maximum days a password is valid.
+    pub max: Option<i64>,
+    /// Field 6: days of warning before expiry.
+    pub warn: Option<i64>,
+    /// Field 7: days after expiry until the account is disabled.
+    pub inactive: Option<i64>,
+    /// Field 8: the day the account expires.
+    pub expire: Option<i64>,
+}
+
+impl Default for Aging {
+    /// Ubuntu's `login.defs` defaults: `0:99999:7`.
+    fn default() -> Self {
+        Self {
+            last_change: None,
+            min: Some(0),
+            max: Some(99_999),
+            warn: Some(7),
+            inactive: None,
+            expire: None,
+        }
+    }
 }
 
 impl UnixUser {
@@ -87,7 +118,7 @@ impl UnixUser {
             shell: shell.into(),
             password,
             hint: None,
-            password_changed: None,
+            aging: Aging::default(),
         }
     }
 
@@ -108,14 +139,49 @@ impl UnixUser {
         self.hint = hint;
     }
 
-    /// When the password was last changed (`None`: unchanged since boot).
-    pub fn password_changed(&self) -> Option<engine::Timestamp> {
-        self.password_changed
+    /// The shadow aging fields.
+    pub fn aging(&self) -> &Aging {
+        &self.aging
+    }
+
+    /// The shadow aging fields, for changing.
+    pub fn aging_mut(&mut self) -> &mut Aging {
+        &mut self.aging
     }
 
     /// Records that the password changed at this instant.
     pub fn set_password_changed(&mut self, at: engine::Timestamp) {
-        self.password_changed = Some(at);
+        self.aging.last_change = Some(day_of(at));
+    }
+
+    /// Renames the account (`usermod -l`).
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+    }
+
+    /// Changes the numeric id (`usermod -u`, or an `/etc/passwd` edit).
+    pub fn set_uid(&mut self, uid: UserId) {
+        self.uid = uid;
+    }
+
+    /// Changes the primary group.
+    pub fn set_primary_group(&mut self, gid: super::GroupId) {
+        self.primary_group = gid;
+    }
+
+    /// Changes the GECOS field.
+    pub fn set_gecos(&mut self, gecos: impl Into<String>) {
+        self.gecos = gecos.into();
+    }
+
+    /// Changes the home directory.
+    pub fn set_home(&mut self, home: impl Into<String>) {
+        self.home = home.into();
+    }
+
+    /// Changes the login shell.
+    pub fn set_shell(&mut self, shell: impl Into<String>) {
+        self.shell = shell.into();
     }
 
     /// The login name.
@@ -167,6 +233,12 @@ impl UnixUser {
     pub fn is_root(&self) -> bool {
         self.uid == UserId::ROOT
     }
+}
+
+/// The day number (days since the epoch) of an instant, as `/etc/shadow`
+/// counts.
+pub fn day_of(at: engine::Timestamp) -> i64 {
+    i64::try_from(at.as_nanos() / 86_400_000_000_000).unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -1493,26 +1493,25 @@ impl<'os> PowerShell<'os> {
             }
         };
         let entries = services.entries().unwrap_or_default();
-        let selected: Vec<(String, engine::ObjectId)> = match bind(argv, &["Name"], &[])
-            .value("Name")
-        {
-            Some(target) => {
-                let Some(object) = services.find(&target).unwrap_or(None) else {
-                    let _ = stderr.write(
+        let selected: Vec<(String, engine::ObjectId)> =
+            match bind(argv, &["Name"], &[]).value("Name") {
+                Some(target) => {
+                    let Some(object) = services.find(&target).unwrap_or(None) else {
+                        let _ = stderr.write(
                         format!(
                             "Get-Service : Cannot find any service with service name '{target}'.\n"
                         )
                         .as_bytes(),
                     );
-                    return ExitStatus::FAILURE;
-                };
-                entries
-                    .into_iter()
-                    .filter(|(_, entry)| *entry == object)
-                    .collect()
-            }
-            None => entries,
-        };
+                        return ExitStatus::FAILURE;
+                    };
+                    entries
+                        .into_iter()
+                        .filter(|(_, entry)| *entry == object)
+                        .collect()
+                }
+                None => entries,
+            };
         let mut table = String::from(
             "\nStatus   Name               DisplayName\n------   ----               -----------\n",
         );

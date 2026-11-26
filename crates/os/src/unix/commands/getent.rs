@@ -50,7 +50,6 @@ impl Command for Getent {
             }
             "group" => {
                 let groups = context.os.groups().groups();
-                let users = context.os.users();
                 let mut found = keys.is_empty();
                 for group in groups {
                     if keys.is_empty()
@@ -60,13 +59,7 @@ impl Command for Getent {
                         })
                     {
                         found = true;
-                        let members = group
-                            .members()
-                            .iter()
-                            .filter_map(|uid| users.get(*uid))
-                            .map(|user| user.name().to_owned())
-                            .collect::<Vec<_>>()
-                            .join(",");
+                        let members = group.members().join(",");
                         let _ = context.stdout.write(
                             format!("{}:x:{}:{}\n", group.name(), group.gid().get(), members)
                                 .as_bytes(),

@@ -160,7 +160,7 @@ mod tests {
             "root",
             "/root",
             "/bin/sh",
-            PasswordState::Locked,
+            PasswordState::locked(),
         ))
         .unwrap();
         db.add(UnixUser::new(
@@ -183,13 +183,13 @@ mod tests {
         db.add(UnixGroup::new(
             "staff",
             GroupId::new(20),
-            [UserId::new(501)],
+            ["rey".to_owned()],
         ))
         .unwrap();
         db.add(UnixGroup::new(
             "admin",
             GroupId::new(80),
-            [UserId::new(501)],
+            ["rey".to_owned()],
         ))
         .unwrap();
         Arc::new(db)

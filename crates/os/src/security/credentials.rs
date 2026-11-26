@@ -118,7 +118,7 @@ mod tests {
             "test user",
             format!("/home/{name}"),
             "/bin/sh",
-            PasswordState::Locked,
+            PasswordState::locked(),
         )
     }
 

@@ -104,7 +104,7 @@ impl Command for UserMod {
                     continue;
                 }
             };
-            context.os.groups().add_member(group.gid(), user.uid())?;
+            context.os.groups().add_member(group.gid(), user.name())?;
         }
 
         // Re-render /etc files to reflect the new membership.

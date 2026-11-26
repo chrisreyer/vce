@@ -4,6 +4,7 @@ pub mod cat;
 pub mod chmod;
 pub mod chown;
 pub mod cp;
+pub mod crontab;
 pub mod date;
 pub mod echo;
 pub mod find;
@@ -41,6 +42,7 @@ pub mod tr_cut;
 pub mod uniq;
 pub mod users;
 pub mod vim;
+pub mod visudo;
 pub mod wc;
 pub mod which;
 pub mod who_last;
@@ -154,6 +156,8 @@ pub fn install(
         ("/usr/bin", "man", Arc::new(Man)),
         ("/usr/bin", "top", Arc::new(Top)),
         ("/usr/bin", "tee", Arc::new(Tee)),
+        ("/usr/sbin", "visudo", Arc::new(visudo::Visudo)),
+        ("/usr/bin", "crontab", Arc::new(crontab::Crontab)),
         ("/usr/bin", "touch", Arc::new(Touch)),
         ("/usr/bin", "su", Arc::new(Su)),
         ("/usr/bin", "sudo", Arc::new(Sudo)),

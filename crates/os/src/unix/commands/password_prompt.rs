@@ -47,3 +47,42 @@ pub fn read_password(
         }
     }
 }
+
+/// Reads one visible line (an answer such as a full name): typed keys are
+/// echoed, as a terminal in canonical mode shows them. Falls back to a line
+/// of byte stdin. Returns `None` when input is exhausted.
+pub fn read_line(
+    terminal: Option<&mut &mut dyn Terminal>,
+    stdin: &mut dyn Input,
+    prompt: &str,
+    out: &mut dyn Output,
+) -> Option<String> {
+    let _ = out.write(prompt.as_bytes());
+    let Some(terminal) = terminal else {
+        let mut line = String::new();
+        return match stdin.read_line(&mut line) {
+            Ok(true) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+            _ => None,
+        };
+    };
+    let mut line = String::new();
+    while let Some(key) = terminal.next_key() {
+        match key.key {
+            Key::Enter => break,
+            Key::Backspace => {
+                if line.pop().is_some() {
+                    let _ = out.write(b"\x08 \x08");
+                }
+            }
+            Key::Character => {
+                if let Some(character) = key.character {
+                    line.push(character);
+                    let _ = out.write(character.to_string().as_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = out.write(b"\n");
+    Some(line)
+}

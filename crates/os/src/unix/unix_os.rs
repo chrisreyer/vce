@@ -12,7 +12,7 @@
 //! policy is enforced on every operation.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine::{
@@ -61,6 +61,18 @@ pub struct UnixOs {
     machine: &'static str,
     /// The OS version presented by this OS (for example `26.5`).
     version: &'static str,
+    /// Set while the account files are rendered from the databases, so
+    /// those writes are not read back.
+    rendering_accounts: Arc<AtomicBool>,
+}
+
+/// Marks account-file rendering in progress until dropped.
+pub struct RenderingAccounts<'a>(&'a AtomicBool);
+
+impl Drop for RenderingAccounts<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The virtual host name, read from `/etc/hostname` as root.
@@ -138,6 +150,47 @@ impl UnixOs {
                     .remove(&event.object);
             });
         }
+        let rendering_accounts = Arc::new(AtomicBool::new(false));
+        // On Linux the account files are the account database: any write
+        // that did not come from the databases is read back into them.
+        // macOS keeps accounts in the directory service instead.
+        if name != "macOS" {
+            let (engine_view, users, groups, rendering) = (
+                engine.clone(),
+                Arc::clone(&users),
+                Arc::clone(&groups),
+                Arc::clone(&rendering_accounts),
+            );
+            engine.subscribe(None, move |event| {
+                if !matches!(
+                    event.event_type,
+                    EventType::ObjectWritten | EventType::ObjectCreated | EventType::ObjectMoved
+                ) || rendering.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                let root = Some(super::user::UserId::ROOT.actor_id());
+                for path in [
+                    super::bootstrap::PASSWD_FILE,
+                    super::bootstrap::SHADOW_FILE,
+                    super::bootstrap::GROUP_FILE,
+                ] {
+                    let Ok(parsed) = path.parse::<VirtualPath>() else {
+                        continue;
+                    };
+                    if engine_view.lookup(root, &parsed).ok() == Some(event.object)
+                        && let Ok(Some(bytes)) = engine_view.read(root, event.object)
+                    {
+                        super::bootstrap::sync_from_file(
+                            path,
+                            &String::from_utf8_lossy(&bytes),
+                            &users,
+                            &groups,
+                        );
+                    }
+                }
+            });
+        }
         Ok(Self {
             name,
             engine,
@@ -151,7 +204,14 @@ impl UnixOs {
             privileged_group,
             machine,
             version,
+            rendering_accounts,
         })
+    }
+
+    /// Marks the account files as being rendered from the databases.
+    pub fn rendering_accounts(&self) -> RenderingAccounts<'_> {
+        self.rendering_accounts.store(true, Ordering::SeqCst);
+        RenderingAccounts(&self.rendering_accounts)
     }
 
     /// The OS's display name.

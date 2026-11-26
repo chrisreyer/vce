@@ -2,16 +2,18 @@
 
 use crate::OsError;
 use crate::runtime::{Command, CommandContext, ExitStatus};
+use crate::unix::commands::password_prompt;
 use crate::unix::group::GroupId;
+use crate::unix::sudoers;
 use crate::unix::user::UserId;
 
 /// Executes a command with elevated privileges.
 ///
-/// `sudo` is a real OS command, not a shell special case. It verifies the
-/// invoking user's password (unless the session is already root), checks
-/// membership in the OS's privileged group, elevates the credentials to
+/// `sudo` is a real OS command, not a shell special case. It reads the
+/// sudoers policy, verifies the invoking user's own password unless the
+/// credential cache or `NOPASSWD:` covers it, elevates the credentials to
 /// root, and re-launches the target command through the launcher with the
-/// elevated session's standard streams.
+/// session's streams and terminal.
 pub struct Sudo;
 
 impl Command for Sudo {
@@ -20,133 +22,151 @@ impl Command for Sudo {
     }
 
     fn execute(&self, context: &mut CommandContext<'_, '_, '_, '_>) -> Result<ExitStatus, OsError> {
-        // Leading options; the rest is the command.
+        // Leading options; the rest is the command (`-l` lists the policy).
         let mut options = String::new();
         let mut rest = 1;
         while let Some(option) = context.argv.get(rest).and_then(|a| a.strip_prefix('-'))
             && !option.is_empty()
-            && option.chars().all(|c| "SnkKv".contains(c))
+            && option.chars().all(|c| "SnkKvl".contains(c))
         {
             options.push_str(option);
             rest += 1;
         }
         let user = context.credentials.username().to_owned();
+        let root = context.credentials.is_root();
+        let host = crate::unix::unix_os::hostname(context.os);
         if options.contains('K') || (options.contains('k') && rest == context.argv.len()) {
             remove_ticket(context, &user);
             return Ok(ExitStatus::SUCCESS);
         }
+        let list = options.contains('l');
         let validate_only = options.contains('v');
-        if context.argv.len() == rest && !validate_only {
-            let _ = context.stderr.write(b"usage: sudo -h | -K | -k | -V\n");
-            return Ok(ExitStatus::FAILURE);
+        if context.argv.len() == rest && !validate_only && !list {
+            return fail(context, "usage: sudo -h | -K | -k | -V\n");
         }
 
-        // The sudoers check comes first, as on a real system: a user who is
-        // not permitted must be refused outright, not prompted.
-        let is_sudoer = context
-            .os
-            .groups()
-            .by_name(context.os.privileged_group())
-            .is_some_and(|group| {
-                group
-                    .members()
-                    .contains(&context.credentials.effective_uid())
-            })
-            || context.credentials.is_root();
-
-        if !is_sudoer {
-            let _ = context.stderr.write(
-                format!(
-                    "sudo: {} is not in the {} group\n",
-                    context.credentials.username(),
-                    context.os.privileged_group()
-                )
-                .as_bytes(),
-            );
-            return Ok(ExitStatus::FAILURE);
-        }
-
-        let fresh = !options.contains('k') && ticket_valid(context, &user);
-        if !context.credentials.is_root() && !fresh {
-            if options.contains('n') {
-                let _ = context.stderr.write(b"sudo: a password is required\n");
-                return Ok(ExitStatus::FAILURE);
+        // The policy is read fresh: an edit to /etc/sudoers applies now.
+        let rules = match sudoers::read(context.os) {
+            Ok(rules) => rules,
+            Err(error) => {
+                return fail(
+                    context,
+                    &format!(
+                        "{0}:{1}:1: syntax error\nsudo: unable to parse {0}\nsudo: no valid sudoers sources found, quitting\nsudo: error initializing audit plugin sudoers_audit\n",
+                        error.file, error.line
+                    ),
+                );
             }
-            // Ubuntu's sudoers sets a custom prompt; macOS keeps sudo's own.
-            let prompt = if context.os.name() == "macOS" {
-                "Password:".to_owned()
-            } else {
-                format!("[sudo] password for {}: ", context.credentials.username())
-            };
-            let password = {
-                let CommandContext {
-                    terminal,
-                    stdin,
-                    stderr,
-                    ..
-                } = &mut *context;
-                crate::unix::commands::password_prompt::read_password(
-                    terminal.as_mut(),
-                    &mut **stdin,
-                    &prompt,
-                    *stderr,
-                )
-            };
-            let Some(password) = password else {
-                let _ = context.stderr.write(b"\nsudo: incorrect password\n");
-                return Ok(ExitStatus::FAILURE);
-            };
-            let authenticated = context
-                .os
-                .users()
-                .by_name(context.credentials.username())
-                .is_some_and(|user| user.password().verify(&password));
-            if !authenticated {
-                let _ = context.stderr.write(b"\nsudo: incorrect password\n");
-                return Ok(ExitStatus::FAILURE);
-            }
-        }
-        if !context.credentials.is_root() && !options.contains('k') {
-            write_ticket(context, &user)?;
-        }
-        if validate_only {
-            return Ok(ExitStatus::SUCCESS);
-        }
+        };
+        let groups = group_names(context);
+        let applicable: Vec<&sudoers::Rule> = rules
+            .iter()
+            .filter(|rule| rule.applies_to(&user, &groups))
+            .collect();
 
-        // `-S` (read the password from standard input) is how non-terminal
-        // contexts always read it here.
         let target_argv: Vec<String> = context.argv[rest..].to_vec();
         let elevated = context
             .credentials
             .elevate(UserId::ROOT, GroupId::ROOT)
             .map_err(|_| OsError::InvalidElevation(0))?;
-
         // The elevated session takes the target account's environment plus
         // the sudo protocol variables, as a real `sudo` provides them.
         let mut environment = context.os.environment_for(&elevated);
-        environment.set("SUDO_USER", context.credentials.username());
+        environment.set("SUDO_USER", &user);
         environment.set("SUDO_COMMAND", target_argv.join(" "));
+
+        // The rules that permit this command; the last match decides
+        // NOPASSWD, as in sudoers.
+        let path = target_argv
+            .first()
+            .and_then(|name| command_path(context, name, &environment));
+        let permitting: Vec<&&sudoers::Rule> = match &path {
+            Some(path) => applicable
+                .iter()
+                .filter(|rule| rule.permits(path, &target_argv[1..]))
+                .collect(),
+            None => applicable.iter().collect(),
+        };
+        let nopasswd =
+            !list && !validate_only && permitting.last().is_some_and(|rule| rule.nopasswd);
+
+        let fresh = !options.contains('k') && ticket_valid(context, &user);
+        if !root && !fresh && !nopasswd {
+            if options.contains('n') {
+                return fail(context, "sudo: a password is required\n");
+            }
+            if !authenticate(context, &user) {
+                return Ok(ExitStatus::FAILURE);
+            }
+            if !options.contains('k') {
+                write_ticket(context, &user)?;
+            }
+        }
+        if !root && applicable.is_empty() {
+            return fail(
+                context,
+                &if list {
+                    format!("Sorry, user {user} may not run sudo on {host}.\n")
+                } else {
+                    format!("{user} is not in the sudoers file.\n")
+                },
+            );
+        }
+        if list {
+            // The Defaults line wraps like sudo's: four-space indent, ", "
+            // separators, at 80 columns.
+            let mut text = format!("Matching Defaults entries for {user} on {host}:\n   ");
+            let mut width = 3;
+            let settings = sudoers::defaults(context.os);
+            for (index, setting) in settings.iter().enumerate() {
+                let item = if index + 1 < settings.len() {
+                    format!("{setting},")
+                } else {
+                    setting.clone()
+                };
+                if width > 3 && width + 1 + item.len() > 80 {
+                    text.push_str("\n   ");
+                    width = 3;
+                }
+                text.push(' ');
+                text.push_str(&item);
+                width += 1 + item.len();
+            }
+            text.push_str(&format!(
+                "\n\nUser {user} may run the following commands on {host}:\n"
+            ));
+            for rule in &applicable {
+                text.push_str(&format!("    {}\n", rule.listing()));
+            }
+            let _ = context.stdout.write(text.as_bytes());
+            return Ok(ExitStatus::SUCCESS);
+        }
+        if validate_only {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        let Some(path) = path else {
+            return fail(
+                context,
+                &format!("sudo: {}: command not found\n", target_argv[0]),
+            );
+        };
+        if !root && permitting.is_empty() {
+            let command = std::iter::once(path.as_str())
+                .chain(target_argv[1..].iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return fail(
+                context,
+                &format!(
+                    "Sorry, user {user} is not allowed to execute '{command}' as root on {host}.\n"
+                ),
+            );
+        }
 
         let launcher = match context.launcher.as_mut() {
             Some(launcher) => launcher,
-            None => {
-                let _ = context.stderr.write(b"sudo: no launcher available\n");
-                return Ok(ExitStatus::FAILURE);
-            }
+            None => return fail(context, "sudo: no launcher available\n"),
         };
-
-        if target_argv.first().map(String::as_str) == Some("-l") {
-            let host = crate::unix::unix_os::hostname(context.os);
-            let _ = context.stdout.write(
-                format!(
-                    "Matching Defaults entries for {0} on {host}:\n    env_reset, mail_badpass,\n    secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin\\:/snap/bin,\n    use_pty\n\nUser {0} may run the following commands on {host}:\n    (ALL : ALL) ALL\n",
-                    context.credentials.username()
-                )
-                .as_bytes(),
-            );
-            return Ok(ExitStatus::SUCCESS);
-        }
-
         match launcher.launch(
             &target_argv,
             &elevated,
@@ -155,16 +175,113 @@ impl Command for Sudo {
             context.stdin,
             context.stdout,
             context.stderr,
+            context
+                .terminal
+                .as_mut()
+                .map(|terminal| &mut **terminal as &mut dyn engine::Terminal),
         ) {
             Err(OsError::CannotExecute(name)) => {
-                let _ = context
-                    .stderr
-                    .write(format!("sudo: {name}: command not found\n").as_bytes());
-                Ok(ExitStatus::FAILURE)
+                fail(context, &format!("sudo: {name}: command not found\n"))
             }
             other => other,
         }
     }
+}
+
+fn fail(
+    context: &mut CommandContext<'_, '_, '_, '_>,
+    message: &str,
+) -> Result<ExitStatus, OsError> {
+    let _ = context.stderr.write(message.as_bytes());
+    Ok(ExitStatus::FAILURE)
+}
+
+/// Asks for the invoking user's own password, without echo: three tries
+/// at a terminal, as sudo's `passwd_tries`; one from a pipe.
+fn authenticate(context: &mut CommandContext<'_, '_, '_, '_>, user: &str) -> bool {
+    // Ubuntu's sudoers sets a custom prompt; macOS keeps sudo's own.
+    let prompt = if context.os.name() == "macOS" {
+        "Password:".to_owned()
+    } else {
+        format!("[sudo] password for {user}: ")
+    };
+    let tries = if context.terminal.is_some() { 3 } else { 1 };
+    for attempt in 1..=tries {
+        let CommandContext {
+            terminal,
+            stdin,
+            stderr,
+            os,
+            ..
+        } = &mut *context;
+        let password =
+            password_prompt::read_password(terminal.as_mut(), &mut **stdin, &prompt, *stderr);
+        let Some(password) = password else {
+            let _ = context.stderr.write(b"sudo: no password was provided\n");
+            return false;
+        };
+        if os
+            .users()
+            .by_name(user)
+            .is_some_and(|account| account.password().verify(&password))
+        {
+            return true;
+        }
+        if attempt < tries {
+            let _ = context.stderr.write(b"Sorry, try again.\n");
+        } else {
+            let plural = if tries == 1 { "" } else { "s" };
+            let _ = context
+                .stderr
+                .write(format!("sudo: {tries} incorrect password attempt{plural}\n").as_bytes());
+        }
+    }
+    false
+}
+
+/// The invoking user's group names: the primary group and every group
+/// listing them, as sudoers `%group` matches.
+fn group_names(context: &CommandContext<'_, '_, '_, '_>) -> Vec<String> {
+    let groups = context.os.groups();
+    let user = context.credentials.username();
+    let mut names: Vec<String> = groups
+        .memberships_of(user)
+        .into_iter()
+        .chain(
+            context
+                .os
+                .users()
+                .by_name(user)
+                .map(|account| account.primary_group()),
+        )
+        .filter_map(|gid| groups.get(gid).map(|group| group.name().to_owned()))
+        .collect();
+    names.dedup();
+    names
+}
+
+/// The full path sudo would run, searched along the elevated PATH.
+fn command_path(
+    context: &CommandContext<'_, '_, '_, '_>,
+    name: &str,
+    environment: &crate::Environment,
+) -> Option<String> {
+    let engine = context.os.engine();
+    let exists = |path: &str| {
+        path.parse()
+            .ok()
+            .is_some_and(|path| engine.lookup(ROOT, &path).is_ok())
+    };
+    if name.contains('/') {
+        let path = context.resolve_path(name).ok()?.to_string();
+        return exists(&path).then_some(path);
+    }
+    environment
+        .get("PATH")
+        .unwrap_or("/usr/sbin:/usr/bin:/sbin:/bin")
+        .split(':')
+        .map(|directory| format!("{}/{name}", directory.trim_end_matches('/')))
+        .find(|path| exists(path))
 }
 
 /// sudo's credential cache: a successful authentication refreshes
